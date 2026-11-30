@@ -1114,6 +1114,47 @@ class InProcess(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(seen, [body])
 
+    @needs_runner
+    def test_one_post_one_yes(self):
+        # the typed yes to the posted approval_text is the go: no second request (owner, 2026-11-30)
+        plan = os.path.join(PLANS, 'menus.txt')
+        self.fake_pass(self.d.plan_info(plan))
+        go = {'plans': [plan], 'purpose': 't'}
+        popups = []
+        daemon.ask_person = lambda title, text: popups.append(text) or False
+        saved = daemon.FALLBACK
+        try:
+            daemon.FALLBACK = 'popup'
+            tid = re.search(r'text_id (\w+)', self.d.t_approval_text(self.s, go)[0]).group(1)
+            with self.assertRaisesRegex(daemon.Refused, 'only the popup'):
+                self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='cmsg_yes'))
+            daemon.FALLBACK = 'thread'
+            out = self.d.t_approval_text(self.s, go)
+            self.assertIn('no second request', out[1])
+            with self.assertRaisesRegex(daemon.Refused, 'needs the text_id'):
+                self.d.t_approve_plan(self.s, dict(go, reply='cmsg_yes'))
+            with self.assertRaisesRegex(daemon.Refused, 'not its words'):
+                self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='yes'))
+            with self.assertRaisesRegex(daemon.Refused, 'changed since approval_text'):
+                self.d.t_approve_plan(self.s, dict(go, purpose='other', text_id=tid, reply='cmsg_yes'))
+            other = daemon.Session('other-session', 1, self.s.cwd)   # its text names its own session
+            with self.assertRaisesRegex(daemon.Refused, 'changed since approval_text'):
+                self.d.t_approve_plan(other, dict(go, text_id=tid, reply='cmsg_yes'))
+            self.d.texts['%s %s' % (self.s.sid, tid)] -= daemon.DIALOG_TIMEOUT + 1
+            with self.assertRaisesRegex(daemon.Refused, 'is a No after'):
+                self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='cmsg_yes'))
+            self.d.t_approval_text(self.s, go)                # posted again: a fresh 30 min
+            out = self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='cmsg_yes'))
+            self.assertTrue(out[0].startswith('ok: token: ap-'), out)
+            self.assertEqual(popups, [])                      # nobody was asked a second time
+            token = out[0].split()[2]
+            self.assertIn(token, self.d.approvals)
+            self.d.t_end_go(self.s, {'approval': token})
+            with self.assertRaisesRegex(daemon.Refused, 'not given text_id'):   # one yes, one go
+                self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='cmsg_yes'))
+        finally:
+            daemon.FALLBACK = saved
+
     def test_unit_state_reads_nothing_from_the_unit(self):
         out = self.d.t_unit_state(self.s, {'unit': 'rytm'})
         self.assertTrue(out[0].startswith('ok: rytm as known now'), out)
