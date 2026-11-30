@@ -4331,6 +4331,109 @@ class Daemon:
         del s.mods_saved[(unit, tgt)]
         return True, line
 
+    def mods_save_active(self, s, unit, tgt, log, folder):
+        """E2b: the /mods/active there was, saved once per session and target before a step writes it
+        (release writes it back). -> (ok, line)"""
+        if (unit, tgt) in s.mods_saved:
+            return True, None
+        rc, out = self.modsgate(s, unit, tgt, log, 'ls')
+        if rc:
+            return False, 'modsgate ls /mods exit %d' % rc
+        if ('active', False) in mods_rows(out):
+            keep = os.path.join(folder, 'mods-active-saved-%s.bin' % time.strftime('%H%M%S'))
+            rc, _ = self.modsgate(s, unit, tgt, log, 'get', 'active', '--out', keep)
+            if rc or not os.path.isfile(keep):
+                return False, '/mods/active not saved (exit %d): nothing written' % rc
+            s.mods_saved[(unit, tgt)] = keep
+            return True, 'saved /mods/active (%d bytes) to %s' % (os.path.getsize(keep), keep)
+        s.mods_saved[(unit, tgt)] = None
+        return True, 'no /mods/active before the run (release removes the one written now)'
+
+    def telos_step(self, s, unit, tgt, log, folder, step):
+        """A `telos ...` step (modsteps.parse_telos): modsgate's telos op, its answer against the
+        step's expected status. -> (0, [lines]) or (1, fail text)."""
+        top = step['telos']
+        said = []
+        if top in ('put', 'set', 'format'):          # these write /mods/active on the unit
+            ok, line = self.mods_save_active(s, unit, tgt, log, folder)
+            if not ok:
+                return 1, 'fail telos %s: %s\n' % (top, line)
+            if line:
+                said.append(line)
+        args = ['telos', top]
+        if top in ('put', 'abort'):
+            args.append(step['file'])
+            if step['on']:
+                args.append('--on')
+        elif top == 'set':
+            args += [step['name'], 'on' if step['on'] else 'off']
+        elif top == 'delete':
+            args.append(step['name'])
+        elif top == 'format':
+            args.append('--wipe')
+        rc, out = self.modsgate(s, unit, tgt, log, *args, timeout=300)
+        lines = [l.strip() for l in out.splitlines() if l.strip()]
+        res = next((l for l in reversed(lines) if l.startswith('TELOS %s ' % top.upper())), None)
+        if rc == 3:
+            return 1, 'fail telos %s: the write policy refused (%s)\n' % (top, ' / '.join(lines[-2:]))
+        if rc or res is None:
+            return 1, 'fail telos %s: no answer (modsgate exit %d: %s)\n' % (top, rc, ' / '.join(lines[-2:]))
+        got = res.split()[2]
+        want = modsteps.TELOS_STATUS[step['expect']] if step['expect'] < len(modsteps.TELOS_STATUS) \
+            else 'S%d' % step['expect']
+        if got != want:
+            return 1, 'fail telos %s: the unit answered %s, expected %s (%s)\n' % (
+                top, got, want, ' / '.join(l for l in lines if l.startswith(('TELOS', 'NO_FIT'))))
+        if step['code'] is not None:
+            nf = next((l for l in lines if l.startswith('NO_FIT ')), '')
+            m = re.search(r'code=(\d+)', nf)
+            if not m or int(m.group(1)) != step['code']:
+                return 1, 'fail telos %s: NO_FIT, but its refusal is %s, not code %d\n' % (
+                    top, nf or 'not given', step['code'])
+            said.append(nf)
+        if top == 'list':
+            ents = {}
+            for l in lines:
+                m = re.match(r'ENTRY \d+ flags=(\d+) state=(\d+) code=(\d+) size=\d+ crc=\w+ name=(.*)\|title=', l)
+                if m:
+                    ents[m.group(4)] = m.group(1, 2, 3)
+            with open(os.path.join(folder, 'telos-list-%s.txt' % time.strftime('%H%M%S')), 'w',
+                      encoding='utf-8') as fh:
+                fh.write(out)
+            for n in step['has']:
+                if n not in ents:
+                    return 1, 'fail telos list: %s not listed (listed: %s)\n' % (n, ', '.join(sorted(ents)) or 'none')
+            for n in step['nothas']:
+                if n in ents:
+                    return 1, 'fail telos list: %s is listed\n' % n
+            for n, *want3 in step['entries']:
+                if n not in ents:
+                    return 1, 'fail telos list: %s not listed\n' % n
+                for what, w, g in zip(('flags', 'state', 'code'), want3, ents[n]):
+                    if w != '*' and w != g:
+                        return 1, 'fail telos list: %s %s=%s, expected %s\n' % (n, what, g, w)
+            said.append('ok telos list: %d entries%s' % (len(ents), ''.join(
+                '; %s %s' % (n, '/'.join(ents[n])) for n in sorted(ents) if n.startswith('~T '))))
+        if top == 'format' and got == 'OK' and s.mods_saved.get((unit, tgt)):
+            # FORMAT removed /mods/active with everything else: nothing to write back at release (the
+            # copy stays in the evidence folder)
+            said.append('/mods/active went with the FORMAT; the saved copy stays in %s and is not written back'
+                        % s.mods_saved[(unit, tgt)])
+            s.mods_saved[(unit, tgt)] = None
+        if top == 'restart':
+            end = time.monotonic() + step['back']
+            time.sleep(5)
+            while True:
+                rc2, _ = self.modsgate(s, unit, tgt, log, 'ls', timeout=60)
+                if not rc2:
+                    break
+                if time.monotonic() > end:
+                    return 1, 'fail telos restart: /mods not listed again within %d s\n' % step['back']
+                time.sleep(3)
+            said.append('/mods listed again after the restart')
+        said.insert(0, 'ok %s' % res)
+        return 0, said
+
     def mods_stage(self, s, unit, tgt, line, here):
         """A stage running one Drive Loader step (modsteps.py) through modsgate."""
         step = modsteps.parse(line, here, unit)
@@ -4522,6 +4625,11 @@ class Daemon:
                                    'Clear\n' % path)
                     said.append('ok mods-clear-refused %s: the Clear was refused (%s); still listed at %d bytes, '
                                 'its payload line still in /mods/.status' % (path, why, after))
+                elif step['op'] == 'telos':
+                    rc, out = self.telos_step(s, unit, tgt, log, folder, step)
+                    if rc:
+                        return 1, out
+                    said += out
                 else:                                       # expect-mods, expect-status
                     got = os.path.join(folder, 'mods-status-%s.txt' % time.strftime('%H%M%S'))
                     rc, _ = self.modsgate(s, unit, tgt, log, 'get', '.status', '--out', got, timeout=120)
