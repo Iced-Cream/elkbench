@@ -1283,6 +1283,10 @@ class Daemon:
         # which can fall between the two flashes of one go
         self.approvals_path = os.path.join(STATE, 'approvals.json')
         self.approvals = read_json(self.approvals_path, {})
+        # "<session> <text_id>" -> when approval_text gave that text: a typed yes to the posted text
+        # (approve_plan reply) counts only for DIALOG_TIMEOUT after it; on disk for restarts
+        self.texts_path = os.path.join(STATE, 'approval-texts.json')
+        self.texts = read_json(self.texts_path, {})
         self.ports = {}                   # (unit, target) -> PortLock: one user per port
         self.last_midisrv = None          # midisrv's pids at the last hardware job (midi_lines)
         self.emulators = {}               # (session, unit) -> dict(proc, session, build, address)
@@ -3189,7 +3193,16 @@ class Daemon:
         thread, and after the person's yes call approve_plan with that text_id. Asks nobody."""
         items, body = self.go_request(s, a)
         tid = hashlib.sha256(body.encode()).hexdigest()[:12]
+        with self.lock:
+            now = time.time()
+            self.texts = {k: v for k, v in self.texts.items() if now - v < DIALOG_TIMEOUT}
+            self.texts['%s %s' % (s.sid, tid)] = now
+            write_json(self.texts_path, self.texts)
         out = ['ok: approve_plan would ask for %d item(s); text_id %s' % (len(items), tid)]
+        if FALLBACK != 'popup':
+            out.append('post it once, word for word; after %s\'s typed yes, approve_plan with this text_id and '
+                       'reply (their message\'s id) records that yes with no second request (within %d min)'
+                       % (PERSON, DIALOG_TIMEOUT // 60))
         idle = self.idle_units(s)
         if idle:
             out.append('note: approve_plan refuses while you hold %s idle: release first' % ', '.join(idle))
@@ -3279,6 +3292,27 @@ class Daemon:
         if tid and hashlib.sha256(body.encode()).hexdigest()[:12] != tid:
             raise Refused('the go request changed since approval_text gave text_id %s (a plan, pass or file '
                           'changed): fetch it again, post the new text and ask again' % tid)
+        reply = a.get('reply')
+        if reply is not None:
+            # The person typed their yes under the approval_text the session posted: that text is what
+            # this request would show, so asking again would only make them answer twice. As weak as
+            # answer_in_thread (the daemon cannot tell who wrote it), so only where that route is on.
+            if FALLBACK == 'popup':
+                raise Refused('approval_fallback is popup here: only the popup on the PC counts; call '
+                              'approve_plan without reply')
+            if not tid:
+                raise Refused('reply needs the text_id of the approval_text you posted')
+            given = self.texts.get('%s %s' % (s.sid, tid))
+            if not given:
+                raise Refused('this session was not given text_id %s by approval_text (or its yes was used): '
+                              'fetch it, post it and ask again' % tid)
+            if time.time() - given > DIALOG_TIMEOUT:
+                raise Refused('text_id %s was given %d min ago; an unanswered request is a No after %d min: '
+                              'fetch approval_text again, post it and ask again'
+                              % (tid, (time.time() - given) // 60, DIALOG_TIMEOUT // 60))
+            if not reply_id(reply):
+                raise Refused('reply must name %s\'s message in the thread (its id or link), not its words'
+                              % PERSON)
         # Ask first, claim after the yes (owner, 2026-10-24): a unit held while the person
         # decides is idle and blocks everyone queued for it. Held only for a run that is going
         # or a listening test, it may stay.
@@ -3313,6 +3347,11 @@ class Daemon:
         job.settle = settle
         with self.lock:
             self.jobs[job.id] = job
+        if reply is not None:
+            with self.lock:
+                self.texts.pop('%s %s' % (s.sid, tid), None)     # one yes, one go
+                write_json(self.texts_path, self.texts)
+            return settle(True, 'the thread (message %s, a yes to approval_text %s)' % (reply_id(reply), tid))
         if a.get('_elicit'):
             # The launcher says its client can ask the person itself (MCP elicitation): it
             # shows `body` in the client and comes back with the answer (Handler, method 'answer').
@@ -6304,7 +6343,8 @@ TOOLS = [
        wait_s={'type': 'number', 'description': 'how long to wait for the run to end, 0-600 (default 300)'})),
     ('approve_plan', 'Ask the person for one go covering a whole hardware run: plans, flashes, recall '
                      'restores. Each needs its emulator pass first. Returns the token, or with the popup '
-                     'fallback a run_id whose status gives it.',
+                     'fallback a run_id whose status gives it. With text_id and reply, records the typed '
+                     'yes the person already gave to the posted approval_text instead of asking again.',
      S(plans={'type': 'array', 'items': {'type': 'string'}}, purpose={'type': 'string', 'req': True},
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
@@ -6312,10 +6352,14 @@ TOOLS = [
        drive_items={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'path': {'type': 'string', 'description': '/~T NAME at the +Drive root, or a ~T folder or file below /mods'}}},
            'description': 'the +Drive ~T folders and files the run creates (Rytm); the release removes them'},
-       text_id={'type': 'string', 'description': 'from approval_text: refuse if the request changed since'})),
+       text_id={'type': 'string', 'description': 'from approval_text: refuse if the request changed since'},
+       reply={'type': 'string', 'description': 'the id or link of %s\'s typed yes to the approval_text you '
+              'posted (with its text_id): records that yes without asking again; only where '
+              'approval_fallback is thread or both' % PERSON})),
     ('approval_text', 'The go request approve_plan would make for the same arguments, word for word, and '
                       'its text_id, without asking anyone: refuses now if approve_plan would. Post the text '
-                      'in your thread, and after %s\'s typed yes call approve_plan with the text_id.' % PERSON,
+                      'once in your thread, and after %s\'s typed yes call approve_plan with the text_id '
+                      'and reply (their message id): no second request.' % PERSON,
      S(plans={'type': 'array', 'items': {'type': 'string'}}, purpose={'type': 'string', 'req': True},
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
