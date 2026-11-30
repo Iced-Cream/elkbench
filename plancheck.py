@@ -44,7 +44,7 @@ import modsteps
 PROVES = ('setup', 'set-and-kept', 'works', 'evidence')
 # steps whose failure stops the run: machine assertions
 ASSERT_OPS = ('expect-screen', 'audio-dropouts', 'audio-compare', 'stats', 'ping', 'expect-mods', 'expect-status',
-              'drive-put-wait', 'mods-clear-refused', 'telos')
+              'drive-put-wait', 'mods-clear-refused', 'telos', 'mods-backup')
 # steps that change what the unit holds or a value on it (keys only move through the UI)
 WRITE_OPS = ('save-project', 'save-kit', 'send', 'cc', 'nrpn', 'note', 'bend', 'at', 'pc', 'spp', 'turn', 'pad',
              'padplay', 'mods-put', 'mods-active', 'mods-remove', 'tap-noreply', 'drive-put',

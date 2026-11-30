@@ -4625,6 +4625,45 @@ class Daemon:
                                    'Clear\n' % path)
                     said.append('ok mods-clear-refused %s: the Clear was refused (%s); still listed at %d bytes, '
                                 'its payload line still in /mods/.status' % (path, why, after))
+                elif step['op'] == 'mods-backup':
+                    # every file below /mods, read through the route into mods-backup-HHMMSS (a read only)
+                    dest = os.path.join(folder, 'mods-backup-%s' % time.strftime('%H%M%S'))
+                    todo, files, total = [''], [], 0
+                    while todo:
+                        rel = todo.pop(0)
+                        rc, out = self.modsgate(s, unit, tgt, log, *(['ls', rel] if rel else ['ls']))
+                        if rc:
+                            return 1, 'fail mods-backup: modsgate ls /mods/%s exit %d\n' % (rel, rc)
+                        rows = []
+                        for line in out.splitlines():
+                            w = line.rstrip().rsplit(' ', 1)
+                            if len(w) == 2 and w[1].isdigit() and w[0]:
+                                rows.append(w)
+                        if len(rows) >= MODS_LIST_TRUST:
+                            return 1, 'fail mods-backup: /mods/%s lists %d rows, maybe cut\n' % (rel, len(rows))
+                        for n, size in rows:
+                            if n.endswith('/'):
+                                if rel.count('/') < 3:
+                                    todo.append((rel + '/' if rel else '') + n[:-1])
+                            else:
+                                files.append(((rel + '/' if rel else '') + n, int(size)))
+                    os.makedirs(dest, exist_ok=True)
+                    index = []
+                    for rel, size in files:
+                        out_path = os.path.join(dest, *rel.split('/'))
+                        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                        rc, _ = self.modsgate(s, unit, tgt, log, 'get', rel, '--out', out_path, timeout=900)
+                        got = os.path.getsize(out_path) if os.path.isfile(out_path) else -1
+                        index.append('%s\t%d\t%d\t%s' % (rel, size, got, sha256(out_path) if got >= 0 else '-'))
+                        if rc or (got != size and not rel.startswith('.')):
+                            with open(os.path.join(dest, 'INDEX.tsv'), 'w', encoding='utf-8') as fh:
+                                fh.write('\n'.join(index) + '\n')
+                            return 1, 'fail mods-backup: /mods/%s read exit %d, %d bytes of %d\n' % (rel, rc, got, size)
+                        total += max(got, 0)
+                    with open(os.path.join(dest, 'INDEX.tsv'), 'w', encoding='utf-8') as fh:
+                        fh.write('path\tlisted\tread\tsha256\n' + '\n'.join(index) + '\n')
+                    said.append('ok mods-backup: %d files, %d bytes from /mods into %s (INDEX.tsv)'
+                                % (len(files), total, dest))
                 elif step['op'] == 'telos':
                     rc, out = self.telos_step(s, unit, tgt, log, folder, step)
                     if rc:

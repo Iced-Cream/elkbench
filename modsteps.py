@@ -44,6 +44,10 @@ instead of a flashed build per test (decided 2026-11-09).
                                    it as in use, the file is still listed at the same size after,
                                    and its `payload` line is still in /mods/.status (drive-loader
                                    0.12: a running mod's file whose payload the unit keeps)
+    mods-backup                    read every file below /mods (3 folders deep; active, .store,
+                                   .build and .status too) into the evidence folder's
+                                   mods-backup-HHMMSS, each at its listed size: a copy of what
+                                   the unit held before a step that may remove it (telos format)
     telos OP ...                   TELOS's SysEx transfer (drive-loader-ar2 0.13 telos.c, TELOS.md)
                                    through modsgate's `telos` op; each passes only when the unit's
                                    answer is the expected status (expect=STATUS, OK by default: a
@@ -80,7 +84,7 @@ import os
 import re
 import shlex
 
-OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused', 'telos')
+OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused', 'telos', 'mods-backup')
 TELOS_OPS = ('info', 'list', 'put', 'set', 'delete', 'abort', 'format', 'restart')
 TELOS_STATUS = ('OK', 'BUSY', 'BAD', 'NO_STORE', 'EXISTS', 'DIR_FULL', 'NO_ROOM', 'ORDER', 'CRC', 'WRITE',
                 'NOT_FOUND', 'NO_UPLOAD', 'NO_FIT', 'IN_USE', 'RUNNING')
@@ -199,6 +203,10 @@ def parse(line, here, unit='rytm'):
         return dict(op=op, folder=folder, file=name)
     if op == 'telos':
         return parse_telos(w, here, unit)
+    if op == 'mods-backup':
+        if len(w) != 1:
+            raise ValueError('mods-backup takes no arguments')
+        return dict(op=op)
     raise ValueError('%s is not a mods step' % w[0])
 
 
