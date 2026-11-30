@@ -132,6 +132,36 @@ class Parse(unittest.TestCase):
         self.assertFalse([x for x in e if 'machine assertion' in x], e)
 
 
+    def test_telos_parse(self):
+        f = os.path.join(self.d, '~T tl-a-0.1.elemod')
+        with open(f, 'wb') as fh:
+            fh.write(b'x' * 100)
+        st = modsteps.parse('telos put "~T tl-a-0.1.elemod" on', self.d)
+        self.assertEqual((st['telos'], st['name'], st['on'], st['expect']), ('put', '~T tl-a-0.1.elemod', True, 0))
+        st = modsteps.parse('telos set "~T tl-a-0.1.elemod" on expect=NO_FIT code=33', self.d)
+        self.assertEqual((st['expect'], st['code']), (12, 33))
+        st = modsteps.parse('telos delete "~T tl-a-0.1.elemod" expect=IN_USE', self.d)
+        self.assertEqual(st['expect'], 13)
+        st = modsteps.parse('telos list has="~T tl-a-0.1.elemod" entry="~T tl-a-0.1.elemod:1:1:0"', self.d)
+        self.assertEqual(st['entries'], [('~T tl-a-0.1.elemod', '1', '1', '0')])
+        self.assertEqual(modsteps.parse('telos restart back=60', self.d)['back'], 60)
+        self.assertEqual(modsteps.put_files([('s', ['telos put "~T tl-a-0.1.elemod"'])], self.d), [f])
+        for line in ('telos', 'telos frob', 'telos set hello.elemod on', 'telos delete duck-1.0.elemod',
+                     'telos set "~T tl-a-0.1.elemod" maybe', 'telos format code=3', 'telos info expect=WHAT',
+                     'telos put missing.elemod', 'telos abort "~T tl-a-0.1.elemod" expect=CRC',
+                     'telos restart back=5', 'telos info has=x', 'telos list entry=x:1:1'):
+            with self.assertRaises(ValueError, msg=line):
+                modsteps.parse(line, self.d)
+        with self.assertRaises(ValueError):
+            modsteps.parse('telos info', self.d, unit='a4')
+        r = plancheck.check([('s', ['say proves works: FORMAT wipes', 'telos format'])], unit='rytm', here=self.d)
+        self.assertFalse([x for x in r['errors'] if 'machine assertion' in x], r['errors'])
+        self.assertTrue([x for x in r['flags'] if 'REMOVES EVERYTHING' in x], r['flags'])
+        r = plancheck.check([('s', ['say proves works: refused', 'telos format expect=RUNNING'])], unit='rytm',
+                            here=self.d)
+        self.assertFalse([x for x in r['flags'] if 'REMOVES EVERYTHING' in x], r['flags'])
+
+
 class Expect(unittest.TestCase):
     def test_pass(self):
         ok, lines = modsteps.expect(STATUS, 2, ['dl256-002'])

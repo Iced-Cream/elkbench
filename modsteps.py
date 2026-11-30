@@ -44,6 +44,26 @@ instead of a flashed build per test (decided 2026-11-09).
                                    it as in use, the file is still listed at the same size after,
                                    and its `payload` line is still in /mods/.status (drive-loader
                                    0.12: a running mod's file whose payload the unit keeps)
+    telos OP ...                   TELOS's SysEx transfer (drive-loader-ar2 0.13 telos.c, TELOS.md)
+                                   through modsgate's `telos` op; each passes only when the unit's
+                                   answer is the expected status (expect=STATUS, OK by default: a
+                                   name such as NO_FIT, IN_USE, RUNNING, or a number):
+      telos info [expect=S]
+      telos list [has=NAME]... [not=NAME]... [entry=NAME:FLAGS:STATE:CODE]...
+                                   INFO then every ENTRY; NAME listed / not listed; an entry's
+                                   flags (1 = in /mods/active), last boot state and code (* any)
+      telos put FILE [on] [expect=S] [code=N]
+                                   BEGIN/DATA/END of FILE (its name, a `~T ` .elemod, is the
+                                   upload's: transfers/ or over the same name); `on` sets it too
+      telos set NAME on|off [expect=S] [code=N]
+                                   code=N: S_NO_FIT's first refusal code (docs/FORMAT.md)
+      telos delete NAME [expect=S]
+      telos abort FILE             BEGIN, one DATA, ABORT, then a DATA answered NO_UPLOAD
+      telos format [expect=S]      expect=OK removes EVERYTHING under /mods, the owner's files
+                                   too (flagged in the go request); expect=RUNNING its refusal
+      telos restart [back=S]       RESTART answered OK, then /mods listed again within S seconds
+                                   (90 by default): the unit rebooted through APPLY & RESTART
+                                   TELOS names are `~T ` .elemod file names (31 bytes at most)
 
 Both loaders serve /mods through the same Data RPC route, so the steps and modsgate are the same
 on both units. The A4 has no +Drive file system: its loader keeps /mods (folders 3 deep, as the
@@ -60,7 +80,10 @@ import os
 import re
 import shlex
 
-OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused')
+OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused', 'telos')
+TELOS_OPS = ('info', 'list', 'put', 'set', 'delete', 'abort', 'format', 'restart')
+TELOS_STATUS = ('OK', 'BUSY', 'BAD', 'NO_STORE', 'EXISTS', 'DIR_FULL', 'NO_ROOM', 'ORDER', 'CRC', 'WRITE',
+                'NOT_FOUND', 'NO_UPLOAD', 'NO_FIT', 'IN_USE', 'RUNNING')
 # the largest .elemod a mods-put uploads, per unit with a Drive Loader
 MAX_FILE = {
     'rytm': 4 * 1024 * 1024,          # under the loader's live stage after boot (drive-loader-ar2's
@@ -174,7 +197,91 @@ def parse(line, here, unit='rytm'):
             raise ValueError('mods-clear-refused "~T NAME" FILE: one .elemod file (a bare name) in a ~T folder '
                              'below /mods that a mods-put made')
         return dict(op=op, folder=folder, file=name)
+    if op == 'telos':
+        return parse_telos(w, here, unit)
     raise ValueError('%s is not a mods step' % w[0])
+
+
+def telos_name_ok(name):
+    """A TELOS name: the run's own `~T ` .elemod file name, 31 bytes at most (TELOS's 32-byte field)."""
+    return name.startswith('~T ') and name.endswith('.elemod') and '/' not in name and len(name.encode('latin-1', 'replace')) <= 31
+
+
+def telos_status(word):
+    w = word.upper()
+    if w.isdigit() and int(w) < 128:
+        return int(w)
+    if w in TELOS_STATUS:
+        return TELOS_STATUS.index(w)
+    raise ValueError('telos expect=%s: a status name (%s) or a number' % (word, ', '.join(TELOS_STATUS)))
+
+
+def parse_telos(w, here, unit):
+    if unit != 'rytm':
+        raise ValueError('telos: drive-loader-ar2 answers TELOS SysEx (the Rytm); the %s loader does not yet' % unit)
+    if len(w) < 2 or w[1].lower() not in TELOS_OPS:
+        raise ValueError('telos %s: one of %s' % (' '.join(w[1:]), ', '.join(TELOS_OPS)))
+    top = w[1].lower()
+    opts = {}
+    plain = []
+    entries, has, nothas = [], [], []
+    for x in w[2:]:
+        k, eq, v = x.partition('=')
+        if eq and k in ('expect', 'code', 'back'):
+            opts[k] = v
+        elif eq and k in ('has', 'not', 'entry'):
+            if top != 'list':
+                raise ValueError('telos %s: %s= is a list check' % (top, k))
+            if k == 'entry':
+                parts = v.split(':')
+                if len(parts) != 4 or not all(p == '*' or p.isdigit() for p in parts[1:]):
+                    raise ValueError('telos list entry=NAME:FLAGS:STATE:CODE (numbers or *), not %r' % v)
+                if not telos_name_ok(parts[0]):
+                    raise ValueError('telos list entry=%s: a `~T ` .elemod name' % v)
+                entries.append(tuple(parts))
+            else:
+                (has if k == 'has' else nothas).append(v)
+        else:
+            plain.append(x)
+    step = dict(op='telos', telos=top, expect=telos_status(opts.get('expect', 'OK')), on=False, name=None,
+                file=None, code=None, back=90, has=has, nothas=nothas, entries=entries)
+    if 'code' in opts:
+        if not opts['code'].isdigit() or top not in ('put', 'set'):
+            raise ValueError('telos code=N: a number, on put or set (S_NO_FIT\'s refusal code)')
+        step['code'] = int(opts['code'])
+        if step['expect'] != 12:
+            raise ValueError('telos code=N goes with expect=NO_FIT')
+    if 'back' in opts:
+        if top != 'restart' or not opts['back'].isdigit() or not 10 <= int(opts['back']) <= 300:
+            raise ValueError('telos restart back=S: 10..300 seconds')
+        step['back'] = int(opts['back'])
+    if top in ('put', 'abort'):
+        if top == 'put' and plain[1:] == ['on']:
+            step['on'], plain = True, plain[:1]
+        if len(plain) != 1:
+            raise ValueError('telos %s FILE%s' % (top, ' [on]' if top == 'put' else ''))
+        p = os.path.normpath(plain[0] if os.path.isabs(plain[0]) else os.path.join(here, plain[0]))
+        if not os.path.isfile(p):
+            raise ValueError('telos %s %s: no such file' % (top, p))
+        if os.path.getsize(p) > MAX_FILE[unit]:
+            raise ValueError('telos %s %s: over the stage cap' % (top, p))
+        step['file'], step['name'] = p, os.path.basename(p)
+    elif top == 'set':
+        if len(plain) != 2 or plain[1] not in ('on', 'off'):
+            raise ValueError('telos set NAME on|off')
+        step['name'], step['on'] = plain[0], plain[1] == 'on'
+    elif top == 'delete':
+        if len(plain) != 1:
+            raise ValueError('telos delete NAME')
+        step['name'] = plain[0]
+    elif plain:
+        raise ValueError('telos %s takes no %s' % (top, ' '.join(plain)))
+    if step['name'] is not None and not telos_name_ok(step['name']):
+        raise ValueError('telos %s %r: TELOS acts on a name wherever it sits below /mods, so only the run\'s '
+                         'own `~T ` .elemod names, 31 bytes at most' % (top, step['name']))
+    if top == 'abort' and step['expect'] != 0:
+        raise ValueError('telos abort passes on its own sequence; no expect=')
+    return step
 
 
 def put_files(steps, here, unit='rytm'):
@@ -185,6 +292,10 @@ def put_files(steps, here, unit='rytm'):
         for l in lines:
             if op_of(l) == 'mods-put':
                 out.update(parse(l, here, unit)['files'])
+            elif op_of(l) == 'telos':
+                f = parse(l, here, unit).get('file')
+                if f:
+                    out.add(f)
     return sorted(out)
 
 
@@ -366,7 +477,14 @@ def plan_rules(steps, stock_flash=False, here='.', unit='rytm'):
                     errors.append('[%s] mods-remove %s while /mods/active names it: mods-active restore (or none) '
                                   'first, so the next boot does not look for a removed mod' % (name, step['folder']))
                 put.pop(step['folder'], None)
-            if op == 'power-cycle' and seen_active:
+            if step and step['op'] == 'telos':
+                if step['telos'] in ('set', 'put', 'format'):
+                    seen_active = True              # TELOS writes /mods/active itself (SET, END on, FORMAT)
+                if step['telos'] == 'format' and step['expect'] == 0:
+                    flags.append('[%s] telos format expect=OK: REMOVES EVERYTHING under /mods on the unit, the '
+                                 'owner\'s files, /mods/active and .store too' % name)
+            restart = bool(step and step['op'] == 'telos' and step['telos'] == 'restart')
+            if (op == 'power-cycle' or restart) and seen_active:
                 rebooted, expected = True, False
             elif op == 'expect-mods':
                 expected = True
