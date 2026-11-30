@@ -132,6 +132,14 @@ class Parse(unittest.TestCase):
         self.assertFalse([x for x in e if 'machine assertion' in x], e)
 
 
+    def test_mods_backup_parse(self):
+        self.assertEqual(modsteps.parse('mods-backup', self.d), dict(op='mods-backup'))
+        with self.assertRaises(ValueError):
+            modsteps.parse('mods-backup x', self.d)
+        e = plancheck.check([('s', ['say proves evidence: /mods copied', 'mods-backup'])], unit='rytm',
+                            here=self.d)['errors']
+        self.assertFalse([x for x in e if 'machine assertion' in x], e)
+
     def test_telos_parse(self):
         f = os.path.join(self.d, '~T tl-a-0.1.elemod')
         with open(f, 'wb') as fh:
