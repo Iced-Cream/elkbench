@@ -188,9 +188,12 @@ with no contrast; it flags `set-and-kept` and `works` sections that no contrast 
 - Record the unit's state at the start (OS version, a screenshot, the project list) and compare
   at the end.
 
-- **Ask with the exact text.** When the go is asked in a chat thread, post elkbench's own request
-  text (`approval_text`), so one typed yes answers both the thread and elkbench, and nothing is
-  found wrong with the go only after the yes.
+- **Ask with the exact text, once.** When the go is asked in a chat thread, post elkbench's own
+  request text (`approval_text`) word for word, unfolded, so nothing is found wrong with the go
+  only after the yes. That post is the request: after the owner's typed yes, call `approve_plan`
+  with its `text_id` and `reply` (the yes message's id), which records that yes. Never call
+  `approve_plan` without `reply` after a typed yes, since it would open a second request and the
+  owner would have to answer twice (S9 runs B and C, 2026-11-30).
 - **Plan from the latest state.** Take the unit's OS, active project and slots from the latest
   handoff note and listing (`unit_state`, with their age), not from older notes, and check them
   again on the unit after claiming.
