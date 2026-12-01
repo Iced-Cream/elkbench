@@ -48,7 +48,8 @@ instead of a flashed build per test (decided 2026-11-09).
                                    .build and .status too) into the evidence folder's
                                    mods-backup-HHMMSS, each at its listed size: a copy of what
                                    the unit held before a step that may remove it (telos format)
-    telos OP ...                   TELOS's SysEx transfer (drive-loader-ar2 0.13 telos.c, TELOS.md)
+    telos OP ...                   TELOS's SysEx transfer (drive-loader-ar2 0.13 and drive-loader-a4mk2
+                                   0.3 telos.c, TELOS.md; on the A4 FORMAT empties its whole loader store)
                                    through modsgate's `telos` op; each passes only when the unit's
                                    answer is the expected status (expect=STATUS, OK by default: a
                                    name such as NO_FIT, IN_USE, RUNNING, or a number):
@@ -225,8 +226,9 @@ def telos_status(word):
 
 
 def parse_telos(w, here, unit):
-    if unit != 'rytm':
-        raise ValueError('telos: drive-loader-ar2 answers TELOS SysEx (the Rytm); the %s loader does not yet' % unit)
+    if unit not in ('rytm', 'a4'):
+        raise ValueError('telos: drive-loader-ar2 (Rytm) and drive-loader-a4mk2 0.3 (A4) answer TELOS SysEx; '
+                         'the %s loader does not' % unit)
     if len(w) < 2 or w[1].lower() not in TELOS_OPS:
         raise ValueError('telos %s: one of %s' % (' '.join(w[1:]), ', '.join(TELOS_OPS)))
     top = w[1].lower()
