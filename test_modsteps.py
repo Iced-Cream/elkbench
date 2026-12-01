@@ -160,8 +160,9 @@ class Parse(unittest.TestCase):
                      'telos restart back=5', 'telos info has=x', 'telos list entry=x:1:1'):
             with self.assertRaises(ValueError, msg=line):
                 modsteps.parse(line, self.d)
+        self.assertEqual(modsteps.parse('telos info', self.d, unit='a4')['telos'], 'info')   # drive-loader-a4mk2 0.3
         with self.assertRaises(ValueError):
-            modsteps.parse('telos info', self.d, unit='a4')
+            modsteps.parse_telos(['telos', 'info'], self.d, 'digitone')
         r = plancheck.check([('s', ['say proves works: FORMAT wipes', 'telos format'])], unit='rytm', here=self.d)
         self.assertFalse([x for x in r['errors'] if 'machine assertion' in x], r['errors'])
         self.assertTrue([x for x in r['flags'] if 'REMOVES EVERYTHING' in x], r['flags'])
