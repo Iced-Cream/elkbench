@@ -34,6 +34,7 @@ instead of a flashed build per test (decided 2026-11-09).
     expect-status TEXT...          read /mods/.status: each TEXT is found inside one of its lines
                                    (a plain, case-sensitive substring; quote TEXT with spaces, e.g.
                                    expect-status "updates at boot: 1 applied" "pending /mods/~T PAY/x.elemod").
+                                   not=TEXT: no line holds TEXT (expect-status not="PROJECT MODS NOT LOADED").
                                    On a failure the whole .status is shown
     mods-remove "~T NAME"          remove a ~T folder this session's mods-put made, with the files
                                    it put there, and list /mods to show it gone: before a stock
@@ -187,7 +188,7 @@ def parse(line, here, unit='rytm'):
                 raise ValueError('expect-mods N loaded [ID...]: ID or ID=K (K sites applied)')
         return dict(op=op, n=int(w[1]), ids=w[3:])
     if op == 'expect-status':
-        if len(w) < 2 or not all(t.strip() for t in w[1:]):
+        if len(w) < 2 or not all(t.strip() and t.strip() != 'not=' for t in w[1:]):
             raise ValueError('expect-status TEXT...: at least one non-empty text that a /mods/.status line holds')
         return dict(op=op, texts=w[1:])
     if op == 'mods-remove':
@@ -371,10 +372,19 @@ def status(text):
 
 def expect_status(text, texts):
     """expect-status's verdict on /mods/.status text -> (ok, lines): each of `texts` inside one line
-    (a plain, case-sensitive substring). A failure shows the whole .status."""
+    (a plain, case-sensitive substring), and for each `not=TEXT` no line holding TEXT. A failure shows
+    the whole .status."""
     have = [l.rstrip() for l in text.splitlines()]
     lines, ok = [], True
     for t in texts:
+        if t.startswith('not='):
+            hit = next((l for l in have if t[4:] in l), None)
+            if hit is None:
+                lines.append('not found, as expected: %r' % t[4:])
+            else:
+                lines.append('FAIL: a /mods/.status line holds %r: %s' % (t[4:], hit))
+                ok = False
+            continue
         hit = next((l for l in have if t in l), None)
         if hit is None:
             lines.append('FAIL: no /mods/.status line holds %r' % t)

@@ -349,6 +349,19 @@ class Expect(unittest.TestCase):
         self.assertIn('  | pending /mods/~T PAY/~T payload-check-0.1.elemod', lines)
         self.assertFalse(modsteps.expect_status(self.STATUS_012, ['Updates at boot'])[0])   # case-sensitive
 
+    def test_expect_status_not(self):
+        ok, lines = modsteps.expect_status(self.STATUS_012, ['updates at boot: 1 applied', 'not=PROJECT MODS NOT LOADED'])
+        self.assertTrue(ok, lines)
+        self.assertIn("not found, as expected: 'PROJECT MODS NOT LOADED'", lines)
+        ok, lines = modsteps.expect_status(self.STATUS_012, ['not=updates at boot'])
+        self.assertFalse(ok)
+        self.assertIn("FAIL: a /mods/.status line holds 'updates at boot': updates at boot: 1 applied, 0 failed", lines)
+        self.assertIn('/mods/.status as read:', lines)
+        self.assertEqual(modsteps.parse('expect-status not="PROJECT MODS NOT LOADED"', '.')['texts'],
+                         ['not=PROJECT MODS NOT LOADED'])
+        with self.assertRaises(ValueError):
+            modsteps.parse('expect-status not=', '.')
+
     def test_v2_expect_parse(self):
         self.assertEqual(modsteps.parse('expect-mods 2 loaded a duck=18', '.')['ids'], ['a', 'duck=18'])
         with self.assertRaises(ValueError):
