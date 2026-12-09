@@ -130,6 +130,19 @@ os.makedirs(os.environ['ELKLOCK_DIR'])
 sys.path.insert(0, HERE)
 import daemon      # noqa: E402
 
+class ScreenWaits(unittest.TestCase):
+    def test_lines_from_summaries(self):
+        summs = [{'screen_waits': [{'step': 'save', 'ref': 'saved.bin', 'ms': 1830, 'since_step_before_ms': 1902}]},
+                 {}, {'screen_waits': [{'step': 'boot', 'ref': 'home.bin', 'ms': 12, 'since_step_before_ms': None}]}]
+        self.assertEqual(daemon.screen_wait_lines(summs), [
+            'screen wait [save] saved.bin: 1830 ms (1902 ms after the step before ended)',
+            'screen wait [boot] home.bin: 12 ms'])
+        many = [{'screen_waits': [{'step': 's', 'ref': 'r.bin', 'ms': i, 'since_step_before_ms': i} for i in range(23)]}]
+        out = daemon.screen_wait_lines(many)
+        self.assertEqual((len(out), out[-1]), (21, '(3 more screen waits in summary.json)'))
+        self.assertEqual(daemon.screen_wait_lines([{'steps': []}]), [])        # an older analoghealth
+
+
 class ModsSteps(unittest.TestCase):
     """The Drive Loader steps elkbench runs between a plan's parts (modsteps.py), against a stand-in
     modsgate, and the rest OS release accepts."""
