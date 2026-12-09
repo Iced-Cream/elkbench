@@ -716,6 +716,19 @@ def starts_needed(info):
     return want
 
 
+def screen_wait_lines(summs, most=20):
+    """-> one line per timed expect-screen match in a plan run's summaries (analoghealth's
+    summary.json `screen_waits`: ms from the check's start, and from the end of the step
+    before it, such as a save's YES tap), at most `most`; none from an older analoghealth."""
+    waits = [w for sm in summs for w in sm.get('screen_waits') or []]
+    lines = ['screen wait [%s] %s: %d ms%s' % (
+        w.get('step'), w.get('ref'), w.get('ms', 0), '' if w.get('since_step_before_ms') is None
+        else ' (%d ms after the step before ended)' % w['since_step_before_ms']) for w in waits[:most]]
+    if len(waits) > most:
+        lines.append('(%d more screen waits in summary.json)' % (len(waits) - most))
+    return lines
+
+
 def start_verdict(expect, rc, run_dir):
     """-> (as expected, line) for a run from a start: it passes, or it stops in the section
     `expect` (its first failure there, not earlier)."""
@@ -4967,6 +4980,7 @@ class Daemon:
             pic = [l for l in kept[1:] if art(l)]
             pic = pic[:12] + (['(%d more rows)' % (len(pic) - 12)] if len(pic) > 12 else [])
             job.lines = kept[:1] + (['%d step(s) ok' % oks] if oks else []) + rest[:12] + pic
+            job.lines += screen_wait_lines(summs)
             job.lines.append('evidence: %s' % (', '.join(run_dirs) or job.log))
             for d in run_dirs:
                 job.lines.append('log: %s' % os.path.join(d, 'log.txt'))
@@ -5348,7 +5362,9 @@ class Daemon:
         ok, line, folder = self.device_do(s, a['unit'], tgt, 'expect-screen %s %g' % (fwd(ref), wait),
                                           timeout=wait + 30, need='screen')
         if ok:
-            return ['pass: the screen equals %s' % os.path.basename(ref)]
+            # analoghealth with screen-wait logs `matched REF after N ms (M ms after the step before ended)`
+            m = re.search(r'matched \S+ after (\d+ ms)', line)
+            return ['pass: the screen equals %s%s' % (os.path.basename(ref), ' after %s' % m.group(1) if m else '')]
         return ['fail: %s' % line.replace('failed: AssertionError: ', ''), 'folder: %s' % folder]
 
     def data_text(self, s, a, tgt, path):
