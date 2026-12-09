@@ -1222,6 +1222,28 @@ def midi_lines(srv, others, error, last_srv=None, flash=False):
     return warn, line
 
 
+def kill_tree(p):
+    """Kills p with every process it started (an elklock run and the tool under it): taskkill /T on
+    Windows, the process group elsewhere (p started with start_new_session)."""
+    if WINDOWS:
+        try:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], capture_output=True,
+                           timeout=30, **NOWIN)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        import signal
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+TIMED_OUT = 124             # run_tree's exit code for a command killed at its time limit
+DRAIN = 30                  # s to wait for a killed command's output; a process that cannot be
+                            # killed keeps the pipe, and its output is then given up
+
+
 def run_limited(cmd, cwd, env, limit):
     """-> (rc, output, killed): cmd run to its end, or killed with every process it started
     (an elklock run and the tool under it) after `limit` s."""
@@ -1232,21 +1254,48 @@ def run_limited(cmd, cwd, env, limit):
         out, _ = p.communicate(timeout=limit)
         return p.returncode, out, False
     except subprocess.TimeoutExpired:
-        if WINDOWS:
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], capture_output=True,
-                           timeout=30, **NOWIN)
-        else:
-            import signal
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        kill_tree(p)
         try:
-            out, _ = p.communicate(timeout=30)
+            out, _ = p.communicate(timeout=DRAIN)
         except subprocess.TimeoutExpired:      # a process that cannot be killed keeps the pipe
             p.kill()
             out = ''
         return (p.returncode if p.returncode is not None else -9), out or '', True
+
+
+def run_tree(cmd, timeout, cwd=None, env=None):
+    """subprocess.run(cmd, capture_output=True, text=True, timeout=timeout) for a tool run under
+    `elklock run`, without its two holes: on timeout it kills only the direct child (elklock), and
+    then waits with no limit for the output pipe, which the tool under it still holds (2026-12-09:
+    a modsgate stuck in a winmm call held the daemon's job until it was killed by hand). Here the
+    whole tree is killed and the output waited for DRAIN s at most. -> a CompletedProcess; on
+    timeout its returncode is TIMED_OUT, `timed_out` is True and stderr ends with a line saying so."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, encoding='utf-8', errors='replace',
+                         **(NOWIN if WINDOWS else {'start_new_session': True}))
+    try:
+        out, err = p.communicate(timeout=timeout)
+        r = subprocess.CompletedProcess(cmd, p.returncode, out or '', err or '')
+        r.timed_out = False
+        return r
+    except subprocess.TimeoutExpired:
+        kill_tree(p)
+        try:
+            out, err = p.communicate(timeout=DRAIN)
+            drained = True
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err, drained = '', '', False
+        r = subprocess.CompletedProcess(cmd, TIMED_OUT, out or '', (err or '') + (
+            'elkbench: no end in %g s: killed with every process it started%s\n'
+            % (timeout, '' if drained else '; its output was given up (a process kept the pipe)')))
+        r.timed_out = True
+        return r
+
+
+# what a tool's winmm watchdog says when a Windows MIDI call hung (analoghealth winmidi, elekloader
+# winmm): the MIDI service is stuck for every program on the PC, and a retry only hangs again
+MIDI_STUCK = 'Windows MIDI did not return from'
 
 
 class Held:
@@ -2719,10 +2768,8 @@ class Daemon:
             env['ELEKLOADER'] = MODSGATE_ELEKLOADER
 
         def run(*args):
-            r = subprocess.run([sys.executable, ELKLOCK, 'run', u, '--'] + modsgate_args(gate, u, UNITS[u]['port'])
-                               + list(args), cwd=os.path.dirname(os.path.abspath(gate)),
-                               env=env, capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=300, **NOWIN)
+            r = run_tree([sys.executable, ELKLOCK, 'run', u, '--'] + modsgate_args(gate, u, UNITS[u]['port'])
+                         + list(args), 300, cwd=os.path.dirname(os.path.abspath(gate)), env=env)
             log.append('$ modsgate %s\n%s%s' % (' '.join(args), r.stdout, r.stderr))
             return r
         try:
@@ -2781,10 +2828,8 @@ class Daemon:
             env['ELEKLOADER'] = MODSGATE_ELEKLOADER
 
         def run(*args):
-            r = subprocess.run([sys.executable, ELKLOCK, 'run', u, '--'] + modsgate_args(gate, u, UNITS[u]['port'])
-                               + list(args), cwd=os.path.dirname(os.path.abspath(gate)),
-                               env=env, capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=300, **NOWIN)
+            r = run_tree([sys.executable, ELKLOCK, 'run', u, '--'] + modsgate_args(gate, u, UNITS[u]['port'])
+                         + list(args), 300, cwd=os.path.dirname(os.path.abspath(gate)), env=env)
             log.append('$ modsgate %s\n%s%s' % (' '.join(args), r.stdout, r.stderr))
             return r
 
@@ -2863,10 +2908,9 @@ class Daemon:
         log, lines = [], []
 
         def run(*args):
-            r = subprocess.run([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, gate, '--port',
-                                UNITS[u]['port']] + list(args), cwd=os.path.dirname(os.path.abspath(gate)),
-                               env=s.env(), capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=300, **NOWIN)
+            r = run_tree([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, gate, '--port',
+                          UNITS[u]['port']] + list(args), 300, cwd=os.path.dirname(os.path.abspath(gate)),
+                         env=s.env())
             log.append('$ samplegate %s\n%s%s' % (' '.join(args), r.stdout, r.stderr))
             return r
 
@@ -2929,11 +2973,9 @@ class Daemon:
         try:
             def run(*args):
                 script = lister if args[0] == 'ls' else writer
-                return subprocess.run([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, script, '--port',
-                                       UNITS[u]['port'], 'data'] + list(args),
-                                      cwd=os.path.dirname(os.path.dirname(script)), env=s.env(),
-                                      capture_output=True, text=True, encoding='utf-8', errors='replace',
-                                      timeout=300, **NOWIN)
+                return run_tree([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, script, '--port',
+                                 UNITS[u]['port'], 'data'] + list(args), 300,
+                                cwd=os.path.dirname(os.path.dirname(script)), env=s.env())
             os.makedirs(folder, exist_ok=True)
             log, lines = [], []
             r = run('ls', '/projects')
@@ -4334,11 +4376,10 @@ class Daemon:
         """One modsgate call -> (exit, stdout); the call and its output go into `log`."""
         cmd, env = self.mods_cmd(s, unit, tgt, *args)
         gate = cmd[cmd.index('--port') - 1]
-        r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(gate)), env=env, capture_output=True,
-                           text=True, encoding='utf-8', errors='replace', timeout=timeout, **NOWIN)
+        r = run_tree(cmd, timeout, cwd=os.path.dirname(os.path.abspath(gate)), env=env)
         log.append('$ modsgate %s -> exit %d\n%s%s' % (' '.join(os.path.basename(x) if os.path.isabs(x) else x
                                                                for x in args), r.returncode, r.stdout, r.stderr))
-        return r.returncode, r.stdout
+        return r.returncode, r.stdout + (r.stderr.splitlines()[-1] + '\n' if r.timed_out else '')
 
     def mods_in_use(self, s, unit, tgt, log, folder, step):
         """-> the /mods paths of a mods-put step's files that the loader holds in use (drive-loader-ar2
@@ -4476,9 +4517,16 @@ class Daemon:
             end = time.monotonic() + step['back']
             time.sleep(5)
             while True:
-                rc2, _ = self.modsgate(s, unit, tgt, log, 'ls', timeout=60)
+                rc2, out2 = self.modsgate(s, unit, tgt, log, 'ls', timeout=60)
                 if not rc2:
                     break
+                if rc2 == TIMED_OUT or MIDI_STUCK in out2:
+                    # a hung MIDI call right after a restart: the PC's MIDI service is stuck, and
+                    # every retry would hang the same way (FINDINGS 2026-12-09)
+                    why = next((l.strip() for l in out2.splitlines() if MIDI_STUCK in l or 'elkbench:' in l),
+                               'modsgate ls ran over its time limit')
+                    return 1, ('fail telos restart: /mods not listed again: %s; not retried (Windows MIDI looks '
+                               'stuck; unplugging the USB of the hub or mirror the unit is behind clears it)\n' % why)
                 if time.monotonic() > end:
                     return 1, 'fail telos restart: /mods not listed again within %d s\n' % step['back']
                 time.sleep(3)
@@ -5562,9 +5610,8 @@ class Daemon:
         tool[0] = os.path.join(USB_AUDIO, tool[0])
         port = self.busy_port('asio', 'hardware')
         try:
-            r = subprocess.run([sys.executable, ELKLOCK, 'run', a['unit'], '--'] + AUDIO_PY + tool, cwd=USB_AUDIO,
-                               env=s.env(), capture_output=True, text=True, timeout=secs + 60,
-                               **NOWIN)
+            r = run_tree([sys.executable, ELKLOCK, 'run', a['unit'], '--'] + AUDIO_PY + tool, secs + 60,
+                         cwd=USB_AUDIO, env=s.env())
         finally:
             port.release()
         lines = [l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]

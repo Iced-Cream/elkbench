@@ -130,6 +130,20 @@ os.makedirs(os.environ['ELKLOCK_DIR'])
 sys.path.insert(0, HERE)
 import daemon      # noqa: E402
 
+RUN_TREE = daemon.run_tree
+
+
+def run_tree_through_run(cmd, timeout, cwd=None, env=None):
+    """The tests stand in for tools by replacing daemon.subprocess.run, so run_tree goes through it
+    here and they still see each call; MidiStall tests the real run_tree (RUN_TREE)."""
+    r = daemon.subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', timeout=timeout)
+    r.timed_out = False
+    return r
+
+
+daemon.run_tree = run_tree_through_run
+
 class ScreenWaits(unittest.TestCase):
     def test_lines_from_summaries(self):
         summs = [{'screen_waits': [{'step': 'save', 'ref': 'saved.bin', 'ms': 1830, 'since_step_before_ms': 1902}]},
@@ -725,6 +739,152 @@ class MidiGuard(unittest.TestCase):
         rc, out = got[0]
         self.assertNotEqual(rc, 0)
         self.assertIn('killed after 1 s', out)
+
+
+class MidiStall(unittest.TestCase):
+    """A tool stuck in a MIDI call can't hold elkbench (2026-12-09: a modsgate stuck in winmm held a
+    job until it was killed by hand): run_tree kills the whole tree and limits the wait for its
+    output, `elklock run --timeout` kills its command, and a TELOS restart stops retrying once
+    Windows MIDI looks stuck."""
+
+    def grandchild(self, marker, escape=False):
+        # a child that starts a grandchild holding stdout, as elklock run starts modsgate; with
+        # escape the grandchild leaves the process group (a process that can't be killed)
+        return ('import subprocess, sys, time; p = subprocess.Popen([sys.executable, "-c", '
+                '"import time; time.sleep(60)"]%s); open(%r, "w").write(str(p.pid)); print("started", '
+                'flush=True); time.sleep(60)' % (', start_new_session=True' if escape else '', marker))
+
+    def gone(self, pid):
+        for _ in range(50):
+            if os.name == 'nt':                 # os.kill(pid, 0) would kill it there
+                r = subprocess.run(['tasklist', '/FI', 'PID eq %d' % pid, '/NH'], capture_output=True,
+                                   text=True, errors='replace')
+                if str(pid) not in r.stdout:
+                    return True
+            else:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return True
+            time.sleep(0.1)
+        return False
+
+    def test_run_tree_kills_the_tree(self):
+        marker = os.path.join(TMP, 'tree-grandchild.pid')
+        t0 = time.monotonic()
+        r = RUN_TREE([sys.executable, '-c', self.grandchild(marker)], 1.5, cwd=TMP)
+        self.assertLess(time.monotonic() - t0, 20)
+        self.assertTrue(r.timed_out)
+        self.assertEqual(r.returncode, daemon.TIMED_OUT)
+        self.assertIn('started', r.stdout)
+        self.assertIn('killed with every process it started', r.stderr)
+        with open(marker) as fh:
+            self.assertTrue(self.gone(int(fh.read())), 'the grandchild was not killed')
+        r = RUN_TREE([sys.executable, '-c', 'import sys; print(1); print(2, file=sys.stderr)'], 30)
+        self.assertEqual((r.returncode, r.stdout, r.stderr, r.timed_out), (0, '1\n', '2\n', False))
+
+    @unittest.skipIf(os.name == 'nt', 'taskkill /T reaches a grandchild in a new session too')
+    def test_run_tree_gives_up_a_pipe_held_by_a_survivor(self):
+        marker = os.path.join(TMP, 'tree-survivor.pid')
+        saved, daemon.DRAIN = daemon.DRAIN, 1
+        try:
+            t0 = time.monotonic()
+            r = RUN_TREE([sys.executable, '-c', self.grandchild(marker, escape=True)], 1, cwd=TMP)
+            self.assertLess(time.monotonic() - t0, 15)
+        finally:
+            daemon.DRAIN = saved
+            with open(marker) as fh:
+                os.kill(int(fh.read()), 9)
+        self.assertTrue(r.timed_out)
+        self.assertIn('output was given up', r.stderr)
+
+    def test_elklock_run_timeout(self):
+        marker = os.path.join(TMP, 'elklock-run-grandchild.pid')
+        env = dict(os.environ, ELKBENCH_SESSION_ID='midi-stall-test')
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'digitone', '--for', 'elkbench test'],
+                       env=env, capture_output=True, timeout=60)
+        try:
+            t0 = time.monotonic()
+            r = subprocess.run([sys.executable, daemon.ELKLOCK, 'run', 'digitone', '--timeout', '2', '--',
+                                sys.executable, '-c', self.grandchild(marker)],
+                               env=env, capture_output=True, text=True, timeout=60)
+            self.assertLess(time.monotonic() - t0, 30)
+            self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
+            self.assertIn('ran over --timeout', r.stderr)
+            with open(marker) as fh:
+                self.assertTrue(self.gone(int(fh.read())), 'the grandchild was not killed')
+            r = subprocess.run([sys.executable, daemon.ELKLOCK, 'run', 'digitone', '--', sys.executable, '-c',
+                                'raise SystemExit(5)'], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        finally:
+            subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'digitone', '--no-snapshot'],
+                           env=env, capture_output=True, timeout=60)
+
+    @unittest.skipUnless(os.name == 'nt', 'the job object is Windows only')
+    def test_elklock_run_command_ends_with_elklock(self):
+        # elklock killed on its own (not its tree): its job object ends the command with it
+        marker = os.path.join(TMP, 'elklock-job-child.pid')
+        env = dict(os.environ, ELKBENCH_SESSION_ID='midi-stall-test')
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'digitone', '--for', 'elkbench test'],
+                       env=env, capture_output=True, timeout=60)
+        try:
+            p = subprocess.Popen([sys.executable, daemon.ELKLOCK, 'run', 'digitone', '--', sys.executable, '-c',
+                                  'import os, time; open(%r, "w").write(str(os.getpid())); time.sleep(60)' % marker],
+                                 env=env)
+            for _ in range(100):
+                if os.path.exists(marker) and os.path.getsize(marker):
+                    break
+                time.sleep(0.1)
+            with open(marker) as fh:
+                child = int(fh.read())
+            subprocess.run(['taskkill', '/F', '/PID', str(p.pid)], capture_output=True, timeout=30)
+            p.wait(timeout=30)
+            self.assertTrue(self.gone(child), 'the command outlived elklock')
+        finally:
+            subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'digitone', '--no-snapshot'],
+                           env=env, capture_output=True, timeout=60)
+
+    def restart(self, answers):
+        d = daemon.Daemon()
+        calls = []
+
+        def modsgate(s, unit, tgt, log, *args, timeout=900):
+            calls.append(args)
+            return answers[min(len(calls) - 1, len(answers) - 1)]
+        d.modsgate = modsgate
+        step = dict(op='telos', telos='restart', expect=0, on=False, name=None, file=None, code=None,
+                    back=600, has=[], nothas=[], entries=None)
+        saved = daemon.time.sleep
+        daemon.time.sleep = lambda s: None
+        try:
+            return d.telos_step(None, 'a4', 'hardware', [], TMP, step), calls
+        finally:
+            daemon.time.sleep = saved
+
+    def test_restart_stops_on_a_stuck_midi_call(self):
+        (rc, text), calls = self.restart([
+            (0, 'TELOS RESTART OK\n'),
+            (2, 'REFUSED: Windows MIDI did not return from midiInOpen in 20 s: the MIDI service looks stuck\n')])
+        self.assertEqual(rc, 1)
+        self.assertIn('not retried', text)
+        self.assertIn('midiInOpen', text)
+        self.assertEqual(len(calls), 2)
+
+    def test_restart_stops_on_a_timed_out_ls(self):
+        (rc, text), calls = self.restart([
+            (0, 'TELOS RESTART OK\n'),
+            (daemon.TIMED_OUT, 'elkbench: no end in 60 s: killed with every process it started\n')])
+        self.assertEqual(rc, 1)
+        self.assertIn('no end in 60 s', text)
+        self.assertEqual(len(calls), 2)
+
+    def test_restart_retries_while_the_unit_boots(self):
+        (rc, said), calls = self.restart([
+            (0, 'TELOS RESTART OK\n'), (2, 'REFUSED: no MIDI port named like \'Analog Four\'\n'),
+            (2, 'REFUSED: no reply from the unit to command 0x01\n'), (0, '')])
+        self.assertEqual(rc, 0, said)
+        self.assertEqual(len(calls), 4)
+        self.assertIn('/mods listed again after the restart', said)
 
 
 class InProcess(unittest.TestCase):

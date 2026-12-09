@@ -4,8 +4,12 @@
     elklock.py status                              who holds what, who waits, last handoff
     elklock.py claim DEVICE... --for "why" [--wait [--timeout 10m]] [--max 2h] [--idle 15m]
                                            [--manual NAME]
-    elklock.py run DEVICE... -- COMMAND...         run COMMAND under the claim (never times out
-                                                   while it runs)
+    elklock.py run DEVICE... [--timeout 10m] -- COMMAND...
+                                                   run COMMAND under the claim (never times out
+                                                   while it runs); --timeout kills COMMAND with
+                                                   every process it started after that long
+                                                   (exit 124). On Windows COMMAND runs in a job
+                                                   object: it ends when elklock is killed.
     elklock.py renew DEVICE... [--max 2h]
     elklock.py listen DEVICE... --for "what"       the person listens now: the claim cannot
                                                    time out, nothing may drive the unit
@@ -790,24 +794,112 @@ def cmd_release(args):
     return rc
 
 
+RUN_TIMED_OUT = 124          # cmd_run's exit code when --timeout killed the command
+
+
+def kill_on_close_job():
+    """A Windows job object for the command: killed when the job's last handle closes, which is
+    when elklock ends however it ends (killed by elkbench, by taskkill, at its own end), so a tool
+    stuck in a call can't outlive the run that started it. Only the command itself is in it:
+    silent breakaway leaves out what the command starts (a claim's holder, an Overbridge Engine),
+    which may be meant to outlive it. None elsewhere, or when Windows refuses one."""
+    if not WINDOWS:
+        return None
+    try:
+        class LIMITS(C.Structure):
+            _fields_ = [('PerProcessUserTimeLimit', C.c_int64), ('PerJobUserTimeLimit', C.c_int64),
+                        ('LimitFlags', W.DWORD), ('MinimumWorkingSetSize', C.c_size_t),
+                        ('MaximumWorkingSetSize', C.c_size_t), ('ActiveProcessLimit', W.DWORD),
+                        ('Affinity', C.c_size_t), ('PriorityClass', W.DWORD), ('SchedulingClass', W.DWORD)]
+
+        class IO(C.Structure):
+            _fields_ = [(n, C.c_uint64) for n in ('ReadOperationCount', 'WriteOperationCount',
+                        'OtherOperationCount', 'ReadTransferCount', 'WriteTransferCount', 'OtherTransferCount')]
+
+        class EXTENDED(C.Structure):
+            _fields_ = [('BasicLimitInformation', LIMITS), ('IoInfo', IO), ('ProcessMemoryLimit', C.c_size_t),
+                        ('JobMemoryLimit', C.c_size_t), ('PeakProcessMemoryUsed', C.c_size_t),
+                        ('PeakJobMemoryUsed', C.c_size_t)]
+        k32.CreateJobObjectW.restype = W.HANDLE
+        k32.CreateJobObjectW.argtypes = [C.c_void_p, W.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD]
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = EXTENDED()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x1000
+        if not k32.SetInformationJobObject(job, 9, C.byref(info), C.sizeof(info)):  # ExtendedLimitInformation
+            k32.CloseHandle(job)
+            return None
+        return job
+    except Exception:                       # noqa: BLE001 - the run goes on without it
+        return None
+
+
+def put_in_job(job, p):
+    """p (a Popen) into the job; False when Windows refuses (the run goes on without it)."""
+    if not job:
+        return False
+    try:
+        k32.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+        return bool(k32.AssignProcessToJobObject(job, W.HANDLE(int(p._handle))))
+    except Exception:                       # noqa: BLE001
+        return False
+
+
+def kill_tree(p):
+    """p with every process it started: taskkill /T on Windows, its process group elsewhere."""
+    if WINDOWS:
+        try:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        import signal
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
 def cmd_run(args):
     if '--' not in args:
-        raise SystemExit('elklock: run DEVICE... -- COMMAND...')
+        raise SystemExit('elklock: run DEVICE... [--timeout 10m] -- COMMAND...')
     i = args.index('--')
-    devs, command = devices(args[:i]), args[i + 1:]
+    head, command = args[:i], args[i + 1:]
+    limit = opt(head, '--timeout')
+    limit = duration(limit) if limit is not None else None
+    devs = devices(head)
     if not command:
         raise SystemExit('elklock: run needs a command after --')
     for d in devs:
         if not mine(holder(d)):
             print('elklock: claim %s first: ' % d + describe(d, holder(d)))
             return 3
-    p = subprocess.Popen(command)
+    job = kill_on_close_job()
+    p = subprocess.Popen(command, **({} if WINDOWS else {'start_new_session': limit is not None}))
+    put_in_job(job, p)
     entry = {'pid': p.pid, 'cmd': ' '.join(command), 'since': now()}
     for d in devs:
         update_info(d, lambda inf: (inf.setdefault('runs', []).append(entry),
                                     inf.update(used=now())))
     try:
-        rc = p.wait()
+        try:
+            rc = p.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            kill_tree(p)
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+            print('elklock: %s ran over --timeout %s: killed with every process it started'
+                  % (command[0], human(limit)), file=sys.stderr, flush=True)
+            rc = RUN_TIMED_OUT
     except KeyboardInterrupt:
         p.terminate()
         rc = p.wait()
