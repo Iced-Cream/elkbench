@@ -240,6 +240,11 @@ class ExpectFiles(unittest.TestCase):
         self.assertIn('absence not shown', out)
         ok, out, dot, _ = self.run_('expect-mods-file not=.armed not=.store', dots=True)
         self.assertTrue(ok, out)
+        ok, out, dot, _ = self.run_('expect-mods-file "not=.hide/x.elemod"')   # a dot folder on the path
+        self.assertFalse(ok)
+        self.assertIn('absence not shown', out)
+        ok, out, dot, _ = self.run_('expect-mods-file "not=.hide/x.elemod"', dots=True)
+        self.assertTrue(ok, out)
         ok, out, dot, _ = self.run_('expect-mods-file not=.store')    # a route-made dot name: always listed
         self.assertTrue(ok, out)
         tree = dict(self.TREE, **{'': self.TREE[''] + [('.armed', False)]})
@@ -515,6 +520,9 @@ class Rules(unittest.TestCase):
         steps = [('start', ['expect-screen s']),
                  ('gone', ['say proves works: gone', 'expect-mods-file not=.armed'])]
         self.assertTrue(any('only a DL_TEST_ARMED 0.1 route lists dot files' in e for e in self.check(steps)['errors']))
+        steps[1][1][1] = 'expect-mods-file "not=.d/x.elemod"'
+        self.assertTrue(any('dot files' in e for e in self.check(steps)['errors']))
+        steps[1][1][1] = 'expect-mods-file not=.armed'
         steps[1][1].insert(1, 'mods-plant-armed')
         self.assertFalse(any('dot files' in e for e in self.check(steps)['errors']))
         steps[1][1][1] = 'expect-mods-file .armed'

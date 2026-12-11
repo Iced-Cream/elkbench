@@ -311,8 +311,14 @@ def expect_files(entries, ls, dots_shown=False):
                 % (len(rows), LIST_TRUST)))
             ok = False
             continue
+        hidden = any(is_dot(x) for x in folders + [name])     # a dot name anywhere on the path
         if gone:
-            if absent:
+            if absent and hidden and not dots_shown:
+                lines.append('FAIL: %s: a dot folder on its path is not listed, but a route lists dot names only on a '
+                             'DL_TEST_ARMED 0.1 build, and no listing this session has shown one: absence not shown'
+                             % what)
+                ok = False
+            elif absent:
                 lines.append('absent, as expected: %s (its folder /mods/%s is not listed)' % (what, '/'.join(folders)))
             else:
                 lines.append('FAIL: %s: its folder is not listed (/mods/%s)' % (what, '/'.join(folders)))
@@ -324,7 +330,7 @@ def expect_files(entries, ls, dots_shown=False):
             if alike:
                 lines.append('FAIL: %s: listed as %s' % (what, ', '.join(n + ('/' if d else '') for n, d in alike)))
                 ok = False
-            elif is_dot(name) and not dots_shown:
+            elif hidden and not dots_shown:
                 lines.append('FAIL: %s: not listed, but a route lists dot files only on a DL_TEST_ARMED 0.1 build, '
                              'and no listing this session has shown one (mods-plant-armed or expect-mods-file '
                              '%s first): absence not shown' % (what, name))
@@ -648,7 +654,7 @@ def plan_rules(steps, stock_flash=False, here='.', unit='rytm'):
                 armed, dots = name, True
             elif step and step['op'] == 'expect-mods-file':
                 for e in step['paths']:
-                    if e[0] and is_dot(e[2]) and not dots:
+                    if e[0] and any(is_dot(x) for x in e[1] + [e[2]]) and not dots:
                         errors.append('[%s] expect-mods-file %s: only a DL_TEST_ARMED 0.1 route lists dot files, so '
                                       'their absence shows only after this plan has seen one listed (a '
                                       'mods-plant-armed, or expect-mods-file %s, before it)' % (name, show_path(e), e[2]))

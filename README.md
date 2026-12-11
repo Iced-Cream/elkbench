@@ -225,12 +225,14 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   DLB2-era drive-loader 0.1 run build, since no upstream route.c has that #ifdef; the next boot with mods
   skips them once and deletes .armed, and a boot with mods deletes it itself about 10 s in, so plant it later
   than that; the checker flags a plant with no `power-cycle` after it in the plan, and the go names it;
-  release does not remove it), `expect-mods-file PATH... | not=PATH...` (a fresh listing of /mods and of each
+  release does not remove it; after a power cycle that follows a plant, where the boot skips the mods and
+  `expect-mods` would fail by design, an `expect-status` (the skip line) also counts as the check the
+  checker wants before key steps), `expect-mods-file PATH... | not=PATH...` (a fresh listing of /mods and of each
   folder on the way, a folder listed only when its parent lists it: each PATH below /mods is listed, a file, or
   a folder with a trailing `/`, 3 folders deep at most; `not=PATH`: nothing of that name, in any case, file or
   folder, is listed there; any listing it needs that cannot be read or holds 254+ rows, where it may be cut,
   fails the step in either form; a machine assertion, read only. Dot files: only a DL_TEST_ARMED 0.1 route
-  lists them, later ones list only .build, .status and .store, so `not=.NAME` passes only after a listing in
+  lists them, later ones list only .build, .status and .store, so `not=PATH` with a dot name anywhere on it passes only after a listing in
   the session has shown a dot file (a mods-plant-armed, or `expect-mods-file .NAME`), and the checker refuses
   it with no such step earlier in the plan). They run through
   modsgate and the write policy, on the unit under the claim or on the session's emulator (with
