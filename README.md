@@ -218,7 +218,21 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   (a USB delete, a Data RPC Clear through modsgate rm, of a file in use that a mods-put made:
   passes only when the unit refuses it as in use, the file is listed at the same size after and
   its `payload` line is still in /mods/.status; a file with no payload line gets no Clear; a
-  machine assertion; decided 2026-11-22). They run through
+  machine assertion; decided 2026-11-22), `mods-plant-armed` (uploads /mods/.armed, the loader's crash
+  flag, through modsgate's `plant-armed`, which asks the write policy first (.armed keeps its own path rule
+  and stays out of the claim's manifest), then lists /mods to show it there; a policy refusal, or a route that
+  refuses it, fails the step: only a loader built with `-DDL_TEST_ARMED` takes .armed, which today is the
+  DLB2-era drive-loader 0.1 run build, since no upstream route.c has that #ifdef; the next boot with mods
+  skips them once and deletes .armed, and a boot with mods deletes it itself about 10 s in, so plant it later
+  than that; the checker flags a plant with no `power-cycle` after it in the plan, and the go names it;
+  release does not remove it), `expect-mods-file PATH... | not=PATH...` (a fresh listing of /mods and of each
+  folder on the way, a folder listed only when its parent lists it: each PATH below /mods is listed, a file, or
+  a folder with a trailing `/`, 3 folders deep at most; `not=PATH`: nothing of that name, in any case, file or
+  folder, is listed there; any listing it needs that cannot be read or holds 254+ rows, where it may be cut,
+  fails the step in either form; a machine assertion, read only. Dot files: only a DL_TEST_ARMED 0.1 route
+  lists them, later ones list only .build, .status and .store, so `not=.NAME` passes only after a listing in
+  the session has shown a dot file (a mods-plant-armed, or `expect-mods-file .NAME`), and the checker refuses
+  it with no such step earlier in the plan). They run through
   modsgate and the write policy, on the unit under the claim or on the session's emulator (with
   a scratch lock folder, so emulator writes never enter the unit claim's manifest). elkbench
   runs the plan in parts around them, as around a `power-cycle`, also after a setup snapshot

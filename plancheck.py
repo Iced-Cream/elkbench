@@ -44,11 +44,11 @@ import modsteps
 PROVES = ('setup', 'set-and-kept', 'works', 'evidence')
 # steps whose failure stops the run: machine assertions
 ASSERT_OPS = ('expect-screen', 'audio-dropouts', 'audio-compare', 'stats', 'ping', 'expect-mods', 'expect-status',
-              'drive-put-wait', 'mods-clear-refused', 'telos', 'mods-backup')
+              'drive-put-wait', 'mods-clear-refused', 'telos', 'mods-backup', 'expect-mods-file')
 # steps that change what the unit holds or a value on it (keys only move through the UI)
 WRITE_OPS = ('save-project', 'save-kit', 'send', 'cc', 'nrpn', 'note', 'bend', 'at', 'pc', 'spp', 'turn', 'pad',
              'padplay', 'mods-put', 'mods-active', 'mods-remove', 'tap-noreply', 'drive-put',
-             'mods-clear-refused', 'telos')
+             'mods-clear-refused', 'telos', 'mods-plant-armed')
 # steps that need a remote-key path in the OS (analoghealth, or a remote-only build)
 KEY_OPS = ('tap', 'hold', 'release', 'keys', 'turn', 'pad', 'padplay', 'tap-noreply')
 # steps that only move through menus or look: nothing between a save and a check but these
@@ -382,7 +382,8 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
             errors.append('[%s] proves %r: KIND is one of %s' % (name, kind, ', '.join(PROVES)))
         elif kind in ('set-and-kept', 'works') and not has:
             errors.append('[%s] says it proves %s but has no machine assertion (expect-screen, '
-                          'capture any/none, audio-compare, audio-dropouts, stats, ping, expect-mods, expect-status): a shot alone is '
+                          'capture any/none, audio-compare, audio-dropouts, stats, ping, expect-mods, expect-status, '
+                          'expect-mods-file): a shot alone is '
                           'judged by eye, so mark it evidence or add a check' % (name, kind))
         elif kind == 'evidence' and not flash_only:
             flags.append('[%s] judged by eye (evidence: shots only)' % name)

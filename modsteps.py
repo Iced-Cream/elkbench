@@ -36,6 +36,23 @@ instead of a flashed build per test (decided 2026-11-09).
                                    expect-status "updates at boot: 1 applied" "pending /mods/~T PAY/x.elemod").
                                    not=TEXT: no line holds TEXT (expect-status not="PROJECT MODS NOT LOADED").
                                    On a failure the whole .status is shown
+    mods-plant-armed               upload /mods/.armed, the loader's crash flag, through modsgate's
+                                   plant-armed (the write policy asked first: .armed keeps its own
+                                   path rule and stays out of the claim's manifest), then list /mods
+                                   to show it there. Only a loader built with -DDL_TEST_ARMED takes
+                                   it (the DLB2-era drive-loader 0.1 run build; no upstream loader
+                                   has the #ifdef in route.c): every other route refuses dot names,
+                                   and the step fails saying so. The next boot with mods skips them
+                                   once and deletes .armed; a boot with mods also deletes it itself
+                                   about 10 s in, so plant it later than that after a boot
+    expect-mods-file PATH...       list /mods afresh (and each folder on the way): each PATH below
+                                   /mods is listed (a file; PATH/ a folder; 3 folders deep at most).
+                                   not=PATH: nothing of that name (any case, file or folder) is
+                                   listed there. Any listing it needs that fails or holds 254+
+                                   rows (maybe cut) fails the step. Dot files: only a DL_TEST_ARMED
+                                   0.1 route lists them (later routes list only .build, .status and
+                                   .store), so not=.NAME needs a dot file shown listed earlier in
+                                   the session (a mods-plant-armed, or expect-mods-file .NAME)
     mods-remove "~T NAME"          remove a ~T folder this session's mods-put made, with the files
                                    it put there, and list /mods to show it gone: before a stock
                                    flash, so stock never boots with a run's .elemod on /mods
@@ -86,7 +103,8 @@ import os
 import re
 import shlex
 
-OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused', 'telos', 'mods-backup')
+OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused', 'telos', 'mods-backup',
+       'mods-plant-armed', 'expect-mods-file')
 TELOS_OPS = ('info', 'list', 'put', 'set', 'delete', 'abort', 'format', 'restart')
 TELOS_STATUS = ('OK', 'BUSY', 'BAD', 'NO_STORE', 'EXISTS', 'DIR_FULL', 'NO_ROOM', 'ORDER', 'CRC', 'WRITE',
                 'NOT_FOUND', 'NO_UPLOAD', 'NO_FIT', 'IN_USE', 'RUNNING')
@@ -99,6 +117,9 @@ MAX_FILE = {
     'a4': 0x47C00000 - 0x45650000,    # core-a4mk2's mods area in core_ddr (37.7 MB); uploads go
 }                                     # straight to the loader's sector store, no stage
 MAX_ACTIVE = 256                      # DL_MAX_MODS
+MAX_DEPTH = 3                         # DL_DEPTH: folders below /mods the route reaches
+LIST_TRUST = 254                      # a /mods listing this long may be cut (the write policy's)
+ROUTE_DOTS = ('.build', '.status', '.store')   # the dot names every route lists or makes itself
 NAME_CHARS = re.compile(r"[A-Z0-9 +\-=&/#@?%$~]*")
 
 
@@ -209,7 +230,125 @@ def parse(line, here, unit='rytm'):
         if len(w) != 1:
             raise ValueError('mods-backup takes no arguments')
         return dict(op=op)
+    if op == 'mods-plant-armed':
+        if len(w) != 1:
+            raise ValueError('mods-plant-armed takes no arguments (it writes /mods/.armed only)')
+        return dict(op=op)
+    if op == 'expect-mods-file':
+        if len(w) < 2:
+            raise ValueError('expect-mods-file PATH... | not=PATH...: at least one path below /mods')
+        return dict(op=op, paths=[mods_file_arg(x) for x in w[1:]])
     raise ValueError('%s is not a mods step' % w[0])
+
+
+def mods_file_arg(arg):
+    """One expect-mods-file argument -> (absent, [folder names], name, is_folder), or ValueError.
+    PATH is below /mods (a leading /mods/ or / is dropped); PATH/ names a folder; not=PATH is absent."""
+    absent = arg.startswith('not=')
+    p = arg[4:] if absent else arg
+    if p.startswith('/mods/'):
+        p = p[len('/mods/'):]
+    p = p.lstrip('/')
+    folder = p.endswith('/')
+    parts = p.rstrip('/').split('/') if p.rstrip('/') else []
+    if not parts or any(not x or x in ('.', '..') or '\\' in x for x in parts):
+        raise ValueError('expect-mods-file %r: a path below /mods (NAME, FOLDER/NAME, FOLDER/; not=PATH for '
+                         'absent), no empty, . or .. parts' % arg)
+    if len(parts) - (0 if folder else 1) > MAX_DEPTH:
+        raise ValueError('expect-mods-file %r: the route reaches %d folders below /mods at most'
+                         % (arg, MAX_DEPTH))
+    return (absent, parts[:-1], parts[-1], folder)
+
+
+def is_dot(name):
+    """A dot name that only a DL_TEST_ARMED 0.1 route lists (not .build, .status or .store)."""
+    return name.startswith('.') and name.lower() not in ROUTE_DOTS
+
+
+def show_path(entry):
+    absent, folders, name, folder = entry
+    return ('not=' if absent else '') + '/mods/' + '/'.join(folders + [name]) + ('/' if folder else '')
+
+
+def expect_files(entries, ls, dots_shown=False):
+    """expect-mods-file's verdict -> (ok, lines, dot_listed). `entries` from mods_file_arg; `ls(rel)`
+    -> the fresh listing of /mods/rel ('' for /mods) as [(name, is_folder)], or None when it could
+    not be read. A folder is listed only when its parent lists it, so a missing folder is never
+    asked for. Any listing needed that is missing or holds LIST_TRUST+ rows fails. `dots_shown`: a
+    listing earlier in the session showed a dot file (only then can not=.NAME pass). dot_listed:
+    this step saw a dot name listed where it asked for one."""
+    seen = {}
+    lines, ok, dot_listed = [], True, False
+
+    def listing(rel):
+        if rel not in seen:
+            seen[rel] = ls(rel)
+        return seen[rel]
+
+    for e in entries:
+        absent, folders, name, folder = e
+        what = show_path(e)
+        rel, bad, gone = '', None, False
+        for f in folders:
+            rows = listing(rel)
+            if rows is None or len(rows) >= LIST_TRUST:
+                bad = rel
+                break
+            hit = next((n for n, d in rows if d and n.lower() == f.lower()), None)
+            if hit is None:
+                gone = True
+                break
+            rel = (rel + '/' if rel else '') + hit
+        if bad is None and not gone:
+            rows = listing(rel)
+            if rows is None or len(rows) >= LIST_TRUST:
+                bad = rel
+        if bad is not None:
+            rows = seen.get(bad)
+            lines.append('FAIL: %s: /mods%s %s, so nothing is judged from it' % (
+                what, '/' + bad if bad else '',
+                'could not be listed' if rows is None else 'lists %d rows, where a listing may be cut (%d)'
+                % (len(rows), LIST_TRUST)))
+            ok = False
+            continue
+        if gone:
+            if absent:
+                lines.append('absent, as expected: %s (its folder /mods/%s is not listed)' % (what, '/'.join(folders)))
+            else:
+                lines.append('FAIL: %s: its folder is not listed (/mods/%s)' % (what, '/'.join(folders)))
+                ok = False
+            continue
+        exact = [(n, d) for n, d in rows if n == name and d == folder]
+        alike = [(n, d) for n, d in rows if n.lower() == name.lower()]
+        if absent:
+            if alike:
+                lines.append('FAIL: %s: listed as %s' % (what, ', '.join(n + ('/' if d else '') for n, d in alike)))
+                ok = False
+            elif is_dot(name) and not dots_shown:
+                lines.append('FAIL: %s: not listed, but a route lists dot files only on a DL_TEST_ARMED 0.1 build, '
+                             'and no listing this session has shown one (mods-plant-armed or expect-mods-file '
+                             '%s first): absence not shown' % (what, name))
+                ok = False
+            else:
+                lines.append('absent, as expected: %s (%d rows in /mods%s)' % (what, len(rows), '/' + rel if rel else ''))
+        elif exact:
+            lines.append('listed: %s' % what)
+            dot_listed = dot_listed or is_dot(name)
+        else:
+            lines.append('FAIL: %s not listed%s' % (what, ' (listed as %s)' % ', '.join(
+                n + ('/' if d else '') for n, d in alike) if alike else ''))
+            if is_dot(name):
+                lines.append('  (only a DL_TEST_ARMED 0.1 route lists dot files other than .build, .status, .store)')
+            ok = False
+    if ok:
+        lines.append('ok expect-mods-file: %d path(s)' % len(entries))
+    else:
+        for rel in sorted(seen):
+            rows = seen[rel]
+            lines.append('/mods%s as listed: %s' % ('/' + rel if rel else '', 'unreadable' if rows is None else
+                         '%d rows: %s' % (len(rows), ', '.join(n + ('/' if d else '') for n, d in rows[:40]) +
+                                          (' ...' if len(rows) > 40 else ''))))
+    return ok, lines, dot_listed
 
 
 def telos_name_ok(name):
@@ -472,6 +611,8 @@ def plan_rules(steps, stock_flash=False, here='.', unit='rytm'):
     errors, flags = [], []
     seen_active, rebooted, expected = False, False, True
     put, active = {}, set()          # ~T folders put and not removed (-> section); folders the active names
+    armed, armed_boot, dots = None, False, False   # section of a plant not booted yet; the boot after
+                                                   # one skips mods; a dot file shown listed earlier
     for name, lines in steps:
         for l in lines:
             w = words(l)
@@ -503,11 +644,23 @@ def plan_rules(steps, stock_flash=False, here='.', unit='rytm'):
                 if step['telos'] == 'format' and step['expect'] == 0:
                     flags.append('[%s] telos format expect=OK: REMOVES EVERYTHING under /mods on the unit, the '
                                  'owner\'s files, /mods/active and .store too' % name)
+            if step and step['op'] == 'mods-plant-armed':
+                armed, dots = name, True
+            elif step and step['op'] == 'expect-mods-file':
+                for e in step['paths']:
+                    if e[0] and is_dot(e[2]) and not dots:
+                        errors.append('[%s] expect-mods-file %s: only a DL_TEST_ARMED 0.1 route lists dot files, so '
+                                      'their absence shows only after this plan has seen one listed (a '
+                                      'mods-plant-armed, or expect-mods-file %s, before it)' % (name, show_path(e), e[2]))
+                    elif not e[0] and is_dot(e[2]):
+                        dots = True
             restart = bool(step and step['op'] == 'telos' and step['telos'] == 'restart')
+            if op == 'power-cycle' or restart:
+                armed_boot, armed = armed is not None, None
             if (op == 'power-cycle' or restart) and seen_active:
                 rebooted, expected = True, False
-            elif op == 'expect-mods':
-                expected = True
+            elif op == 'expect-mods' or (op == 'expect-status' and armed_boot):
+                expected = True             # after a planted .armed the boot skips mods: .status says so
             elif op in ('tap', 'hold', 'release', 'keys', 'turn', 'pad', 'padplay') and rebooted and not expected:
                 errors.append('[%s] %s after a power cycle that loads a new /mods/active, with no expect-mods '
                               'before it: a mod the boot skipped would go unseen' % (name, op))
@@ -516,6 +669,10 @@ def plan_rules(steps, stock_flash=False, here='.', unit='rytm'):
         flags.append('mods-active with no power-cycle after it in this plan: the new active loads at the next '
                      'boot (the base flashed over itself in its own plan), and the plan after that boot starts '
                      'with expect-mods')
+    if armed is not None:
+        flags.append('mods-plant-armed [%s] with no power-cycle after it in this plan: /mods/.armed stays until '
+                     'a boot with mods, which then skips them once (a stock flash leaves it for the base\'s next '
+                     'boot)' % armed)
     for folder, name in sorted(put.items()):
         flags.append('mods-put %s [%s] with no mods-remove after it in this plan: a later plan removes it '
                      '(mods-remove "%s") before the stock flash, or stock boots with the .elemod on /mods'

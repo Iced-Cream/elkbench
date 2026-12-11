@@ -170,6 +170,87 @@ class Parse(unittest.TestCase):
                             here=self.d)
         self.assertFalse([x for x in r['flags'] if 'REMOVES EVERYTHING' in x], r['flags'])
 
+    def test_plant_armed(self):
+        self.assertEqual(modsteps.parse('mods-plant-armed', self.d), dict(op='mods-plant-armed'))
+        with self.assertRaises(ValueError):
+            modsteps.parse('mods-plant-armed .armed', self.d)
+
+    def test_expect_mods_file(self):
+        st = modsteps.parse('expect-mods-file .armed "/mods/~T A/~T B/x.elemod" "~T A/" "not=~T A/y.elemod" not=/z',
+                            self.d)
+        self.assertEqual(st['paths'], [(False, [], '.armed', False), (False, ['~T A', '~T B'], 'x.elemod', False),
+                                       (False, [], '~T A', True), (True, ['~T A'], 'y.elemod', False),
+                                       (True, [], 'z', False)])
+        self.assertTrue(modsteps.is_mods_step('expect-mods-file x'))
+        for bad in ('expect-mods-file', 'expect-mods-file not=', 'expect-mods-file "~T A//x"',
+                    'expect-mods-file ../x', 'expect-mods-file "a/./b"', 'expect-mods-file a/b/c/d/e.elemod',
+                    'expect-mods-file /mods/', 'expect-mods-file a\\\\b'):
+            with self.assertRaises(ValueError, msg=bad):
+                modsteps.parse(bad, self.d)
+        modsteps.parse('expect-mods-file a/b/c/d.elemod a/b/c/', self.d)      # 3 folders deep: fine
+
+
+class ExpectFiles(unittest.TestCase):
+    """expect-mods-file's verdict over listings (modsteps.expect_files)."""
+    TREE = {'': [('active', False), ('OWNER.elemod', False), ('~T A', True), ('.build', False)],
+            '~T A': [('x.elemod', False), ('~T B', True)], '~T A/~T B': [('y.elemod', False)]}
+
+    def run_(self, line, tree=None, dots=False):
+        asked = []
+        tree = self.TREE if tree is None else tree
+
+        def ls(rel):
+            asked.append(rel)
+            return tree.get(rel)
+        ok, lines, dot = modsteps.expect_files(modsteps.parse(line, '.')['paths'], ls, dots)
+        return ok, '\n'.join(lines), dot, asked
+
+    def test_present_and_absent(self):
+        ok, out, _, asked = self.run_('expect-mods-file OWNER.elemod "~T A/~T B/y.elemod" "~T A/~T B/" '
+                                      '"not=~T A/z.elemod" "not=~T C/q.elemod" .build')
+        self.assertTrue(ok, out)
+        self.assertEqual(asked, ['', '~T A', '~T A/~T B'])           # each listing once; ~T C never asked
+        ok, out, _, _ = self.run_('expect-mods-file "~T A/z.elemod" "not=~T A/X.ELEMOD"')
+        self.assertFalse(ok)
+        self.assertIn('FAIL: /mods/~T A/z.elemod not listed', out)
+        self.assertIn('FAIL: not=/mods/~T A/X.ELEMOD: listed as x.elemod', out)
+        self.assertIn('/mods/~T A as listed: 2 rows', out)
+
+    def test_cut_or_missing_listing_fails(self):
+        cut = dict(self.TREE, **{'~T A': [('f%d' % i, False) for i in range(254)]})
+        for line in ('expect-mods-file "~T A/x.elemod"', 'expect-mods-file "not=~T A/none"',
+                     'expect-mods-file "not=~T A/~T B/none"'):
+            ok, out, _, asked = self.run_(line, cut)
+            self.assertFalse(ok, line)
+            self.assertIn('lists 254 rows, where a listing may be cut (254)', out)
+            self.assertNotIn('~T A/~T B', asked)
+        ok, out, _, _ = self.run_('expect-mods-file not=none', {})
+        self.assertFalse(ok)
+        self.assertIn('/mods could not be listed', out)
+        ok, out, _, _ = self.run_('expect-mods-file "not=~T A/none"', dict(self.TREE, **{'~T A': None}))
+        self.assertFalse(ok)
+        self.assertIn('/mods/~T A could not be listed', out)
+        ok, out, _, _ = self.run_('expect-mods-file "not=~T A/none"',
+                                  dict(self.TREE, **{'~T A': [('f%d' % i, False) for i in range(253)]}))
+        self.assertTrue(ok, out)                                       # 253 rows: trusted
+
+    def test_dots(self):
+        ok, out, dot, _ = self.run_('expect-mods-file not=.armed')
+        self.assertFalse(ok)
+        self.assertIn('absence not shown', out)
+        ok, out, dot, _ = self.run_('expect-mods-file not=.armed not=.store', dots=True)
+        self.assertTrue(ok, out)
+        ok, out, dot, _ = self.run_('expect-mods-file not=.store')    # a route-made dot name: always listed
+        self.assertTrue(ok, out)
+        tree = dict(self.TREE, **{'': self.TREE[''] + [('.armed', False)]})
+        ok, out, dot, _ = self.run_('expect-mods-file .armed', tree)
+        self.assertTrue(ok and dot, out)
+        ok, out, dot, _ = self.run_('expect-mods-file .build')
+        self.assertTrue(ok and not dot, out)
+        ok, out, dot, _ = self.run_('expect-mods-file .armed')
+        self.assertFalse(ok)
+        self.assertIn('only a DL_TEST_ARMED 0.1 route lists dot files', out)
+
 
 class Expect(unittest.TestCase):
     def test_pass(self):
@@ -406,6 +487,51 @@ class Rules(unittest.TestCase):
     def test_bad_step_is_an_error(self):
         steps = [('start', ['expect-screen s']), ('set', ['say proves setup: x', 'mods-put MINE a.elemod'])]
         self.assertTrue(any('~T' in e for e in self.check(steps)['errors']))
+
+    def test_expect_mods_file_is_an_assertion(self):
+        steps = [('start', ['expect-screen s']),
+                 ('works', ['say proves works: the folder is there', 'expect-mods-file "~T T/"']),
+                 ('kept', ['say proves set-and-kept: nothing there', 'expect-mods-file not=none.elemod'])]
+        errors = self.check(steps)['errors']
+        self.assertFalse(any('machine assertion' in e for e in errors), errors)
+        steps = [('start', ['expect-screen s']), ('works', ['say proves works: planted', 'mods-plant-armed'])]
+        self.assertTrue(any('machine assertion' in e for e in self.check(steps)['errors']))
+
+    def test_plant_armed_is_a_write(self):
+        steps = [('start', ['mods-plant-armed', 'expect-screen s'])]
+        self.assertTrue(any('before the first expect-screen' in e for e in self.check(steps)['errors']))
+        r = self.check([('after', ['mods-plant-armed'])], flash='stock.syx', stock=True, os_file='b.syx')
+        self.assertTrue(any('stock has no /mods' in e for e in r['errors']))
+
+    def test_plant_armed_flag_without_boot(self):
+        steps = [('start', ['expect-screen s']),
+                 ('plant', ['say proves works: planted', 'mods-plant-armed', 'expect-mods-file .armed'])]
+        r = self.check(steps)
+        self.assertTrue(any('mods-plant-armed [plant] with no power-cycle' in f for f in r['flags']), r['flags'])
+        steps[1][1].append('power-cycle')
+        self.assertFalse(any('mods-plant-armed' in f for f in self.check(steps)['flags']))
+
+    def test_not_dot_needs_a_dot_listed_first(self):
+        steps = [('start', ['expect-screen s']),
+                 ('gone', ['say proves works: gone', 'expect-mods-file not=.armed'])]
+        self.assertTrue(any('only a DL_TEST_ARMED 0.1 route lists dot files' in e for e in self.check(steps)['errors']))
+        steps[1][1].insert(1, 'mods-plant-armed')
+        self.assertFalse(any('dot files' in e for e in self.check(steps)['errors']))
+        steps[1][1][1] = 'expect-mods-file .armed'
+        self.assertFalse(any('dot files' in e for e in self.check(steps)['errors']))
+        steps[1][1][2] = 'expect-mods-file not=.store'                      # the route's own: fine
+        steps[1][1].pop(1)
+        self.assertFalse(any('dot files' in e for e in self.check(steps)['errors']))
+
+    def test_armed_boot_accepts_expect_status(self):
+        """After a boot with .armed planted the loader skips mods, so expect-mods fails by design:
+        expect-status (the skip line) shows the boot before keys instead."""
+        steps = [('start', ['expect-screen s']),
+                 ('load', ['say proves setup: mods', 'mods-put "~T T" a.elemod', 'mods-active "~T T/a.elemod"',
+                           'mods-plant-armed', 'power-cycle', 'expect-status skipped:', 'tap PLAY'])]
+        self.assertFalse(any('no expect-mods' in e for e in self.check(steps)['errors']))
+        steps[1][1].remove('mods-plant-armed')                     # a plain boot: expect-mods still needed
+        self.assertTrue(any('no expect-mods' in e for e in self.check(steps)['errors']))
 
     def test_flag_put_without_remove(self):
         steps = [('start', ['expect-screen s']), ('set', ['say proves setup: x', 'mods-put "~T T" a.elemod'])]

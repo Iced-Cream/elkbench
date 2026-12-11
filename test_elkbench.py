@@ -82,6 +82,8 @@ op, rest = a[0], a[1:]
 def save():
     json.dump(m, open(st, 'w'))
 if op == 'ls':
+    if os.environ.get('FAKE_LS_FAIL') in ('*', rest[0] if rest else ''):   # the listing cannot be read
+        print('REFUSED: no answer'); sys.exit(2)
     pre = rest[0] + '/' if rest else ''
     names = sorted({k[len(pre):].split('/')[0] + ('/' if '/' in k[len(pre):] else '') for k in m if k.startswith(pre)})
     for n in names:
@@ -108,6 +110,15 @@ elif op == 'active':
 elif op == 'get':
     body = open(os.environ['FAKE_STATUS']).read() if rest[0] == '.status' else m[rest[0]]
     open(rest[2], 'w').write(body)
+elif op == 'plant-armed':
+    armed = os.environ.get('FAKE_ARMED', '')
+    if armed == 'policy':
+        print('refused (write policy): no'); sys.exit(3)
+    if armed == 'route':                    # not a DL_TEST_ARMED build: the route refuses dot names
+        print('REFUSED: /mods/.armed: Invalid name'); sys.exit(2)
+    if armed != 'hidden':                   # hidden: taken but never listed (a route that hides dot files)
+        m['.armed'] = '61726d65640a'
+    save(); print('UPLOADED /mods/.armed')
 elif op == 'restore-active':
     m['active'] = open(rest[0]).read(); save()
 elif op == 'rm':
@@ -319,6 +330,92 @@ class ModsSteps(unittest.TestCase):
         rc, out = self.run_step('expect-mods 2 loaded')                     # a failed expect-mods shows it too
         self.assertEqual(rc, 1)
         self.assertIn('  | p loaded 0 0', out)
+
+    def test_plant_armed(self):
+        """mods-plant-armed: modsgate plant-armed, then /mods listed with .armed in it; a policy refusal
+        (exit 3), a route refusal (exit 2: not a DL_TEST_ARMED build) or no .armed listed after fails."""
+        self.addCleanup(os.environ.pop, 'FAKE_ARMED', None)
+        for armed, says in (('policy', 'the write policy refused /mods/.armed (refused (write policy): no)'),
+                            ('route', 'not a DL_TEST_ARMED build'),
+                            ('hidden', 'uploaded, but /mods does not list it')):
+            os.environ['FAKE_ARMED'] = armed
+            rc, out = self.run_step('mods-plant-armed')
+            self.assertEqual(rc, 1, (armed, out))
+            self.assertIn(says, out)
+            self.assertNotIn('.armed', self.mods())
+        self.assertNotIn(('rytm', 'emulator'), self.s.mods_dots)
+        os.environ['FAKE_ARMED'] = ''
+        rc, out = self.run_step('mods-plant-armed')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok mods-plant-armed: /mods/.armed planted and listed', out)
+        self.assertIn('.armed', self.mods())
+        self.assertIn(('rytm', 'emulator'), self.s.mods_dots)
+
+    def test_plant_armed_cut_listing(self):
+        """A /mods listing of 254+ rows after the plant may be cut: not shown planted."""
+        m = self.mods()
+        m.update({'~T F%03d.elemod' % i: '00' for i in range(260)})
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump(m, fh)
+        rc, out = self.run_step('mods-plant-armed')
+        self.assertEqual(rc, 1)
+        self.assertIn('the listing may be cut', out)
+
+    def test_expect_mods_file(self):
+        """expect-mods-file: present and absent, in folders, from fresh listings; a folder not listed
+        is never listed itself; an unreadable or cut listing fails either form."""
+        self.assertEqual(self.run_step('mods-put "~T BASE" a.elemod')[0], 0)
+        rc, out = self.run_step('expect-mods-file OWNER.elemod "~T BASE/a.elemod" "~T BASE/" '
+                                '"not=~T BASE/b.elemod" "not=~T NONE/x.elemod" not=owner.elemod.new')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok expect-mods-file: 6 path(s)', out)
+        self.assertIn('its folder /mods/~T NONE is not listed', out)
+        with open(os.path.join(self.s.folder('rytm'), 'emulator', 'mods-steps.log'), encoding='utf-8') as fh:
+            self.assertNotIn('ls ~T NONE', fh.read())               # never asked for a folder not listed
+        for line, says in (('expect-mods-file "~T BASE/b.elemod"', 'FAIL: /mods/~T BASE/b.elemod not listed'),
+                           ('expect-mods-file "~T BASE"', 'not listed (listed as ~T BASE/)'),   # a folder, not a file
+                           ('expect-mods-file not=owner.ELEMOD', 'listed as OWNER.elemod'),       # any case
+                           ('expect-mods-file "~T NONE/x.elemod"', 'its folder is not listed')):
+            rc, out = self.run_step(line)
+            self.assertEqual(rc, 1, (line, out))
+            self.assertIn(says, out)
+            self.assertIn('/mods as listed:', out)
+        self.addCleanup(os.environ.pop, 'FAKE_LS_FAIL', None)
+        os.environ['FAKE_LS_FAIL'] = '~T BASE'                       # the folder's listing fails
+        rc, out = self.run_step('expect-mods-file "not=~T BASE/b.elemod"')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('/mods/~T BASE could not be listed, so nothing is judged from it', out)
+        os.environ['FAKE_LS_FAIL'] = '*'
+        rc, out = self.run_step('expect-mods-file not=nothing.elemod')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('FAIL: not=/mods/nothing.elemod: /mods could not be listed', out)
+
+    def test_expect_mods_file_cut_listing(self):
+        m = self.mods()
+        m.update({'F%03d.elemod' % i: '00' for i in range(253)})     # 255 rows with OWNER and active
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump(m, fh)
+        for line in ('expect-mods-file OWNER.elemod', 'expect-mods-file not=nothing.elemod'):
+            rc, out = self.run_step(line)
+            self.assertEqual(rc, 1, (line, out))
+            self.assertIn('lists 255 rows, where a listing may be cut (254)', out)
+
+    def test_expect_mods_file_dots(self):
+        """not=.armed passes only after a listing this session showed a dot file (a DL_TEST_ARMED 0.1
+        route): a route that hides dot files would show it absent whatever it holds."""
+        rc, out = self.run_step('expect-mods-file not=.armed')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('absence not shown', out)
+        self.assertEqual(self.run_step('mods-plant-armed')[0], 0)
+        rc, out = self.run_step('expect-mods-file .armed')
+        self.assertEqual(rc, 0, out)
+        m = self.mods()
+        m.pop('.armed')                                     # the boot deleted it
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump(m, fh)
+        rc, out = self.run_step('expect-mods-file not=.armed not=.status.bak')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('absent, as expected: not=/mods/.armed', out)
 
     def test_data_text(self):
         """data text /mods/NAME: the file read through modsgate get, shown as plain text."""

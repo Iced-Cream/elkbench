@@ -377,7 +377,7 @@ def is_stage_step(line):
     """A step elkbench runs itself between parts of a plan: `power-cycle`, `replug-usb`,
     `usb-audio play SECS`, or a
     Drive Loader step (modsteps.py: mods-put, mods-active, expect-mods, expect-status, mods-remove,
-    mods-clear-refused)."""
+    mods-clear-refused, mods-backup, telos, mods-plant-armed, expect-mods-file)."""
     return is_power_cycle(line) or is_replug_usb(line) or is_usb_audio_play(line) or modsteps.is_mods_step(line)
 
 
@@ -1100,6 +1100,8 @@ class Session:
                                           # there was none), until written back
         self.mods_gone = {}               # unit -> {'/mods/~T X': (step no, time, /mods after)}: a hardware
                                           # mods-remove removed it and listed /mods without it
+        self.mods_dots = set()            # (unit, target) where a /mods listing showed a dot file (.armed): only
+                                          # a DL_TEST_ARMED 0.1 route lists them, so only then is not=.NAME shown
         self.flashed_at = {}              # unit -> step no of this session's last hardware flash
         self.din_claims = {}              # DIN interface device (din-NAME) -> the unit it was claimed for
         self.din_pending = []             # hardware runs' DIN probes not read yet: {unit, devs, result}
@@ -3137,7 +3139,10 @@ class Daemon:
                         % (l, path, os.path.basename(f), d, n) for l, f, d, n, path in info.get('drive_puts') or []) +
                 ('\n  /mods/active: saved to the run folder before the first mods-active, written back by '
                  'mods-active restore or at release' if any(modsteps.op_of(l) == 'mods-active'
-                                                           for l in info['mods_steps']) else '')))
+                                                           for l in info['mods_steps']) else '') +
+                ('\n  /mods/.armed: planted by mods-plant-armed (a DL_TEST_ARMED loader build only); the next boot '
+                 'with mods skips them once and deletes it; release does not remove it' if any(
+                     modsteps.op_of(l) == 'mods-plant-armed' for l in info['mods_steps']) else '')))
         shared = plancheck.shared_refs(infos)
         if shared:
             raise Refused('; '.join(shared))
@@ -4769,7 +4774,40 @@ class Daemon:
                     if rc:
                         return 1, out
                     said += out
-                else:                                       # expect-mods, expect-status
+                elif step['op'] == 'mods-plant-armed':
+                    # modsgate plant-armed asks the write policy (.armed: its own path rule, no manifest
+                    # entry) and uploads it; only a DL_TEST_ARMED route takes it. Then /mods listed.
+                    rc, out = self.modsgate(s, unit, tgt, log, 'plant-armed', timeout=120)
+                    why = ' / '.join(l.strip() for l in out.splitlines()
+                                     if l.strip().startswith(('REFUSED', 'refused')))
+                    if rc == 3:
+                        return 1, 'fail mods-plant-armed: the write policy refused /mods/.armed (%s): nothing sent\n' % why
+                    if rc == 2:
+                        return 1, ('fail mods-plant-armed: the unit refused /mods/.armed (%s): the loader is not a '
+                                   'DL_TEST_ARMED build (only such a build\'s route takes .armed; every other one '
+                                   'refuses dot names)\n' % (why or 'modsgate exit 2'))
+                    if rc:
+                        return 1, 'fail mods-plant-armed: modsgate plant-armed exit %d%s\n' % (rc, ': ' + why if why else '')
+                    rc, out = self.modsgate(s, unit, tgt, log, 'ls')
+                    rows = mods_rows(out) if not rc else None
+                    if rows is None or len(rows) >= MODS_LIST_TRUST or ('.armed', False) not in rows:
+                        return 1, 'fail mods-plant-armed: /mods/.armed not shown planted (%s)\n' % (
+                            'ls exit %d' % rc if rows is None else 'the listing may be cut (%d rows)' % len(rows)
+                            if len(rows) >= MODS_LIST_TRUST else 'uploaded, but /mods does not list it')
+                    s.mods_dots.add((unit, tgt))
+                    said.append('ok mods-plant-armed: /mods/.armed planted and listed (the next boot with mods skips '
+                                'them once and deletes it)')
+                elif step['op'] == 'expect-mods-file':
+                    def ls(rel):
+                        rc, out = self.modsgate(s, unit, tgt, log, *(['ls', rel] if rel else ['ls']), timeout=120)
+                        return mods_rows(out) if not rc else None
+                    ok, lines, dot = modsteps.expect_files(step['paths'], ls, (unit, tgt) in s.mods_dots)
+                    if not ok:
+                        return 1, '\n'.join(lines + ['fail expect-mods-file']) + '\n'
+                    if dot:
+                        s.mods_dots.add((unit, tgt))
+                    said += lines
+                elif step['op'] in ('expect-mods', 'expect-status'):
                     got = os.path.join(folder, 'mods-status-%s.txt' % time.strftime('%H%M%S'))
                     rc, _ = self.modsgate(s, unit, tgt, log, 'get', '.status', '--out', got, timeout=120)
                     if rc or not os.path.isfile(got):
@@ -4783,6 +4821,8 @@ class Daemon:
                     if not ok:
                         return 1, '\n'.join(lines + ['fail %s (%s)' % (step['op'], got)]) + '\n'
                     said += lines
+                else:
+                    return 1, 'fail %s: elkbench has no runner for this mods step\n' % step['op']
                 return 0, '\n'.join(said) + '\n'
             finally:
                 with open(os.path.join(folder, 'mods-steps.log'), 'a', encoding='utf-8') as fh:
