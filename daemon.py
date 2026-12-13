@@ -50,6 +50,7 @@ from concurrent.futures import ThreadPoolExecutor
 import batch
 import plancheck
 import modsteps
+import emuruntime
 
 WINDOWS = os.name == 'nt'
 if WINDOWS:
@@ -377,8 +378,10 @@ def is_stage_step(line):
     """A step elkbench runs itself between parts of a plan: `power-cycle`, `replug-usb`,
     `usb-audio play SECS`, or a
     Drive Loader step (modsteps.py: mods-put, mods-active, expect-mods, expect-status, mods-remove,
-    mods-clear-refused, mods-backup, telos, mods-plant-armed, expect-mods-file)."""
-    return is_power_cycle(line) or is_replug_usb(line) or is_usb_audio_play(line) or modsteps.is_mods_step(line)
+    mods-clear-refused, mods-backup, telos, mods-plant-armed, expect-mods-file), or a scripted
+    runtime step in the emulator (emuruntime.py: runtime-start, runtime-wait)."""
+    return is_power_cycle(line) or is_replug_usb(line) or is_usb_audio_play(line) or \
+        modsteps.is_mods_step(line) or emuruntime.is_runtime_step(line)
 
 
 def stage_steps(steps):
@@ -1354,6 +1357,7 @@ class Daemon:
         self.ports = {}                   # (unit, target) -> PortLock: one user per port
         self.last_midisrv = None          # midisrv's pids at the last hardware job (midi_lines)
         self.emulators = {}               # (session, unit) -> dict(proc, session, build, address)
+        self.runtimes = {}                # (session, unit) -> emuruntime.Runtime while one runs
         self.prune_guard = threading.Lock()   # one prune_emu_copies sweep at a time
         self.dialog = threading.Lock()
         self.passes_path = os.path.join(STATE, 'emulator-passes.json')
@@ -1468,6 +1472,9 @@ class Daemon:
         someone else, and driving it would change their test."""
         e = self.emulators.get((s.sid, unit))
         if e and e['proc'].poll() is None:
+            rt = self.runtimes.get((s.sid, unit))
+            if rt and not rt.proxy.stopped:     # a runtime-start runs: the next parts go through its proxy
+                return rt.proxy.analogrun_addr
             return e['address']
         if not UNITS[unit]['emu']:
             raise Refused('there is no %s emulator with USB MIDI' % unit)
@@ -1970,6 +1977,18 @@ class Daemon:
             vouched['start'] = home
         if stock_writes:              # left out otherwise, so earlier passes still count
             vouched['writes'] = sorted(stock_writes)
+        # runtime-start: the scripts a plan runs as the emulator's host are part of what its pass vouches for
+        try:
+            runtimes = emuruntime.check(steps, here)
+            names = [n for n, _ in steps]
+            if runtimes and settings.get('snapshot-after') in names:
+                emuruntime.check(steps, here, names.index(settings['snapshot-after']) + 1)
+        except ValueError as e:
+            raise Refused(str(e))
+        if runtimes:
+            if UNITS[unit].get('runner') is not True or not UNITS[unit].get('emu_exe'):
+                raise Refused('runtime-start runs on the Rytm and A4 emulators (analog-emu); not on the %s' % unit)
+            vouched['runtime'] = [(os.path.relpath(p, here), sha256(p), a) for p, a in runtimes]
         old_key = hashlib.sha256(json.dumps(vouched, sort_keys=True).encode()).hexdigest()
         if os_sha:                    # left out otherwise, so earlier passes still count
             vouched['os'] = os_sha
@@ -2013,6 +2032,7 @@ class Daemon:
                     old_key=old_key, os_file=os_file, os_sha=os_sha, flash=flash, flash_sha=flash_sha, refs=refs, writes=writes, stock_writes=stock_writes, setup=setup, din=bool(din),
                     audio_waits=audio_waits(steps), power_cycles=cycles, replugs=plugs, usb_audio=plays, home=home,
                     mods_steps=mods_lines, mods_files=mods_files, stages=stage_steps(steps),
+                    runtime=runtimes,
                     drive_puts=drive_puts,
                     name=settings.get('name') or os.path.splitext(os.path.basename(path))[0],
                     emulator=settings.get('emulator', 'no').lower() == 'yes', rel=rel)
@@ -2440,6 +2460,7 @@ class Daemon:
             finally:
                 job.ended = time.time()
                 self.last_use = time.time()
+                self.stop_runtime(job.sess.sid, job.unit)     # a run that failed before its runtime-wait
                 if port:
                     port.release()
                 self.log_line({'session': job.sess.sid, 'job': job.id, 'end': job.state,
@@ -3085,6 +3106,9 @@ class Daemon:
             info = self.plan_info(p)
             if info['emulator']:
                 raise Refused('%s is an emulator plan; approve the hardware plan' % p)
+            if info.get('runtime'):
+                raise Refused('%s has runtime-start steps: a scripted runtime runs in the emulator only, '
+                              'never on a unit; a hardware go needs a plan without them' % info['name'])
             if info['check']['errors']:
                 raise Refused('%s is refused by the plan checker: %s' % (
                     info['name'], '; '.join(info['check']['errors'])))
@@ -4317,6 +4341,8 @@ class Daemon:
         person has power cycled it by hand and said so (listen_done), as at a listen step. A
         `replug-usb` splits the same way (replug_stage); so do mods steps (mods_stage)."""
         unit, stages = info['unit'], []
+        if tgt == 'hardware' and any(emuruntime.is_runtime_step(l) for _, ls in steps for l in ls):
+            raise Refused('runtime-start and runtime-wait run in the emulator only, never on a unit')
         parts = stage_parts(steps)
         between = stage_steps(steps)
         cycles = sum(1 for l in between if is_power_cycle(l))
@@ -4333,6 +4359,8 @@ class Daemon:
             elif i and is_usb_audio_play(between[i - 1]):
                 u += 1
                 stages.append(self.usb_audio_stage(s, unit, job, tgt, between[i - 1], u, plays))
+            elif i and emuruntime.is_runtime_step(between[i - 1]):
+                stages.append(self.runtime_stage(s, unit, between[i - 1], here))
             elif i:
                 stages.append(self.mods_stage(s, unit, tgt, between[i - 1], here))
             if not part:
@@ -4359,6 +4387,64 @@ class Daemon:
             return p.returncode, p.stdout
         part.__name__ = 'part %d of the plan' % n
         return part
+
+    def runtime_stage(self, s, unit, line, here):
+        """A stage for a runtime-start or runtime-wait (emuruntime.py), on this session's emulator
+        only. runtime-start puts a proxy on the emulator's port and starts the script with --port
+        (its side of the proxy) and --out (a folder in the session's emulator folder); the plan's
+        next parts reach the emulator through the proxy's other side (emu_port). runtime-wait waits
+        up to SECS s for the script's end: exit 0 passes (a machine assertion), anything else or no
+        end fails; the proxy closes and later parts connect to the emulator directly again."""
+        step = emuruntime.parse(line)
+        key = (s.sid, unit)
+        if step[0] == 'start':
+            script, args = emuruntime.script_path(step[1], here), step[2]
+
+            def start(rc, out):
+                self.stop_runtime(*key)
+                e = self.emulators.get(key)
+                if not e or e['proc'].poll() is not None:
+                    return 1, 'fail runtime-start: this session has no %s emulator running\n' % unit
+                folder = os.path.join(s.folder(unit), 'emulator', 'runtime-%s-%s' % (
+                    os.path.splitext(os.path.basename(script))[0], time.strftime('%H%M%S')))
+                try:
+                    rt = emuruntime.Runtime(e['address'], script, args, folder, env=dict(s.env()))
+                except (OSError, ValueError) as x:
+                    return 1, 'fail runtime-start: %s\n' % x
+                self.runtimes[key] = rt
+                time.sleep(1)
+                if rt.proc.poll() is not None:
+                    code, tail = rt.wait(0)
+                    self.runtimes.pop(key, None)
+                    return 1, 'fail runtime-start: %s ended at once (exit %s)\n%s\n' % (
+                        os.path.basename(script), code, '\n'.join(tail))
+                return 0, 'ok runtime-start %s (sha256 %s) on the emulator at %s; log %s\n' % (
+                    os.path.basename(script), sha256(script), e['address'], folder)
+            start.__name__ = 'runtime-start %s (emulator only)' % os.path.basename(script)
+            return start
+
+        def wait(rc, out):
+            rt = self.runtimes.pop(key, None)
+            if not rt:
+                return 1, 'fail runtime-wait: no runtime runs\n'
+            code, tail = rt.wait(step[1])
+            said = '\n'.join('  ' + t for t in tail)
+            counts = ', '.join('%s %d' % kv for kv in rt.proxy.counts.items())
+            if code is None:
+                return 1, 'fail runtime-wait %d: the runtime did not end in %d s (stopped); proxy %s\n%s\n' % (
+                    step[1], step[1], counts, said)
+            if code:
+                return 1, 'fail runtime-wait: the runtime ended with exit %d; proxy %s; log %s\n%s\n' % (
+                    code, counts, rt.folder, said)
+            return 0, 'ok runtime-wait: the runtime passed (exit 0); proxy %s; log %s\n%s\n' % (
+                counts, rt.folder, said)
+        wait.__name__ = 'runtime-wait %d s' % step[1]
+        return wait
+
+    def stop_runtime(self, sid, unit):
+        rt = self.runtimes.pop((sid, unit), None)
+        if rt:
+            rt.stop()
 
     def mods_cmd(self, s, unit, tgt, *args):
         """-> (command, env) running modsgate on the unit under the claim, or on this session's
@@ -4951,6 +5037,8 @@ class Daemon:
         if tgt == 'hardware':
             if info['emulator']:
                 raise Refused('this is an emulator plan; give the hardware plan')
+            if info.get('runtime'):
+                raise Refused('this plan has runtime-start steps: a scripted runtime runs in the emulator only')
             if a.get('record_refs'):
                 raise Refused('references are recorded in the emulator only')
             self.check_hardware(s, [unit])
@@ -6797,7 +6885,8 @@ D = None
 SECRET = None
 STARTED = time.time()                     # main() sets it again
 GATE = threading.Lock()                   # one hello at a time decides on a restart
-CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, elklock.__file__)]
+CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, emuruntime.__file__,
+                                       elklock.__file__)]
 
 
 class Handler(socketserver.StreamRequestHandler):

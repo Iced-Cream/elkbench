@@ -31,6 +31,13 @@ What a plan must carry (see docs/testing-practices.md, "Plan checker and templat
   come last and hold only read-only steps (dump, peek-set, stats, ping, shot, wait, say). The
   runner runs them only when an earlier section failed, at once, and they never change the
   verdict, so they need no `say proves` line. A passing emulator run never runs them: a failing control does.
+- **A scripted host in the emulator (`runtime-start SCRIPT [ARGS]` ... `runtime-wait SECS`).**
+  elkbench runs SCRIPT (a .py file in the plan's folder or below it) as the host on the emulator's
+  USB MIDI port, through a proxy that hands it the box's SysEx with the runtime head (F0 7D 45 58)
+  and the plan's other steps everything else. `runtime-wait` passes when the script exits 0 within
+  SECS s: a machine assertion. Emulator only: a hardware go or run refuses a plan with them, so a
+  feature proved only this way is a named gap on the unit. Each start has its wait, with no power
+  cycle, replug or mods step between; never in the setup or a (hardware) section.
 - **A key that stops the firmware (`tap-noreply KEY`).** After it, until the next `power-cycle` or
   `replug-usb`, the unit is expected not to answer: only `try` readouts (`try ping`, `try dump ...`,
   `try shot ...`), `say`, `wait` and `listen` may follow. A `try` readout logs "no answer" instead of
@@ -44,11 +51,12 @@ import modsteps
 PROVES = ('setup', 'set-and-kept', 'works', 'evidence')
 # steps whose failure stops the run: machine assertions
 ASSERT_OPS = ('expect-screen', 'audio-dropouts', 'audio-compare', 'stats', 'ping', 'expect-mods', 'expect-status',
-              'drive-put-wait', 'mods-clear-refused', 'telos', 'mods-backup', 'expect-mods-file')
+              'drive-put-wait', 'mods-clear-refused', 'telos', 'mods-backup', 'expect-mods-file',
+              'runtime-wait')         # runtime-wait: the scripted runtime's exit 0 (emulator only)
 # steps that change what the unit holds or a value on it (keys only move through the UI)
 WRITE_OPS = ('save-project', 'save-kit', 'send', 'cc', 'nrpn', 'note', 'bend', 'at', 'pc', 'spp', 'turn', 'pad',
              'padplay', 'mods-put', 'mods-active', 'mods-remove', 'tap-noreply', 'drive-put',
-             'mods-clear-refused', 'telos', 'mods-plant-armed')
+             'mods-clear-refused', 'telos', 'mods-plant-armed', 'runtime-start')
 # steps that need a remote-key path in the OS (analoghealth, or a remote-only build)
 KEY_OPS = ('tap', 'hold', 'release', 'keys', 'turn', 'pad', 'padplay', 'tap-noreply')
 # steps that only move through menus or look: nothing between a save and a check but these

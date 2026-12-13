@@ -634,7 +634,7 @@ class RestartForNewerCode(unittest.TestCase):
         self.code = os.path.join(TMP, 'code')
         shutil.rmtree(self.code, ignore_errors=True)
         os.makedirs(self.code)
-        for f in ('daemon.py', 'launcher.py', 'batch.py', 'plancheck.py', 'modsteps.py'):
+        for f in ('daemon.py', 'launcher.py', 'batch.py', 'plancheck.py', 'modsteps.py', 'emuruntime.py'):
             shutil.copy(os.path.join(HERE, f), self.code)
         shutil.copytree(os.path.join(HERE, 'elklock'), os.path.join(self.code, 'elklock'),
                         ignore=shutil.ignore_patterns('__pycache__'))
@@ -2128,6 +2128,61 @@ class InProcess(unittest.TestCase):
         build = os.path.join(TMP, 'os', 'test-build.syx')
         with self.assertRaisesRegex(daemon.Refused, 'replug-usb, usb-audio or mods steps: batches do not run those yet'):
             self.d.t_batch(self.s, {'plan': plan, 'variants': [{}], 'build': build})
+
+    def test_runtime_steps_are_stage_steps(self):
+        steps = [('a', ['tap NO', 'runtime-start rt/host.py --x 1', 'expect-screen x 1', 'runtime-wait 20', 'ping'])]
+        self.assertTrue(daemon.is_stage_step('runtime-start rt/host.py'))
+        self.assertTrue(daemon.is_stage_step('runtime-wait 20'))
+        self.assertEqual(daemon.stage_steps(steps), ['runtime-start rt/host.py --x 1', 'runtime-wait 20'])
+        self.assertEqual(len(daemon.stage_parts(steps)), 3)
+
+    @needs_runner
+    def test_runtime_plan_emulator_only(self, unit='rytm'):
+        """A plan with runtime-start / runtime-wait: its script's sha256 is part of the pass key;
+        the go request, a hardware run_plan and a hardware stage list refuse it (emulator only);
+        while a runtime runs, the next parts reach the emulator through its proxy."""
+        script = os.path.join(PLANS, 'rt', 'host.py')
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, 'w', encoding='utf-8') as fh:
+            fh.write('import sys\nsys.exit(0)\n')
+        plan = os.path.join(PLANS, 'runtime-%s.txt' % unit)
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write(read(self.sample('power-cycle.txt', unit)).replace(
+                'power-cycle\n', 'runtime-start rt/host.py --expect session\nexpect-screen global-menu 2\nruntime-wait 20\n').replace(
+                'name = power cycle', 'name = runtime').replace('out = runs', 'out = runs-runtime'))
+        info = self.d.plan_info(plan)
+        self.assertEqual([os.path.basename(p) for p, _a in info['runtime']], ['host.py'])
+        self.assertEqual(info['stages'], ['runtime-start rt/host.py --expect session', 'runtime-wait 20'])
+        key = info['key']
+        with open(script, 'a', encoding='utf-8') as fh:
+            fh.write('# changed\n')
+        self.assertNotEqual(self.d.plan_info(plan)['key'], key)
+        with self.assertRaisesRegex(daemon.Refused, 'emulator only'):
+            self.d.go_request(self.s, {'plans': [plan]})
+        with self.assertRaisesRegex(daemon.Refused, 'emulator only'):
+            self.d.plan_stages(self.s, info, None, 'hardware', info['steps'])
+        for change, why in ((lambda t: t.replace('runtime-wait 20\n', ''), 'no runtime-wait after it'),
+                            (lambda t: t.replace('rt/host.py', '../host.py'), 'plan\'s folder|no such file'),
+                            (lambda t: t.replace('--expect session', '--port tcp:127.0.0.1:1'), 'gives the script'),
+                            (lambda t: t.replace('unit = %s' % unit, 'unit = digitone'), 'Rytm and A4|digihealth')):
+            bad = os.path.join(PLANS, 'runtime-bad.txt')
+            with open(bad, 'w', encoding='utf-8') as fh:
+                fh.write(change(read(plan)))
+            with self.assertRaisesRegex(daemon.Refused, why, msg=why):
+                self.d.plan_info(bad)
+
+        class Rt:                                   # a runtime of this session: emu_port gives its proxy
+            proxy = types.SimpleNamespace(stopped=False, analogrun_addr='tcp:127.0.0.1:9')
+        self.d.emulators[(self.s.sid, unit)] = {'proc': types.SimpleNamespace(poll=lambda: None),
+                                                'address': 'tcp:127.0.0.1:8'}
+        try:
+            self.d.runtimes[(self.s.sid, unit)] = Rt()
+            self.assertEqual(self.d.emu_port(self.s, unit), 'tcp:127.0.0.1:9')
+            Rt.proxy.stopped = True
+            self.assertEqual(self.d.emu_port(self.s, unit), 'tcp:127.0.0.1:8')
+        finally:
+            self.d.runtimes.pop((self.s.sid, unit), None)
+            self.d.emulators.pop((self.s.sid, unit), None)
 
     @needs_runner
     def test_replug_usb_run_plan(self, unit='rytm'):

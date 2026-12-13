@@ -135,6 +135,21 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   step "not tested in the emulator". Each replug needs a machine assertion after it (`ping`,
   `expect-screen`; a `try` does not count), and a plan with one cannot flash or put it in a
   `(hardware)` section or the setup.
+- **`runtime-start SCRIPT [ARGS]` ... `runtime-wait SECS`**: plan steps on lines of their own,
+  **emulator only** (Rytm and A4 analog-emu; `emuruntime.py`). For a mod that talks to a host over
+  USB MIDI (the expander link, SysEx `F0 7D 45 58`): elkbench puts a proxy on the session
+  emulator's TCP port and runs SCRIPT (a `.py` file in the plan's folder or below it) with
+  `--port tcp:127.0.0.1:P` (its side of the proxy) and `--out FOLDER` (`runtime-<name>-<time>` in
+  the session's emulator folder) plus ARGS. The box's SysEx with that head goes to the script;
+  everything else, and the plan's next parts, go to analogrun through the proxy's other side
+  (whole messages each way, never interleaved). `runtime-wait SECS` (1-600) waits for the script:
+  exit 0 passes (a machine assertion), any other exit or no end within SECS fails; the proxy
+  then closes and later parts reach the emulator directly. The script's sha256 is part of the
+  plan's pass key. Each start needs its wait, with no power cycle, replug or mods step between;
+  not in the setup or a `(hardware)` section; a batch runs only start runs before them (run_plan target emulator
+  with build). A hardware go, run_plan target hardware and the hardware stage list refuse a plan
+  that has them: what only a runtime proves is a named gap on the unit. The units' send filter
+  and write policy are not changed: the script only ever reaches the emulator's own port.
 - **`usb-audio play SECS`**: a plan step on a line of its own (Rytm, SECS 1-600): a computer plays
   SECS s of audio to the Rytm's class-compliant USB audio device ("Speakers": USB CONFIG = USB
   AUDIO/MIDI, interface 1 alternate setting 1, OUT 0x03 with feedback 0x82), then closes it
