@@ -40,6 +40,17 @@ class Steps(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 er.parse(bad)
 
+    def test_windows_paths_kept(self):
+        """Backslashes are ordinary characters: a Windows path reaches the script as written;
+        quotes still group and `#` still starts a comment."""
+        line = r'runtime-start rt/xrt.py --root D:\Development\Projects\A4MKII\work\sidecar-core ' \
+               r'--sim "D:\My Dir\expander-runtime" --box a4mk2  # the A4'
+        self.assertEqual(er.parse(line), ('start', 'rt/xrt.py', [
+            '--root', r'D:\Development\Projects\A4MKII\work\sidecar-core',
+            '--sim', r'D:\My Dir\expander-runtime', '--box', 'a4mk2']))
+        self.assertTrue(er.is_runtime_step(r'runtime-start rt\xrt.py --root D:\x'))
+        self.assertEqual(er.parse(r'runtime-start rt\xrt.py')[1], r'rt\xrt.py')
+
     def test_script_path(self):
         self.assertEqual(er.script_path('rt/host.py', self.here),
                          os.path.realpath(os.path.join(self.here, 'rt', 'host.py')))

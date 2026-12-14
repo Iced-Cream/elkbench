@@ -29,9 +29,20 @@ WAIT_MAX = 600                              # s: the longest runtime-wait
 LIFE_MAX = 1800                             # s: a runtime still running then is stopped
 
 
+def split_words(line):
+    """A step line -> its words: quotes group as in a shell and `#` starts a comment, but a
+    backslash is an ordinary character, so a Windows path (`--root D:\\Development\\...`)
+    reaches the script as written (shlex.split would drop every backslash)."""
+    lex = shlex.shlex(line, posix=True)
+    lex.whitespace_split = True
+    lex.escape = ''
+    lex.commenters = '#'
+    return list(lex)
+
+
 def is_runtime_step(line):
     """`runtime-start SCRIPT [ARGS...]` or `runtime-wait SECS` (a line of its own)."""
-    w = shlex.split(line.split(';')[0], comments=True)
+    w = split_words(line.split(';')[0])
     return bool(w) and w[0].lower() in ('runtime-start', 'runtime-wait')
 
 
@@ -39,7 +50,7 @@ def parse(line):
     """-> ('start', script, args) or ('wait', secs); ValueError when malformed."""
     if ';' in line:
         raise ValueError('%r: a runtime step is a line of its own' % line)
-    w = shlex.split(line, comments=True)
+    w = split_words(line)
     op = w[0].lower()
     if op == 'runtime-wait':
         if len(w) != 2 or not w[1].isdigit() or not 1 <= int(w[1]) <= WAIT_MAX:
@@ -100,7 +111,7 @@ def check(steps, here, setup=None):
 
 
 def _other_stage(line):
-    w = shlex.split(line.split(';')[0], comments=True)
+    w = split_words(line.split(';')[0])
     return bool(w) and (w[0].lower() in ('power-cycle', 'replug-usb', 'usb-audio')
                         or w[0].lower().startswith('mods-') or w[0].lower() in ('expect-mods', 'expect-status',
                                                                                  'telos', 'expect-mods-file'))

@@ -5006,7 +5006,8 @@ class Daemon:
         unit = info['unit']
         job = Job(s, 'plan', unit, tgt, 'plan ' + info['name'])
         cycles = info['power_cycles']
-        staged = bool(cycles or info['replugs'] or info['usb_audio'] or info['mods_steps'])   # in parts, elkbench's own steps between
+        # in parts, elkbench's own steps between (runtime-start / runtime-wait too: the runner knows none of them)
+        staged = bool(cycles or info['replugs'] or info['usb_audio'] or info['mods_steps'] or info.get('runtime'))
         st, want = (a.get('start') or '').strip().lower() or None, None
         snap = None                         # the setup snapshot an emulator run resumes or saves
         if st:

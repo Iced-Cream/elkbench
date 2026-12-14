@@ -2185,6 +2185,42 @@ class InProcess(unittest.TestCase):
             self.d.emulators.pop((self.s.sid, unit), None)
 
     @needs_runner
+    def test_runtime_only_plan_runs_in_parts(self, unit='rytm'):
+        """A plan whose only stage steps are runtime-start / runtime-wait runs in parts in the
+        emulator: no part the runner gets holds a runtime step (it knows none: 'unknown step');
+        run_plan target hardware still refuses it."""
+        self.fake_power_off_emulator(unit)
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        script = os.path.join(PLANS, 'rt', 'host.py')
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, 'w', encoding='utf-8') as fh:
+            fh.write('import sys\nsys.exit(0)\n')
+        plan = os.path.join(PLANS, 'runtime-only-%s.txt' % unit)
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write(read(self.sample('power-cycle.txt', unit)).replace(
+                'power-cycle\n', 'runtime-start rt/host.py --root D:\\Development\\x\nexpect-screen global-menu 2\n'
+                'runtime-wait 20\n').replace('name = power cycle', 'name = runtime only').replace(
+                'out = runs', 'out = runs-runtime-only'))
+        info = self.d.plan_info(plan)
+        self.assertFalse(info['power_cycles'] or info['replugs'] or info['usb_audio'] or info['mods_steps'])
+        self.assertEqual(info['runtime'][0][1], ['--root', 'D:\\Development\\x'])   # the Windows path as written
+        build = os.path.join(TMP, 'os', 'test-build.syx')
+        self.d.guard_projects = lambda info, addr, cmd, folder: cmd
+        given, twin = [], self.d.twin
+        self.d.twin = lambda info, *a, **k: given.append(k.get('sections')) or twin(info, *a, **k)
+        self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator', 'build': build})
+        job, cmd = self.started[-1]
+        names = [c.__name__ if callable(c) else 'runner' for c in cmd]
+        self.assertIn('runtime-start host.py (emulator only)', names)
+        self.assertIn('runtime-wait 20 s', names)
+        self.assertLess(names.index('runtime-start host.py (emulator only)'), names.index('runtime-wait 20 s'))
+        self.assertTrue(given and all(given), given)               # only parts, never the whole plan
+        for sections in given:
+            self.assertFalse([l for _, ls in sections for l in ls if l.startswith('runtime-')], sections)
+        with self.assertRaisesRegex(daemon.Refused, 'emulator only'):
+            self.d.t_run_plan(self.s, {'plan': plan, 'target': 'hardware'})
+
+    @needs_runner
     def test_replug_usb_run_plan(self, unit='rytm'):
         """A replug-usb step splits the plan into parts. In the emulator: the same emulator goes on
         (no quit, no cold boot) and the next part reconnects; on the unit: the run waits for the
