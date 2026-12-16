@@ -86,7 +86,28 @@ instead of a flashed build per test (decided 2026-11-09).
                                    too (flagged in the go request); expect=RUNNING its refusal
       telos restart [back=S]       RESTART answered OK, then /mods listed again within S seconds
                                    (90 by default): the unit rebooted through APPLY & RESTART
-                                   TELOS names are `~T ` .elemod file names (31 bytes at most)
+                                   (protocol 2: /mods/.status read again by READ instead)
+      telos read NAME [save FILE] [expect=S]
+                                   READ (protocol 2: drive-loader-ar2 0.21, drive-loader-a4mk2 0.9)
+                                   of one file by name: .build, .status, .store, .units, active or a
+                                   listed entry (any name: a read only), into the evidence folder as
+                                   FILE (a bare file name; telos-read-NAME-HHMMSS.bin by default).
+                                   expect=NOT_FOUND passes on a name that is not there
+                                   TELOS names are `~T ` .elemod file names (31 bytes at most); read's
+                                   NAME is any name the loader reads
+
+Protocol 2 (decided 2026-12-16): drive-loader-ar2 0.21 and drive-loader-a4mk2 0.9 have no /mods Data
+route; TELOS INFO says protocol 2 and READ reads a file by name. Each mods step asks INFO first (no
+cache: a flash or restart changes the loader) and on protocol 2 or later works over TELOS:
+expect-mods and expect-status READ .status; expect-mods-file checks a top-level NAME against the
+ENTRY list (.build, .status, .store, .units and active by READ; a path with folders is refused: the
+library is flat); mods-backup READs .build, .status, .store, .units, active and every listed entry
+(partial: no pointer folders, .new files or names over 31 bytes); mods-active restore sets the
+session's `~T` entries back by SET and compares active by READ; telos put/set/format save active by
+READ. mods-put, mods-remove, mods-active PATH/none, mods-clear-refused and mods-plant-armed have no
+TELOS equivalent (folders, an ordered active, a Data RPC Clear, a dot file) and fail naming the
+telos step to use. On protocol 1, or a loader that does not answer INFO, every step runs over the
+route as before.
 
 Both loaders serve /mods through the same Data RPC route, so the steps and modsgate are the same
 on both units. The A4 has no +Drive file system: its loader keeps /mods (folders 3 deep, as the
@@ -105,7 +126,10 @@ import shlex
 
 OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused', 'telos', 'mods-backup',
        'mods-plant-armed', 'expect-mods-file')
-TELOS_OPS = ('info', 'list', 'put', 'set', 'delete', 'abort', 'format', 'restart')
+TELOS_OPS = ('info', 'list', 'put', 'set', 'delete', 'abort', 'format', 'restart', 'read')
+READ_PROTOCOL = 2                     # TELOS INFO's protocol from which the loader has READ and no /mods route
+READ_NAMES = ('.build', '.status', '.store', '.units', 'active')   # READ's own names (telos.c read_named)
+BARE_FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}')         # telos read's save FILE
 TELOS_STATUS = ('OK', 'BUSY', 'BAD', 'NO_STORE', 'EXISTS', 'DIR_FULL', 'NO_ROOM', 'ORDER', 'CRC', 'WRITE',
                 'NOT_FOUND', 'NO_UPLOAD', 'NO_FIT', 'IN_USE', 'RUNNING')
 # the largest .elemod a mods-put uploads, per unit with a Drive Loader
@@ -400,7 +424,7 @@ def parse_telos(w, here, unit):
         else:
             plain.append(x)
     step = dict(op='telos', telos=top, expect=telos_status(opts.get('expect', 'OK')), on=False, name=None,
-                file=None, code=None, back=90, has=has, nothas=nothas, entries=entries)
+                file=None, code=None, back=90, has=has, nothas=nothas, entries=entries, read=None, save=None)
     if 'code' in opts:
         if not opts['code'].isdigit() or top not in ('put', 'set'):
             raise ValueError('telos code=N: a number, on put or set (S_NO_FIT\'s refusal code)')
@@ -430,6 +454,19 @@ def parse_telos(w, here, unit):
         if len(plain) != 1:
             raise ValueError('telos delete NAME')
         step['name'] = plain[0]
+    elif top == 'read':
+        if len(plain) == 3 and plain[1].lower() == 'save':
+            if not BARE_FILE.fullmatch(plain[2]) or '..' in plain[2]:
+                raise ValueError('telos read NAME save FILE: FILE is a bare file name for the evidence folder '
+                                 '(letters, digits, . _ + -), not %r' % plain[2])
+            step['save'], plain = plain[2], plain[:1]
+        if len(plain) != 1:
+            raise ValueError('telos read NAME [save FILE]')
+        n = plain[0]
+        if not n or '/' in n or len(n.encode('latin-1', 'replace')) > 31:
+            raise ValueError('telos read %r: one name the loader reads (%s or a listed entry), 31 bytes at '
+                             'most, no /' % (n, ', '.join(READ_NAMES)))
+        step['read'] = n
     elif plain:
         raise ValueError('telos %s takes no %s' % (top, ' '.join(plain)))
     if step['name'] is not None and not telos_name_ok(step['name']):
@@ -438,6 +475,34 @@ def parse_telos(w, here, unit):
     if top == 'abort' and step['expect'] != 0:
         raise ValueError('telos abort passes on its own sequence; no expect=')
     return step
+
+
+def expect_entries(paths, listed, read):
+    """expect-mods-file on a protocol-2 loader (no route, a flat library): each path from
+    mods_file_arg against the TELOS ENTRY list `listed` ([names], or None when it could not be read
+    or may be cut) and, for READ's own names, `read(name)` -> 'OK', 'NOT_FOUND' or None (no answer).
+    -> (ok, lines)"""
+    lines = []
+    for absent, folders, name, is_folder in paths:
+        shown = '/mods/' + '/'.join(folders + [name]) + ('/' if is_folder else '')
+        if folders or is_folder:
+            return False, lines + ['%s: a protocol-2 loader has no /mods folders over TELOS (a flat library '
+                                   'by file name): name the file alone, or use telos list has=/not=' % shown]
+        if name in READ_NAMES:
+            got = read(name)
+            if got not in ('OK', 'NOT_FOUND'):
+                return False, lines + ['%s: READ gave no answer (%s)' % (shown, got)]
+            there = got == 'OK'
+            how = 'READ %s' % got
+        else:
+            if listed is None:
+                return False, lines + ['%s: the TELOS list could not be read whole' % shown]
+            there = name.lower() in {n.lower() for n in listed} if absent else name in listed
+            how = 'TELOS list'
+        if there == absent:
+            return False, lines + ['%s %s (%s)' % (shown, 'is there' if absent else 'is not there', how)]
+        lines.append('ok %s %s (%s)' % (shown, 'not there' if absent else 'there', how))
+    return True, lines
 
 
 def put_files(steps, here, unit='rytm'):

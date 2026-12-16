@@ -581,6 +581,47 @@ def mods_rows(ls_text):
     return out
 
 
+TELOS_ENTRY = re.compile(r'ENTRY \d+ flags=(\d+) state=(\d+) code=(\d+) size=(\d+) crc=\w+ name=(.*)\|title=')
+# mods steps with no TELOS equivalent on a protocol-2 loader (no /mods route), and what to use instead
+NO_TELOS = {
+    'mods-put': 'telos put FILE [on] (the library is flat: no ~T folders)',
+    'mods-remove': 'telos delete NAME',
+    'mods-active': 'telos set NAME on|off (SET checks and writes /mods/active itself, in no order of yours)',
+    'mods-clear-refused': 'telos delete NAME expect=IN_USE (there is no Data RPC Clear)',
+    'mods-plant-armed': 'nothing: no TELOS command writes /mods/.armed',
+}
+
+
+def telos_rows(out):
+    """modsgate `telos list` output -> {name: (flags, state, code, size)} (strings)."""
+    ents = {}
+    for l in (out or '').splitlines():
+        m = TELOS_ENTRY.match(l.strip())
+        if m:
+            ents[m.group(5)] = m.group(1, 2, 3, 4)
+    return ents
+
+
+def active_lines(body):
+    """/mods/active's mod lines (not blank, not a # comment), in order."""
+    text = (body or b'').decode('latin-1')
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith('#')]
+
+
+def claim_mods_files_under(u, folder):
+    """The live files the current claim's manifest holds below /mods/<folder> (rel paths)."""
+    nonce = (elklock.holder(u) or {}).get('nonce')
+    if not nonce:
+        return []
+    try:
+        with open(os.path.join(elklock.DIR, 'manifests', '%s.json' % nonce), encoding='utf-8') as fh:
+            m = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return sorted(k for k, v in (m.get('files') or {}).items()
+                  if k.startswith(folder + '/') and not (v or {}).get('removed'))
+
+
 def modsgate_args(gate, u, port):
     """-> modsgate's command line up to the op: the unit's port and, for a unit other than the
     Rytm (modsgate's default), --unit, so the write policy records in the manifest of the claim of
@@ -2796,6 +2837,8 @@ class Daemon:
             log.append('$ modsgate %s\n%s%s' % (' '.join(args), r.stdout, r.stderr))
             return r
         try:
+            if self.mods_protocol(s, u, 'hardware', log) >= modsteps.READ_PROTOCOL:
+                return self.telos_remove(s, u, log, [p[len('/mods/'):] for p in paths])
             for p in paths:
                 r = run('rm', p[len('/mods/'):])
                 lines.append('removed %s' % p if not r.returncode else '%s not removed (%s)' % (
@@ -2859,6 +2902,27 @@ class Daemon:
         def listing(rel):
             r = run('ls', rel) if rel else run('ls')
             return None if r.returncode else mods_rows(r.stdout)
+
+        if self.mods_protocol(s, u, 'hardware', log) >= modsteps.READ_PROTOCOL:
+            # no route (protocol 2): the library is flat, so a ~T folder is not visible. The files
+            # the claim's manifest holds below it (a route-era put, before a migration) are
+            # deleted by name; the folder itself cannot be shown gone, so the release says so.
+            try:
+                names, lines = [], []
+                for p in paths:
+                    rel = mods_item(p)
+                    under = [f.rsplit('/', 1)[1] for f in claim_mods_files_under(u, rel)] \
+                        if not rel.endswith('.elemod') else [rel.rsplit('/', 1)[1]]
+                    names += [n for n in under if n not in names]
+                    lines.append('%s: a protocol-2 loader shows no /mods folders over TELOS, so it cannot be shown '
+                                 'gone%s' % (p, '; its files by the claim\'s manifest: %s' % ', '.join(under)
+                                             if under else ''))
+                _ok, more = self.telos_remove(s, u, log, names) if names else (True, [])
+                return False, lines + more
+            finally:
+                port.release()
+                with open(os.path.join(folder, 'steps.log'), 'a', encoding='utf-8') as fh:
+                    fh.write('\n'.join(log) + '\n')
 
         def remove(rel, is_folder):
             """-> True when rel and everything below it is gone."""
@@ -3164,6 +3228,12 @@ class Daemon:
                 ('\n  /mods/active: saved to the run folder before the first mods-active, written back by '
                  'mods-active restore or at release' if any(modsteps.op_of(l) == 'mods-active'
                                                            for l in info['mods_steps']) else '') +
+                ('\n  TELOS PUT names: on a loader answering TELOS protocol 2 (no /mods route) each is recorded in the '
+                 'claim\'s /mods manifest before the upload, /mods/active is saved by READ before the first put or set, '
+                 'and AT RELEASE the run\'s ~T entries are set back by TELOS SET, active read back, and each name '
+                 'deleted by TELOS DELETE and shown gone in the TELOS list' if any(
+                     modsteps.op_of(l) == 'telos' and modsteps.words(l)[1:2] in (['put'], ['set'])
+                     for l in info['mods_steps']) else '') +
                 ('\n  /mods/.armed: planted by mods-plant-armed (a DL_TEST_ARMED loader build only); the next boot '
                  'with mods skips them once and deletes it; release does not remove it' if any(
                      modsteps.op_of(l) == 'mods-plant-armed' for l in info['mods_steps']) else '')))
@@ -3235,7 +3305,10 @@ class Daemon:
                 how.append('%s each removed with the ~T items it holds (modsgate rm, the write policy asked '
                            'for each), then /mods listed by the Drive Loader\'s own listing (modsgate ls) to '
                            'show them gone; stock cannot list /mods, so the run removes them before its '
-                           'last flash (the stock restore)' % ', '.join(mods))
+                           'last flash (the stock restore). On a loader answering TELOS protocol 2 (no /mods '
+                           'route) the files the claim\'s manifest holds below them go by TELOS DELETE and the '
+                           'TELOS list shows them gone; a folder is not visible there, so release says so and '
+                           'keeps the claim' % ', '.join(mods))
             text.append('+DRIVE on %s: the run creates %s (its own ~T items; nothing else on the +Drive is '
                         'used). AT RELEASE on %s, however the run ends: %s'
                         % (u, ', '.join(paths), u, '; '.join(how)))
@@ -4490,6 +4563,12 @@ class Daemon:
         if (unit, tgt) not in s.mods_saved:
             return True, 'no /mods/active saved: nothing to write back'
         saved = s.mods_saved[(unit, tgt)]
+        if isinstance(saved, dict) or (saved is None and
+                                       self.mods_protocol(s, unit, tgt, log) >= modsteps.READ_PROTOCOL):
+            ok, line = self.telos_restore(s, unit, tgt, log, saved or dict(active=None, on=[]))
+            if ok:
+                del s.mods_saved[(unit, tgt)]
+            return ok, line
         if saved:
             rc, _ = self.modsgate(s, unit, tgt, log, 'restore-active', saved)
             if rc:
@@ -4520,6 +4599,21 @@ class Daemon:
         (release writes it back). -> (ok, line)"""
         if (unit, tgt) in s.mods_saved:
             return True, None
+        if self.mods_protocol(s, unit, tgt, log) >= modsteps.READ_PROTOCOL:
+            # no route: active by READ, and which entries are on by the TELOS list; release sets the
+            # session's ~T entries back by SET (TELOS has no raw write of active)
+            ents, why = self.telos_entries(s, unit, tgt, log)
+            if ents is None:
+                return False, '/mods/active not saved (%s): nothing written' % why
+            keep = os.path.join(folder, 'mods-active-saved-%s.bin' % time.strftime('%H%M%S'))
+            st, res = self.telos_read(s, unit, tgt, log, 'active', keep)
+            if st not in ('OK', 'NOT_FOUND'):
+                return False, '/mods/active not saved (%s): nothing written' % res
+            on = sorted(n for n, e in ents.items() if int(e[0]) & 1)
+            s.mods_saved[(unit, tgt)] = dict(active=keep if st == 'OK' else None, on=on)
+            return True, '%s; entries on: %s (TELOS, protocol 2)' % (
+                'saved /mods/active by READ (%d bytes) to %s' % (os.path.getsize(keep), keep) if st == 'OK'
+                else 'no /mods/active before the run', ', '.join(on) or 'none')
         rc, out = self.modsgate(s, unit, tgt, log, 'ls')
         if rc:
             return False, 'modsgate ls /mods exit %d' % rc
@@ -4532,6 +4626,136 @@ class Daemon:
             return True, 'saved /mods/active (%d bytes) to %s' % (os.path.getsize(keep), keep)
         s.mods_saved[(unit, tgt)] = None
         return True, 'no /mods/active before the run (release removes the one written now)'
+
+    def mods_protocol(self, s, unit, tgt, log):
+        """TELOS INFO's protocol on the loader now, asked afresh each time (a flash, a restart or a
+        migration changes it): 2 or more = READ and no /mods route (drive-loader-ar2 0.21,
+        drive-loader-a4mk2 0.9); 1 = the route; 0 = no TELOS answer (a loader before TELOS, stock,
+        or a port that failed), so the route path as before."""
+        rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'info', timeout=60)
+        m = re.search(r'^TELOS INFO OK\b.*\bprotocol=(\d+)', out or '', re.M)
+        return int(m.group(1)) if not rc and m else 0
+
+    def telos_read(self, s, unit, tgt, log, name, out_path, timeout=120):
+        """TELOS READ of `name` into out_path -> (status word, or None when there was no answer;
+        the result line)."""
+        rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'read', name, '--out', out_path, timeout=timeout)
+        res = next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS READ ')), None)
+        if rc or res is None or len(res.split()) < 3:
+            return None, res or 'modsgate exit %d' % rc
+        return res.split()[2], res
+
+    def telos_entries(self, s, unit, tgt, log):
+        """The TELOS list (INFO, then each ENTRY) -> ({name: (flags, state, code, size)}, None), or
+        (None, why) when it was not read, or holds MODS_LIST_TRUST entries or more (it may be cut:
+        ENTRY's index is one byte)."""
+        rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'list', timeout=300)
+        m = re.search(r'^TELOS LIST (\S+) (\d+)', out or '', re.M)
+        if rc or not m or m.group(1) != 'OK':
+            return None, 'telos list: %s' % (m.group(0) if m else 'modsgate exit %d' % rc)
+        ents = telos_rows(out)
+        if len(ents) >= MODS_LIST_TRUST:
+            return None, 'telos list holds %d entries, where a list may be cut' % len(ents)
+        return ents, None
+
+    def mods_get(self, s, unit, tgt, log, rel, out_path, proto, timeout=120):
+        """A file below /mods into out_path: READ on protocol 2 (a top-level name only), else the
+        route's get. -> 0 when read."""
+        if proto >= modsteps.READ_PROTOCOL:
+            if '/' in rel:
+                return 3
+            st, _res = self.telos_read(s, unit, tgt, log, rel, out_path, timeout)
+            return 0 if st == 'OK' and os.path.isfile(out_path) else 1
+        rc, _ = self.modsgate(s, unit, tgt, log, 'get', rel, '--out', out_path, timeout=timeout)
+        return rc
+
+    def telos_restore(self, s, unit, tgt, log, saved):
+        """Protocol 2: TELOS cannot write /mods/active itself, so the `~T` entries are set back by SET
+        to whether they were on when it was saved (`saved`: dict(active=file or None, on=[names])),
+        the owner's never touched; then active is READ and compared with the saved copy. -> (ok, line)"""
+        if self.mods_protocol(s, unit, tgt, log) < modsteps.READ_PROTOCOL:
+            return False, ('/mods/active was saved over TELOS (protocol 2), and the loader no longer answers '
+                           'protocol 2: not written back')
+        ents, why = self.telos_entries(s, unit, tgt, log)
+        if ents is None:
+            return False, '/mods/active NOT set back: %s' % why
+        was_on = set(saved.get('on') or [])
+        done, other = [], []
+        for n, e in sorted(ents.items()):
+            now, want = bool(int(e[0]) & 1), n in was_on
+            if now == want:
+                continue
+            if not n.startswith('~T '):
+                other.append('%s %s' % (n, 'on' if now else 'off'))
+                continue
+            rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'set', n, 'on' if want else 'off', timeout=300)
+            res = next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS SET ')), '')
+            if rc or res.split()[2:3] != ['OK']:
+                return False, '/mods/active NOT set back: telos set %s %s answered %s' % (
+                    n, 'on' if want else 'off', res or 'nothing (exit %d)' % rc)
+            done.append('%s %s' % (n, 'on' if want else 'off'))
+        back = (saved.get('active') or os.path.join(s.folder(unit) if tgt == 'hardware' else
+                                                     os.path.join(s.folder(unit), 'emulator'),
+                                                     'mods-active-none')) + '.after'
+        os.makedirs(os.path.dirname(back), exist_ok=True)
+        st, res = self.telos_read(s, unit, tgt, log, 'active', back)
+        if st not in ('OK', 'NOT_FOUND'):
+            return False, '/mods/active set back (%s) but not read back: %s' % (', '.join(done) or 'nothing to set', res)
+        now = b''
+        if st == 'OK':
+            with open(back, 'rb') as fh:
+                now = fh.read()
+        set_text = 'set back by TELOS SET: %s' % (', '.join(done) or 'nothing to set')
+        missing = sorted(n for n in was_on if n not in ents)
+        if saved.get('active'):
+            with open(saved['active'], 'rb') as fh:
+                want = fh.read()
+            if now == want:
+                return True, '/mods/active %s; read back byte for byte (%d bytes)' % (set_text, len(want))
+            if active_lines(now) == active_lines(want) and not other and not missing:
+                return True, ('/mods/active %s; read back with the same mod lines in the same order (not byte for '
+                              'byte: TELOS has no raw write, SET writes the file; %s)' % (set_text, back))
+            return False, ('/mods/active %s, but it reads back different (%s)%s%s: TELOS cannot write it byte for byte'
+                           % (set_text, back, '; the owner\'s entries not as saved, never set by a run: %s'
+                              % ', '.join(other) if other else '',
+                              '; on before and no longer listed: %s' % ', '.join(missing) if missing else ''))
+        if not active_lines(now) and not other:
+            return True, 'there was no /mods/active before the run; %s; it now lists no mods' % set_text
+        return False, ('there was no /mods/active before the run; %s, but it now lists %s (%s)'
+                       % (set_text, ', '.join(active_lines(now)) or 'the owner\'s entries ' + ', '.join(other), back))
+
+    def telos_remove(self, s, u, log, names):
+        """At release on a protocol-2 loader: TELOS DELETE of each name (modsgate deletes only `~T `
+        names), an entry still in /mods/active set off first; then the TELOS list read to show them
+        gone. -> (ok, lines)"""
+        lines = []
+
+        def result(out, op):
+            return next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS %s ' % op)), '')
+        for n in names:
+            rc, out = self.modsgate(s, u, 'hardware', log, 'telos', 'delete', n, timeout=300)
+            res = result(out, 'DELETE')
+            if not rc and res.split()[2:3] == ['IN_USE']:
+                rc2, out2 = self.modsgate(s, u, 'hardware', log, 'telos', 'set', n, 'off', timeout=300)
+                lines.append('/mods/%s was in /mods/active: telos set off answered %s'
+                             % (n, result(out2, 'SET') or 'nothing (exit %d)' % rc2))
+                rc, out = self.modsgate(s, u, 'hardware', log, 'telos', 'delete', n, timeout=300)
+                res = result(out, 'DELETE')
+            if rc == 3:
+                lines.append('/mods/%s not removed (the write policy refused: TELOS deletes only `~T ` names)' % n)
+            elif rc or len(res.split()) < 3:
+                lines.append('/mods/%s not removed (no TELOS answer, exit %d)' % (n, rc))
+            elif res.split()[2] == 'OK':
+                lines.append('removed /mods/%s (TELOS DELETE)' % n)
+            else:
+                lines.append('/mods/%s: %s' % (n, res))
+        ents, why = self.telos_entries(s, u, 'hardware', log)
+        if ents is None:
+            return False, lines + ['cannot show %s gone: %s' % (', '.join('/mods/' + n for n in names), why)]
+        left = [n for n in names if n in ents]
+        if left:
+            return False, lines + ['still in the TELOS list: %s' % ', '.join(left)]
+        return True, lines + ['%s gone from the TELOS list (protocol 2)' % ', '.join('/mods/' + n for n in names)]
 
     def telos_step(self, s, unit, tgt, log, folder, step):
         """A `telos ...` step (modsteps.parse_telos): modsgate's telos op, its answer against the
@@ -4555,6 +4779,12 @@ class Daemon:
             args.append(step['name'])
         elif top == 'format':
             args.append('--wipe')
+        elif top == 'read':
+            os.makedirs(folder, exist_ok=True)
+            dest = os.path.join(folder, step.get('save') or 'telos-read-%s-%s.bin' % (
+                re.sub(r'[^\w-]+', '_', step['read']).strip('_') or 'name', time.strftime('%H%M%S')))
+            args += [step['read'], '--out', dest]
+        proto = self.mods_protocol(s, unit, tgt, log) if top == 'restart' else None
         rc, out = self.modsgate(s, unit, tgt, log, *args, timeout=300)
         lines = [l.strip() for l in out.splitlines() if l.strip()]
         res = next((l for l in reversed(lines) if l.startswith('TELOS %s ' % top.upper())), None)
@@ -4604,13 +4834,23 @@ class Daemon:
             said.append('/mods/active went with the FORMAT; the saved copy stays in %s and is not written back'
                         % s.mods_saved[(unit, tgt)])
             s.mods_saved[(unit, tgt)] = None
+        if top == 'read' and got == 'OK':
+            said.append('READ %s: %d bytes, sha256 %s, in %s' % (step['read'], os.path.getsize(dest), sha256(dest), dest))
         if top == 'restart':
             end = time.monotonic() + step['back']
             time.sleep(5)
+            back_proto = proto is not None and proto >= modsteps.READ_PROTOCOL
             while True:
-                rc2, out2 = self.modsgate(s, unit, tgt, log, 'ls', timeout=60)
-                if not rc2:
-                    break
+                if back_proto:              # no route: /mods/.status read again by READ
+                    rc2, out2 = self.modsgate(s, unit, tgt, log, 'telos', 'read', '.status', '--out',
+                                              os.path.join(folder, 'mods-status-restart-%s.txt' % time.strftime('%H%M%S')),
+                                              timeout=60)
+                    if not rc2 and re.search(r'^TELOS READ OK ', out2 or '', re.M):
+                        break
+                else:
+                    rc2, out2 = self.modsgate(s, unit, tgt, log, 'ls', timeout=60)
+                    if not rc2:
+                        break
                 if rc2 == TIMED_OUT or MIDI_STUCK in out2:
                     # a hung MIDI call right after a restart: the PC's MIDI service is stuck, and
                     # every retry would hang the same way (FINDINGS 2026-12-09)
@@ -4619,9 +4859,11 @@ class Daemon:
                     return 1, ('fail telos restart: /mods not listed again: %s; not retried (Windows MIDI looks '
                                'stuck; unplugging the USB of the hub or mirror the unit is behind clears it)\n' % why)
                 if time.monotonic() > end:
-                    return 1, 'fail telos restart: /mods not listed again within %d s\n' % step['back']
+                    return 1, 'fail telos restart: /mods %s again within %d s\n' % (
+                        '.status not read (READ)' if back_proto else 'not listed', step['back'])
                 time.sleep(3)
-            said.append('/mods listed again after the restart')
+            said.append('/mods/.status read again (READ, protocol %d) after the restart' % proto if back_proto
+                        else '/mods listed again after the restart')
         said.insert(0, 'ok %s' % res)
         return 0, said
 
@@ -4634,6 +4876,13 @@ class Daemon:
             os.makedirs(folder, exist_ok=True)
             log, said = [], []
             try:
+                # each step asks the loader's TELOS protocol afresh: 2 or more has no /mods route
+                proto = 0 if step['op'] == 'telos' else self.mods_protocol(s, unit, tgt, log)
+                if proto >= modsteps.READ_PROTOCOL and step['op'] in NO_TELOS and \
+                        not (step['op'] == 'mods-active' and step['what'] == 'restore'):
+                    return 1, ('fail %s: the loader answers TELOS protocol %d (drive-loader-ar2 0.21 / '
+                               'drive-loader-a4mk2 0.9 or later), which has no /mods route; use %s\n'
+                               % (step['op'], proto, NO_TELOS[step['op']]))
                 if step['op'] == 'mods-put':
                     rc, out = self.modsgate(s, unit, tgt, log, 'ls')
                     if rc:
@@ -4816,6 +5065,39 @@ class Daemon:
                                    'Clear\n' % path)
                     said.append('ok mods-clear-refused %s: the Clear was refused (%s); still listed at %d bytes, '
                                 'its payload line still in /mods/.status' % (path, why, after))
+                elif step['op'] == 'mods-backup' and proto >= modsteps.READ_PROTOCOL:
+                    # no route: READ of the loader's own names and of every listed entry (a read only).
+                    # Partial: pointer folders, .new files and names over 31 bytes are not reachable.
+                    dest = os.path.join(folder, 'mods-backup-%s' % time.strftime('%H%M%S'))
+                    ents, why = self.telos_entries(s, unit, tgt, log)
+                    if ents is None:
+                        return 1, 'fail mods-backup: %s\n' % why
+                    os.makedirs(dest, exist_ok=True)
+                    index, total, n = [], 0, 0
+                    head = ('# PARTIAL (TELOS protocol %d, no /mods route): the loader\'s own files and the listed '
+                            'library entries only; pointer folders, .new files and names over 31 bytes are not '
+                            'reachable\nname\tlisted\tread\tsha256\n' % proto)
+                    for name in list(modsteps.READ_NAMES) + sorted(ents):
+                        out_path = os.path.join(dest, name)
+                        st, res = self.telos_read(s, unit, tgt, log, name, out_path, timeout=900)
+                        listed = int(ents[name][3]) if name in ents else None
+                        got = os.path.getsize(out_path) if st == 'OK' and os.path.isfile(out_path) else -1
+                        index.append('%s\t%s\t%s\t%s' % (name, '-' if listed is None else listed,
+                                                         got if got >= 0 else st, sha256(out_path) if got >= 0 else '-'))
+                        bad = st is None or (st != 'OK' and (name in ents or name in ('.build', '.status'))) or \
+                            (listed is not None and got != listed)
+                        if bad:
+                            with open(os.path.join(dest, 'INDEX.tsv'), 'w', encoding='utf-8') as fh:
+                                fh.write(head + '\n'.join(index) + '\n')
+                            return 1, 'fail mods-backup: %s READ %s, %d bytes of %s\n' % (
+                                name, res, got, '-' if listed is None else listed)
+                        if got >= 0:
+                            total, n = total + got, n + 1
+                    with open(os.path.join(dest, 'INDEX.tsv'), 'w', encoding='utf-8') as fh:
+                        fh.write(head + '\n'.join(index) + '\n')
+                    said.append('ok mods-backup (PARTIAL, TELOS protocol %d): %d files, %d bytes by READ into %s '
+                                '(INDEX.tsv; %d listed entries; no pointer folders or .new files)'
+                                % (proto, n, total, dest, len(ents)))
                 elif step['op'] == 'mods-backup':
                     # every file below /mods, read through the route into mods-backup-HHMMSS (a read only)
                     dest = os.path.join(folder, 'mods-backup-%s' % time.strftime('%H%M%S'))
@@ -4883,6 +5165,20 @@ class Daemon:
                     s.mods_dots.add((unit, tgt))
                     said.append('ok mods-plant-armed: /mods/.armed planted and listed (the next boot with mods skips '
                                 'them once and deletes it)')
+                elif step['op'] == 'expect-mods-file' and proto >= modsteps.READ_PROTOCOL:
+                    need = [p for p in step['paths'] if not p[1] and not p[3] and p[2] not in modsteps.READ_NAMES]
+                    listed, why = (self.telos_entries(s, unit, tgt, log) if need else ({}, None))
+
+                    def read(name):
+                        st, _res = self.telos_read(s, unit, tgt, log, name, os.path.join(
+                            folder, 'expect-mods-file-%s-%s.bin' % (re.sub(r'[^\w-]+', '_', name).strip('_'),
+                                                                    time.strftime('%H%M%S'))))
+                        return st
+                    ok, lines = modsteps.expect_entries(step['paths'], None if listed is None else sorted(listed), read)
+                    if not ok:
+                        return 1, '\n'.join(lines + ['fail expect-mods-file (TELOS protocol %d%s)'
+                                                     % (proto, ': ' + why if why else '')]) + '\n'
+                    said += lines
                 elif step['op'] == 'expect-mods-file':
                     def ls(rel):
                         rc, out = self.modsgate(s, unit, tgt, log, *(['ls', rel] if rel else ['ls']), timeout=120)
@@ -4895,9 +5191,11 @@ class Daemon:
                     said += lines
                 elif step['op'] in ('expect-mods', 'expect-status'):
                     got = os.path.join(folder, 'mods-status-%s.txt' % time.strftime('%H%M%S'))
-                    rc, _ = self.modsgate(s, unit, tgt, log, 'get', '.status', '--out', got, timeout=120)
+                    rc = self.mods_get(s, unit, tgt, log, '.status', got, proto)
                     if rc or not os.path.isfile(got):
-                        return 1, 'fail %s: /mods/.status not read (exit %d)\n' % (step['op'], rc)
+                        return 1, 'fail %s: /mods/.status not read (%s)\n' % (
+                            step['op'], 'TELOS READ, protocol %d' % proto if proto >= modsteps.READ_PROTOCOL
+                            else 'exit %d' % rc)
                     with open(got, encoding='latin-1') as fh:     # the route's names are latin-1
                         text = fh.read()
                     if step['op'] == 'expect-status':
@@ -5570,7 +5868,11 @@ class Daemon:
             port = self.busy_port('%s@%s' % (unit, self.emu_port(s, unit)), tgt, 'data text')
         log = []
         try:
-            rc, _ = self.modsgate(s, unit, tgt, log, 'get', rel, '--out', out, timeout=120)
+            proto = self.mods_protocol(s, unit, tgt, log)
+            if proto >= modsteps.READ_PROTOCOL and '/' in rel:
+                return ['fail: the loader answers TELOS protocol %d (no /mods route): READ reads a top-level name '
+                        '(%s or a listed entry), not %s' % (proto, ', '.join(modsteps.READ_NAMES), path)]
+            rc = self.mods_get(s, unit, tgt, log, rel, out, proto)
         finally:
             port.release()
             with open(os.path.join(folder, 'steps.log'), 'a', encoding='utf-8') as fh:

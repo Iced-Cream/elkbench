@@ -170,6 +170,18 @@ class Parse(unittest.TestCase):
                             here=self.d)
         self.assertFalse([x for x in r['flags'] if 'REMOVES EVERYTHING' in x], r['flags'])
 
+    def test_telos_read_parse(self):
+        st = modsteps.parse('telos read .status', self.d)
+        self.assertEqual((st['telos'], st['read'], st['save'], st['name'], st['expect']), ('read', '.status', None, None, 0))
+        st = modsteps.parse('telos read hello-1.0.elemod save hello.bin', self.d, unit='a4')   # a read: any name
+        self.assertEqual((st['read'], st['save']), ('hello-1.0.elemod', 'hello.bin'))
+        self.assertEqual(modsteps.parse('telos read active expect=NOT_FOUND', self.d)['expect'], 10)
+        for line in ('telos read', 'telos read a/b', 'telos read ' + 'x' * 32, 'telos read .status save',
+                     'telos read .status save ../x', 'telos read .status save C:x', 'telos read .store .units',
+                     'telos read .status has=x'):
+            with self.assertRaises(ValueError, msg=line):
+                modsteps.parse(line, self.d)
+
     def test_plant_armed(self):
         self.assertEqual(modsteps.parse('mods-plant-armed', self.d), dict(op='mods-plant-armed'))
         with self.assertRaises(ValueError):
@@ -188,6 +200,41 @@ class Parse(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 modsteps.parse(bad, self.d)
         modsteps.parse('expect-mods-file a/b/c/d.elemod a/b/c/', self.d)      # 3 folders deep: fine
+
+
+class ExpectEntries(unittest.TestCase):
+    """expect-mods-file on a protocol-2 loader (modsteps.expect_entries): the TELOS list and READ."""
+    LISTED = ['~T a-0.1.elemod', 'hello-1.0.elemod']
+
+    def run_(self, line, listed=LISTED, there=('.status', 'active')):
+        asked = []
+
+        def read(name):
+            asked.append(name)
+            return 'OK' if name in there else 'NOT_FOUND'
+        ok, lines = modsteps.expect_entries(modsteps.parse(line, '.')['paths'], listed, read)
+        return ok, lines, asked
+
+    def test_names_and_reads(self):
+        ok, lines, asked = self.run_('expect-mods-file "~T a-0.1.elemod" .status not=.units not="~T b-0.1.elemod"')
+        self.assertTrue(ok, lines)
+        self.assertEqual(asked, ['.status', '.units'])
+        self.assertIn('ok /mods/.units not there (READ NOT_FOUND)', lines)
+
+    def test_failures(self):
+        self.assertFalse(self.run_('expect-mods-file "~T z-0.1.elemod"')[0])
+        self.assertFalse(self.run_('expect-mods-file not="~T A-0.1.ELEMOD"')[0])     # any case, as the route
+        self.assertFalse(self.run_('expect-mods-file .store')[0])
+        ok, lines, _ = self.run_('expect-mods-file "~T F/~T a-0.1.elemod"')
+        self.assertFalse(ok)
+        self.assertIn('no /mods folders over TELOS', lines[-1])
+        ok, lines, _ = self.run_('expect-mods-file "~T a-0.1.elemod"', listed=None)
+        self.assertFalse(ok)
+        ok, lines, _ = self.run_('expect-mods-file active', there=())
+        self.assertFalse(ok)
+        ok, lines = modsteps.expect_entries([(False, [], '.status', False)], [], lambda n: None)
+        self.assertFalse(ok)
+        self.assertIn('no answer', lines[-1])
 
 
 class ExpectFiles(unittest.TestCase):

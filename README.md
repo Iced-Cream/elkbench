@@ -266,6 +266,34 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   others run with `run_plan target emulator start=START` (with `build`: a fresh emulator builds
   the start, then the plan; without: the next plan of a sequence, such as M1, the base over
   itself, M2, on the emulator that start run left), each recorded as that start's run.
+- **TELOS on the Drive Loader** (Rytm and A4 plans; `telos OP ...`, modsteps.py): TELOS's SysEx
+  transfer through modsgate's `telos` op, each step passing only on the expected status
+  (`expect=STATUS`, OK by default): `telos info`, `telos list [has=NAME] [not=NAME] [entry=NAME:FLAGS:STATE:CODE]`,
+  `telos put FILE [on]`, `telos set NAME on|off`, `telos delete NAME`, `telos abort FILE`, `telos format`,
+  `telos restart [back=S]` and `telos read NAME [save FILE]` (READ, protocol 2: one file by name,
+  `.build`, `.status`, `.store`, `.units`, `active` or a listed entry, any name since it only reads,
+  into the evidence folder as FILE, a bare file name, or `telos-read-NAME-HHMMSS.bin`; its sha256 is in
+  the step's output; `expect=NOT_FOUND` passes on a name that is not there). put, set, delete and abort
+  take only the run's own `~T ` .elemod names.
+- **Protocol 2: loaders without a /mods route** (drive-loader-ar2 0.21, drive-loader-a4mk2 0.9;
+  decided 2026-12-16): TELOS INFO says `protocol=2` and READ is the only way to read /mods. Every
+  mods step asks INFO first, afresh (a flash, a restart or a migration changes the loader); on
+  protocol 2 or later: `expect-mods` and `expect-status` READ /mods/.status; `expect-mods-file NAME`
+  checks a top-level name against the TELOS list (`.build`, `.status`, `.store`, `.units` and `active`
+  by READ) and fails a path with folders (the library is flat); `mods-backup` READs the loader's own
+  files and every listed entry and says PARTIAL in its output and INDEX.tsv (no pointer folders,
+  `.new` files or names over 31 bytes); `telos restart` proves the reboot by reading /mods/.status
+  again; `data text /mods/NAME` reads by READ. A `telos put` records the name in the claim's /mods
+  manifest before BEGIN (modsgate asks the write policy's `mods_authorize`), and `telos put/set/format`
+  save /mods/active by READ with which entries were on. TELOS has no raw write of active, so
+  `mods-active restore` and release set the `~T` entries back by SET (the owner's are never set) and
+  READ active back: byte for byte, or the same mod lines in the same order (said so), else the claim
+  is kept. At release the claim's manifest names go by TELOS DELETE (an entry still in active is set
+  off first) and the TELOS list, trusted below 254 entries, shows them gone; a route-era `~T` folder
+  in the manifest has its files deleted by name but cannot be shown gone, so the claim is kept and
+  release says why. `mods-put`, `mods-remove`, `mods-active PATH|none`, `mods-clear-refused` and
+  `mods-plant-armed` fail on protocol 2, naming the telos step to use. On protocol 1, or a loader
+  that does not answer INFO, every step runs over the route as before.
 - **A +Drive upload in the background** (Rytm and A4 plans; needs an analoghealth with
   `driveput.py`): `drive-put WAV PATH [gap=MS]` starts uploading a 16-bit 48 kHz WAV to the +Drive
   file PATH over the plan's own port (Elektron's sample-store RPC, as samplegate sends it; the write

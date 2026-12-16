@@ -81,6 +81,59 @@ a = sys.argv[sys.argv.index('--port') + 2:]
 op, rest = a[0], a[1:]
 def save():
     json.dump(m, open(st, 'w'))
+if op == 'telos':
+    # TELOS as a protocol-2 loader answers it (FAKE_TELOS: {protocol, entries {name: {on, data hex}},
+    # files {.status: text}, stuck [names a DELETE answers OK for and keeps]}); none: no TELOS answer
+    tp = os.environ.get('FAKE_TELOS')
+    if not tp:
+        sys.exit(0)
+    T = json.load(open(tp))
+    ents = T.setdefault('entries', {})
+    T.setdefault('calls', []).append(rest)
+    sub = rest[0]
+    if sub == 'info':
+        print('TELOS INFO OK entries=%d protocol=%d version=0.6' % (len(ents), T['protocol']))
+    elif sub == 'list':
+        for i, n in enumerate(sorted(ents)):
+            print('ENTRY %d flags=%d state=1 code=0 size=%d crc=00000000 name=%s|title=x'
+                  % (i, ents[n]['on'], len(bytes.fromhex(ents[n]['data'])), n))
+        print('TELOS LIST OK %d' % len(ents))
+    elif sub == 'read':
+        n = rest[1]
+        out = rest[rest.index('--out') + 1] if '--out' in rest else None
+        if n == 'active':
+            body = ''.join(k + '\\n' for k in sorted(ents) if ents[k]['on']).encode()
+        elif n.startswith('.'):
+            body = T.get('files', {}).get(n)
+            body = body.encode('latin-1') if body is not None else None
+        else:
+            body = bytes.fromhex(ents[n]['data']) if n in ents else None
+        if body is None:
+            print('TELOS READ NOT_FOUND %s' % n)
+        else:
+            if out:
+                open(out, 'wb').write(body)
+            print('TELOS READ OK %s (%d bytes, crc 00000000)' % (n, len(body)))
+    elif sub in ('delete', 'set'):
+        n = rest[1]
+        if not n.startswith('~T '):
+            print('refused (write policy): telos %s %r: only ~T names' % (sub, n)); sys.exit(3)
+        if n not in ents:
+            print('TELOS %s NOT_FOUND %s' % (sub.upper(), n))
+        elif sub == 'set':
+            ents[n]['on'] = int(rest[2] == 'on'); print('TELOS SET OK %s %s' % (n, rest[2]))
+        elif ents[n]['on']:
+            print('TELOS DELETE IN_USE %s' % n)
+        else:
+            if n not in T.get('stuck', []):
+                ents.pop(n)
+            print('TELOS DELETE OK %s' % n)
+    elif sub == 'put':
+        n = os.path.basename(rest[1])
+        ents[n] = {'on': int('--on' in rest), 'data': open(rest[1], 'rb').read().hex()}
+        print('TELOS PUT OK %s' % n)
+    json.dump(T, open(tp, 'w'))
+    sys.exit(0)
 if op == 'ls':
     if os.environ.get('FAKE_LS_FAIL') in ('*', rest[0] if rest else ''):   # the listing cannot be read
         print('REFUSED: no answer'); sys.exit(2)
@@ -177,6 +230,8 @@ class ModsSteps(unittest.TestCase):
         self.s = daemon.Session('test-session-mods', os.getpid(), TMP)
         self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
         self.dir = tempfile.mkdtemp(dir=TMP)
+        os.environ.pop('FAKE_TELOS', None)
+        self.addCleanup(os.environ.pop, 'FAKE_TELOS', None)
         os.environ['FAKE_MODS'] = os.path.join(self.dir, 'mods.json')
         os.environ['FAKE_STATUS'] = os.path.join(self.dir, 'status.txt')
         with open(os.environ['FAKE_MODS'], 'w') as fh:
@@ -190,6 +245,99 @@ class ModsSteps(unittest.TestCase):
     def mods(self):
         with open(os.environ['FAKE_MODS']) as fh:
             return json.load(fh)
+
+    def telos(self, protocol=2, entries=None, files=None, stuck=()):
+        os.environ['FAKE_TELOS'] = os.path.join(self.dir, 'telos.json')
+        with open(os.environ['FAKE_TELOS'], 'w') as fh:
+            json.dump(dict(protocol=protocol, entries=entries or {}, files=files or {}, stuck=list(stuck)), fh)
+
+    def telos_state(self):
+        with open(os.environ['FAKE_TELOS']) as fh:
+            return json.load(fh)
+
+    def test_protocol_2_status_by_read(self):
+        """Protocol 2 (no /mods route): expect-status and expect-mods READ .status; no route call."""
+        self.telos(files={'.status': 'drive-loader 0.21\nboot: 1 mods\ndl256-001 loaded 0 0\n'})
+        os.environ['FAKE_STATUS'] = os.path.join(self.dir, 'no-such-status.txt')   # a route get would fail
+        rc, out = self.run_step('expect-status "boot: 1 mods"')
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_step('expect-mods 1 loaded dl256-001')
+        self.assertEqual(rc, 0, out)
+        calls = [c[0] for c in self.telos_state()['calls']]
+        self.assertEqual(calls, ['info', 'read', 'info', 'read'])
+
+    def test_protocol_1_keeps_the_route(self):
+        """A loader answering protocol 1 (or no TELOS at all) reads .status over the route as before."""
+        self.telos(protocol=1)
+        with open(os.environ['FAKE_STATUS'], 'w') as fh:
+            fh.write('boot: 2 mods\n')
+        rc, out = self.run_step('expect-status "boot: 2 mods"')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([c[0] for c in self.telos_state()['calls']], ['info'])
+
+    def test_protocol_2_route_only_steps_fail_naming_telos(self):
+        self.telos()
+        for line, use in (('mods-put "~T BASE" a.elemod', 'telos put'),
+                          ('mods-remove "~T BASE"', 'telos delete'),
+                          ('mods-active "~T BASE/a.elemod"', 'telos set'),
+                          ('mods-plant-armed', 'no TELOS command')):
+            rc, out = self.run_step(line)
+            self.assertEqual(rc, 1, line)
+            self.assertIn('TELOS protocol 2', out)
+            self.assertIn(use, out)
+        self.assertNotIn('~T BASE/a.elemod', self.mods())
+
+    def test_protocol_2_expect_mods_file(self):
+        self.telos(entries={'~T a-0.1.elemod': {'on': 1, 'data': '00'}, 'hello-0.1.elemod': {'on': 0, 'data': '01'}},
+                   files={'.status': 'x', '.build': 'b'})
+        rc, out = self.run_step('expect-mods-file "~T a-0.1.elemod" not=".units" active not="~T B-0.1.elemod"')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok /mods/.units not there (READ NOT_FOUND)', out)
+        rc, out = self.run_step('expect-mods-file not="~T A-0.1.ELEMOD"')       # any case, as the route's
+        self.assertEqual(rc, 1, out)
+        rc, out = self.run_step('expect-mods-file "~T BASE/a.elemod"')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('no /mods folders over TELOS', out)
+
+    def test_protocol_2_backup_and_read_step(self):
+        self.telos(entries={'~T a-0.1.elemod': {'on': 1, 'data': '616263'}, 'hello-0.1.elemod': {'on': 0, 'data': '68'}},
+                   files={'.status': 'boot: 1 mods\n', '.build': 'B', '.store': 'S'})
+        rc, out = self.run_step('mods-backup')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('PARTIAL, TELOS protocol 2', out)
+        dest = re.search(r'into (\S+mods-backup-\d+)', out).group(1)
+        with open(os.path.join(dest, '~T a-0.1.elemod'), 'rb') as fh:
+            self.assertEqual(fh.read(), b'abc')
+        with open(os.path.join(dest, 'INDEX.tsv'), encoding='utf-8') as fh:
+            index = fh.read()
+        self.assertIn('# PARTIAL', index)
+        self.assertIn('.units\t-\tNOT_FOUND\t-', index)
+        self.assertIn('hello-0.1.elemod\t1\t1\t', index)
+        rc, out = self.run_step('telos read .status save st.txt')
+        self.assertEqual(rc, 0, out)
+        with open(os.path.join(self.s.folder('rytm'), 'emulator', 'st.txt')) as fh:
+            self.assertEqual(fh.read(), 'boot: 1 mods\n')
+        rc, out = self.run_step('telos read .units')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('answered NOT_FOUND, expected OK', out)
+        rc, out = self.run_step('telos read .units expect=NOT_FOUND')
+        self.assertEqual(rc, 0, out)
+
+    def test_protocol_2_active_saved_and_set_back(self):
+        """telos put on saves active by READ (and which entries are on); mods-active restore sets the
+        ~T entries back by SET and reads active back byte for byte."""
+        self.telos(entries={'hello-0.1.elemod': {'on': 1, 'data': '68'}})
+        with open(os.path.join(self.dir, '~T b-0.1.elemod'), 'wb') as fh:
+            fh.write(b'mod')
+        rc, out = self.run_step('telos put "~T b-0.1.elemod" on')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('saved /mods/active by READ', out)
+        self.assertEqual(self.telos_state()['entries']['~T b-0.1.elemod']['on'], 1)
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('set back by TELOS SET: ~T b-0.1.elemod off; read back byte for byte', out)
+        self.assertEqual(self.telos_state()['entries']['hello-0.1.elemod']['on'], 1)    # the owner's: untouched
+        self.assertNotIn(('rytm', 'emulator'), self.s.mods_saved)
 
     def test_put_active_expect_restore(self):
         rc, out = self.run_step('mods-put "~T BASE" a.elemod')
@@ -941,11 +1089,13 @@ class MidiStall(unittest.TestCase):
             subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'digitone', '--no-snapshot'],
                            env=env, capture_output=True, timeout=60)
 
-    def restart(self, answers):
+    def restart(self, answers, protocol=1):
         d = daemon.Daemon()
         calls = []
 
         def modsgate(s, unit, tgt, log, *args, timeout=900):
+            if args[:2] == ('telos', 'info'):        # the protocol, asked before RESTART
+                return 0, 'TELOS INFO OK entries=0 protocol=%d version=0.6\n' % protocol
             calls.append(args)
             return answers[min(len(calls) - 1, len(answers) - 1)]
         d.modsgate = modsgate
@@ -982,6 +1132,14 @@ class MidiStall(unittest.TestCase):
         self.assertEqual(rc, 0, said)
         self.assertEqual(len(calls), 4)
         self.assertIn('/mods listed again after the restart', said)
+
+    def test_restart_on_protocol_2_reads_status_again(self):
+        (rc, said), calls = self.restart([
+            (0, 'TELOS RESTART OK\n'), (2, 'TELOS READ NOREPLY no reply to READ (seq 3) within 10 s\n'),
+            (0, 'boot: 0 mods\nTELOS READ OK .status (13 bytes, crc 00000000, to x)\n')], protocol=2)
+        self.assertEqual(rc, 0, said)
+        self.assertEqual([c[:3] for c in calls[1:]], [('telos', 'read', '.status')] * 2)   # never `ls`
+        self.assertIn('/mods/.status read again (READ, protocol 2) after the restart', said)
 
 
 class InProcess(unittest.TestCase):
@@ -3147,6 +3305,93 @@ class InProcess(unittest.TestCase):
             note = ''
         self.assertEqual(set(units), {unit})            # modsgate asked about this unit's claim
         return ran, res, note
+
+    def release_telos(self, telos, manifest, saved=None):
+        """Claim the Rytm, write `manifest` as the claim's, release through the stand-in modsgate
+        answering TELOS protocol 2 from `telos` (FAKE_TELOS). -> (result or Refused text, TELOS state,
+        the stand-in's route calls)"""
+        tp = os.path.join(TMP, 'release-telos.json')
+        with open(tp, 'w') as fh:
+            json.dump(telos, fh)
+        route = os.path.join(TMP, 'release-telos-mods.json')
+        with open(route, 'w') as fh:
+            json.dump({}, fh)
+        env = dict(FAKE_TELOS=tp, FAKE_MODS=route)
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        saved_gate, saved_clear = daemon.MODSGATE, daemon.clears_at_release
+        daemon.MODSGATE = os.path.join(TMP, 'fake-modsgate.py')
+        daemon.clears_at_release = lambda u: False
+        self.d.check_connected = lambda unit, target: None
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],
+                       env=self.s.env(), capture_output=True)
+        nonce = daemon.elklock.holder('rytm')['nonce']
+        mpath = os.path.join(daemon.elklock.DIR, 'manifests', '%s.json' % nonce)
+        os.makedirs(os.path.dirname(mpath), exist_ok=True)
+        with open(mpath, 'w', encoding='utf-8') as fh:
+            json.dump(dict(manifest, claim=nonce), fh)
+        if saved is not None:
+            self.s.mods_saved[('rytm', 'hardware')] = saved
+        try:
+            try:
+                res = self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+            except daemon.Refused as e:
+                res = str(e)
+        finally:
+            daemon.MODSGATE, daemon.clears_at_release = saved_gate, saved_clear
+            del self.d.check_connected
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        with open(tp) as fh:
+            state = json.load(fh)
+        with open(route) as fh:
+            mods = json.load(fh)
+        if daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid):
+            subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                           env=self.s.env(), capture_output=True)
+        return res, state, mods
+
+    def test_release_on_protocol_2_sets_back_and_deletes_by_telos(self):
+        """Protocol 2 (no /mods route): release sets the run's ~T entry back off (SET), reads active back
+        as saved, deletes the claim's manifest names by TELOS DELETE and shows them gone in the TELOS
+        list; the owner's entry is never set or deleted, and no route call is made."""
+        keep = os.path.join(TMP, 'active-saved.bin')
+        with open(keep, 'wb') as fh:
+            fh.write(b'drive-hello-0.1.elemod\n')
+        telos = dict(protocol=2, entries={'drive-hello-0.1.elemod': {'on': 1, 'data': '00'},
+                                          '~T a-0.1.elemod': {'on': 1, 'data': '01'},
+                                          '~T b-0.1.elemod': {'on': 0, 'data': '02'}})
+        manifest = {'files': {'~T a-0.1.elemod': {'put': 't'}, '~T b-0.1.elemod': {'put': 't'}}, 'folders': {}}
+        res, state, mods = self.release_telos(telos, manifest, saved=dict(active=keep, on=['drive-hello-0.1.elemod']))
+        self.assertIn('ok: released rytm', res[0], res)
+        self.assertEqual(sorted(state['entries']), ['drive-hello-0.1.elemod'])
+        self.assertEqual(state['entries']['drive-hello-0.1.elemod']['on'], 1)
+        touched = [c[1] for c in state['calls'] if c[0] in ('set', 'delete')]
+        self.assertNotIn('drive-hello-0.1.elemod', touched)
+        self.assertIn(['set', '~T a-0.1.elemod', 'off'], state['calls'])
+        self.assertTrue(any('read back byte for byte' in l for l in res), res)
+        self.assertTrue(any('gone from the TELOS list (protocol 2)' in l for l in res), res)
+        self.assertEqual(mods, {})                  # the route's stand-in never ran (no ls, no rm)
+        self.assertFalse(daemon.elklock.holder('rytm'))
+
+    def test_release_on_protocol_2_keeps_claim_when_entry_stays(self):
+        telos = dict(protocol=2, entries={'~T a-0.1.elemod': {'on': 0, 'data': '01'}}, stuck=['~T a-0.1.elemod'])
+        res, state, _mods = self.release_telos(telos, {'files': {'~T a-0.1.elemod': {'put': 't'}}, 'folders': {}})
+        self.assertIn('claim is kept', res)
+        self.assertIn('still in the TELOS list: ~T a-0.1.elemod', res)
+
+    def test_release_on_protocol_2_route_folder_not_shown_gone(self):
+        """A route-era ~T folder in the manifest: its files go by TELOS DELETE, but the folder is not
+        visible over TELOS, so the claim is kept and the release says why."""
+        telos = dict(protocol=2, entries={'~T c-0.1.elemod': {'on': 0, 'data': '01'}})
+        manifest = {'files': {'~T NAV/~T c-0.1.elemod': {'put': 't'}}, 'folders': {'~T NAV': {'first': 't'}}}
+        res, state, _mods = self.release_telos(telos, manifest)
+        self.assertIn('claim is kept', res)
+        self.assertIn('no /mods folders over TELOS', res)
+        self.assertEqual(state['entries'], {})
 
     def test_release_removes_claim_manifest(self):
         """With no drive_items in any go, release removes what the claim's manifest records: its
