@@ -608,6 +608,48 @@ def active_lines(body):
     return [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith('#')]
 
 
+def active_name(line):
+    """An active line's entry name: `<path> CRC` (LIBRARY.md: `.lib/<name>.elemod CRC`; a route-era line
+    may name a pointer path) -> its last path part, the CRC dropped."""
+    head = line.rsplit(' ', 1)[0] if re.search(r' [0-9A-Fa-f]{1,8}$', line) else line
+    return head.rsplit('/', 1)[-1]
+
+
+def route_saved(path):
+    """A /mods/active saved over the route (a file, or None when there was none) -> the dict
+    telos_restore takes: the ~T entries its lines name are the ones to have on; the owner's lines are
+    kept to report against, never set."""
+    body = b''
+    if path:
+        with open(path, 'rb') as fh:
+            body = fh.read()
+    names = [active_name(l) for l in active_lines(body)]
+    return dict(active=path, on=[n for n in names if n.startswith('~T ')], route=True,
+                owner_on=[n for n in names if not n.startswith('~T ')])
+
+
+def route_saved_check(saved, now, back, set_text, missing, ents):
+    """telos_restore's verdict for an active saved over the route, read now by TELOS READ: the ~T
+    names in it, in order, must be the saved file's (no byte compare: the loader rewrites active on
+    its move off ekFS and on each SET). The owner's lines may differ; they are reported, not failed.
+    -> (ok, line)"""
+    names = [active_name(l) for l in active_lines(now)]
+    t_now = [n for n in names if n.startswith('~T ')]
+    o_now = [n for n in names if not n.startswith('~T ')]
+    t_want, o_want = saved.get('on') or [], saved.get('owner_on') or []
+    head = ('/mods/active was saved over the route (%s) and set back over TELOS (protocol 2): %s'
+            % (saved.get('active') or 'there was none', set_text))
+    if t_now != t_want or missing:
+        return False, ('%s, but its ~T lines read back %s, not %s%s (%s)' % (
+            head, ', '.join(t_now) or 'none', ', '.join(t_want) or 'none',
+            '; on before and no longer listed: %s' % ', '.join(missing) if missing else '', back))
+    owner = ''
+    if o_now != o_want:
+        owner = ('; the owner\'s lines differ, left as the loader has them (never set by a run): saved %s, now %s'
+                 % (', '.join(o_want) or 'none', ', '.join(o_now) or 'none'))
+    return True, '%s; read back: ~T lines as saved (%s)%s (%s)' % (head, ', '.join(t_want) or 'none', owner, back)
+
+
 def claim_mods_files_under(u, folder):
     """The live files the current claim's manifest holds below /mods/<folder> (rel paths)."""
     nonce = (elklock.holder(u) or {}).get('nonce')
@@ -4579,8 +4621,16 @@ class Daemon:
         proto = None if isinstance(saved, dict) else self.mods_protocol(s, unit, tgt, log)
         if proto is not None and proto < 0:
             return False, self.protocol_unknown('/mods/active NOT written back')
-        if isinstance(saved, dict) or (saved is None and proto >= modsteps.READ_PROTOCOL):
-            ok, line = self.telos_restore(s, unit, tgt, log, saved or dict(active=None, on=[]))
+        if not isinstance(saved, dict) and proto >= modsteps.READ_PROTOCOL:
+            # saved over the route (protocol 1, e.g. drive-loader-ar2 0.20), and the loader now has no
+            # route (0.21 after its move off ekFS): the ~T entries go back by SET to the saved file's lines,
+            # the owner's are left as the loader has them and only reported
+            ok, line = self.telos_restore(s, unit, tgt, log, route_saved(saved))
+            if ok:
+                del s.mods_saved[(unit, tgt)]
+            return ok, line
+        if isinstance(saved, dict):
+            ok, line = self.telos_restore(s, unit, tgt, log, saved)
             if ok:
                 del s.mods_saved[(unit, tgt)]
             return ok, line
@@ -4735,6 +4785,8 @@ class Daemon:
                 now = fh.read()
         set_text = 'set back by TELOS SET: %s' % (', '.join(done) or 'nothing to set')
         missing = sorted(n for n in was_on if n not in ents)
+        if saved.get('route'):
+            return route_saved_check(saved, now, back, set_text, missing, ents)
         if saved.get('active'):
             with open(saved['active'], 'rb') as fh:
                 want = fh.read()

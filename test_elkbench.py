@@ -359,6 +359,63 @@ class ModsSteps(unittest.TestCase):
         self.assertEqual(self.telos_state()['entries']['hello-0.1.elemod']['on'], 1)    # the owner's: untouched
         self.assertNotIn(('rytm', 'emulator'), self.s.mods_saved)
 
+    def route_saved_active(self, body):
+        """/mods/active as a protocol-1 (route) mods step saved it, before a flash onto protocol 2."""
+        path = None
+        if body is not None:
+            path = os.path.join(self.dir, 'mods-active-saved-route.bin')
+            with open(path, 'wb') as fh:
+                fh.write(body)
+        self.s.mods_saved[('rytm', 'emulator')] = path
+
+    def test_route_saved_restored_on_protocol_2(self):
+        """active saved over the route (0.20), the loader now protocol 2 (0.21): the ~T entries go back
+        by SET to the saved lines, active read back; the owner's untouched; no route call."""
+        self.route_saved_active(b'.lib/hello-0.1.elemod 1a2b3c4d\n.lib/~T a-0.1.elemod 00ff00ff\n')
+        self.telos(entries={'hello-0.1.elemod': {'on': 1, 'data': '68'}, '~T a-0.1.elemod': {'on': 1, 'data': '61'},
+                            '~T b-0.1.elemod': {'on': 1, 'data': '62'}})
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('saved over the route', out)
+        self.assertIn('set back by TELOS SET: ~T b-0.1.elemod off', out)
+        self.assertIn('~T lines as saved (~T a-0.1.elemod)', out)
+        self.assertNotIn('owner\'s lines differ', out)
+        st = self.telos_state()
+        self.assertEqual(st['entries']['hello-0.1.elemod']['on'], 1)
+        self.assertFalse([c for c in st['calls'] if c[0] == 'set' and not c[1].startswith('~T ')])
+        self.assertNotIn(('rytm', 'emulator'), self.s.mods_saved)
+
+    def test_route_saved_owner_differs_reported(self):
+        """The owner's lines changed (the move, the owner's own entries): reported, not failed."""
+        self.route_saved_active(b'.lib/hello-0.1.elemod 1a2b3c4d\n')
+        self.telos(entries={'hello-0.1.elemod': {'on': 0, 'data': '68'}, 'other-0.2.elemod': {'on': 1, 'data': '6f'},
+                            '~T a-0.1.elemod': {'on': 1, 'data': '61'}})
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('set back by TELOS SET: ~T a-0.1.elemod off', out)
+        self.assertIn('owner\'s lines differ, left as the loader has them', out)
+        self.assertIn('saved hello-0.1.elemod, now other-0.2.elemod', out)
+        self.assertEqual(self.telos_state()['entries']['other-0.2.elemod']['on'], 1)
+
+    def test_route_saved_none_on_protocol_2(self):
+        """No active before the run (route), now protocol 2: the ~T entries set off, no route rm."""
+        self.route_saved_active(None)
+        self.telos(entries={'~T a-0.1.elemod': {'on': 1, 'data': '61'}})
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('there was none', out)
+        self.assertEqual(self.telos_state()['entries']['~T a-0.1.elemod']['on'], 0)
+
+    def test_route_saved_t_entry_gone_fails(self):
+        """A ~T entry on in the saved active and no longer listed: not as saved, so it fails (the
+        claim is kept at release)."""
+        self.route_saved_active(b'.lib/~T a-0.1.elemod 00ff00ff\n')
+        self.telos(entries={})
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('no longer listed: ~T a-0.1.elemod', out)
+        self.assertIn(('rytm', 'emulator'), self.s.mods_saved)
+
     def test_put_active_expect_restore(self):
         rc, out = self.run_step('mods-put "~T BASE" a.elemod')
         self.assertEqual(rc, 0, out)
