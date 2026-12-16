@@ -308,6 +308,19 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   same part (before a power-cycle, replug-usb or mods step), two at once, and one in an `[on fail]`
   section. Made for an upload in flight while a restart is confirmed (one TCP client per emulator
   port, so a second process could not upload beside the plan).
+- **A TELOS READ loop in the background** (Rytm and A4 plans on a Drive Loader with TELOS protocol 2:
+  drive-loader-ar2 0.21, drive-loader-a4mk2 0.9; needs an analoghealth with `telosread.py`, branch
+  `telos-read-loop`): `telos-read-loop NAME [every=MS]` reads the loader's file NAME (`.build`,
+  `.status`, `.store`, `.units`, `active`, or a listed `.elemod`) whole by TELOS READ, again and
+  again, over the plan's own port while the next steps run, keys included: a USB client holding
+  reads open while the unit saves on the MODS page. `telos-read-loop-stop [min=N] [max-gap=S]`
+  stops it, reports whole reads, BUSY answers (counted, not an error), reads the file changed under
+  (`.status` is live text: counted, not an error), errors and the longest gap between whole reads,
+  and fails on any READ error (no reply, a status other than OK or BUSY, a wrong offset), on fewer
+  than N whole reads (default 1) and on a gap over S seconds. It only reads. The runner's end stops
+  a loop still running (reported, not judged). The plan checker refuses a loop with no stop in the
+  same part (before a power-cycle, replug-usb or mods step), two at once, one beside a drive-put and
+  one in an `[on fail]` section; the go request lists each loop.
 - **No `stats` on remote-only builds**: a plan or steps call with a `stats` step is refused when
   the OS (the plan's flash, the unit's last flash or the emulator's build) is one of the unit's
   `no_stats` files.

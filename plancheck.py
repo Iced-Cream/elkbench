@@ -52,7 +52,8 @@ PROVES = ('setup', 'set-and-kept', 'works', 'evidence')
 # steps whose failure stops the run: machine assertions
 ASSERT_OPS = ('expect-screen', 'audio-dropouts', 'audio-compare', 'stats', 'ping', 'expect-mods', 'expect-status',
               'drive-put-wait', 'mods-clear-refused', 'telos', 'mods-backup', 'expect-mods-file',
-              'runtime-wait')         # runtime-wait: the scripted runtime's exit 0 (emulator only)
+              'runtime-wait',         # runtime-wait: the scripted runtime's exit 0 (emulator only)
+              'telos-read-loop-stop')  # the background TELOS READ loop's verdict (analogrun telosread.py)
 # steps that change what the unit holds or a value on it (keys only move through the UI)
 WRITE_OPS = ('save-project', 'save-kit', 'send', 'cc', 'nrpn', 'note', 'bend', 'at', 'pc', 'spp', 'turn', 'pad',
              'padplay', 'mods-put', 'mods-active', 'mods-remove', 'tap-noreply', 'drive-put',
@@ -202,6 +203,51 @@ def drive_put_rules(steps):
     return errors
 
 
+def read_loop_rules(steps):
+    """-> errors for `telos-read-loop NAME [every=MS]` (TELOS READ of a Drive Loader file in the
+    background, analogrun's telosread.py, protocol-2 loaders): each is followed by its
+    `telos-read-loop-stop [min=N] [max-gap=S]` (the machine assertion) within the same part of the
+    plan (the runner's process ends at a power-cycle, replug-usb or elkbench's own mods steps, and
+    the loop with it), one at a time, not beside a drive-put, not in an [on fail] section; a stop
+    needs a loop before it."""
+    errors, open_, put = [], None, None
+    for name, lines in steps:
+        for l in lines:
+            w = words(l)
+            if not w:
+                continue
+            op = w[0].lower()
+            if op == 'drive-put':
+                if open_:
+                    errors.append('[%s] drive-put while the telos-read-loop in [%s] runs: one background '
+                                  'job on the port at a time' % (name, open_))
+                put = name
+            elif op == 'drive-put-wait':
+                put = None
+            elif op == 'telos-read-loop':
+                if on_fail(name):
+                    errors.append('[%s] telos-read-loop: an [on fail] section has no background jobs' % name)
+                if open_:
+                    errors.append('[%s] telos-read-loop while the one in [%s] runs: telos-read-loop-stop first'
+                                  % (name, open_))
+                if put:
+                    errors.append('[%s] telos-read-loop while the drive-put in [%s] runs: drive-put-wait first'
+                                  % (name, put))
+                open_ = name
+            elif op == 'telos-read-loop-stop':
+                if not open_:
+                    errors.append('[%s] telos-read-loop-stop with no telos-read-loop before it' % name)
+                open_ = None
+            elif open_ and (op in PART_ENDS or op in modsteps.OPS):
+                errors.append('[%s] %s while the telos-read-loop in [%s] runs: the runner (and the loop) ends '
+                              'there; telos-read-loop-stop before it' % (name, op, open_))
+                open_ = None
+    if open_:
+        errors.append('[%s] telos-read-loop with no telos-read-loop-stop after it: the stop is what judges it '
+                      '(telos-read-loop-stop [min=N] [max-gap=S])' % open_)
+    return errors
+
+
 def is_assert(w):
     if not w:
         return False
@@ -301,6 +347,7 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
     contrasts = contrasts_of(steps)
     errors += arg_errors(steps)
     errors += drive_put_rules(steps)
+    errors += read_loop_rules(steps)
     e, f = noreply_rules(steps, unit)
     errors += e
     flags += f

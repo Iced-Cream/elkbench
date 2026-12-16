@@ -72,6 +72,29 @@ class Rules(unittest.TestCase):
             with self.subTest(why=why):
                 self.assertTrue(any('drive-put' in e for e in check(text)['errors']), check(text)['errors'])
 
+    def test_telos_read_loop_needs_its_stop_in_the_same_part(self):
+        ok = GOOD + '[save under reads]\nsay proves works: the save ends, reads kept answered\n' \
+                    'telos-read-loop .status every=200\ntap YES\nwait 3\nexpect-screen built 20 settle\n' \
+                    'telos-read-loop-stop min=5 max-gap=10\n'
+        self.assertEqual(check(ok)['errors'], [])
+        self.assertIn(('save under reads', 'works'), check(ok)['proves'])
+        loop = 'telos-read-loop .status\n'
+        cases = {
+            'no stop': GOOD + '[u]\nsay proves evidence: x\n' + loop,
+            'stop alone': GOOD + '[u]\nsay proves works: x\ntelos-read-loop-stop\n',
+            'two at once': GOOD + '[u]\nsay proves works: x\n' + loop + 'telos-read-loop .build\n'
+                                  'telos-read-loop-stop\n',
+            'across a power cycle': GOOD + '[u]\nsay proves works: x\n' + loop + 'power-cycle\ntelos-read-loop-stop\n',
+            'across a mods step': GOOD + '[u]\nsay proves works: x\n' + loop + 'telos read .build\n'
+                                         'telos-read-loop-stop\n',
+            'beside a drive-put': GOOD + '[u]\nsay proves works: x\ndrive-put /a.wav "/~T U/~T A"\n' + loop +
+                                  'telos-read-loop-stop\ndrive-put-wait 3\n',
+            'in on fail': GOOD + '[on fail]\n' + loop + 'telos-read-loop-stop\n',
+        }
+        for why, text in cases.items():
+            with self.subTest(why=why):
+                self.assertTrue(any('telos-read-loop' in e for e in check(text)['errors']), check(text)['errors'])
+
     def test_spp_beats_is_one_integer_0_to_16383(self):
         for good in ('spp 0', 'spp 1', 'spp 127', 'spp 128', 'spp 16383', 'spp 0x3FFF'):
             self.assertIsNone(plancheck.spp_error(good.split()), good)

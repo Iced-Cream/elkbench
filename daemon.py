@@ -3233,6 +3233,11 @@ class Daemon:
                         'plan\'s own port, the write policy\'s sample path rule asked first; the next steps run '
                         'meanwhile): %s\n    writes %s; WAV %s, sha256 %s, %d bytes'
                         % (l, path, os.path.basename(f), d, n) for l, f, d, n, path in info.get('drive_puts') or []) +
+                ''.join('\n  TELOS READ LOOP IN THE BACKGROUND (analogrun telosread.py: READ only, over the plan\'s own '
+                        'port, while the next steps run; its stop step fails on any READ error, too few whole reads '
+                        'or a long gap): ' + l.split('#')[0].strip()
+                        for _, ls in info['steps'] for l in ls
+                        if l.split('#')[0].strip().lower().startswith('telos-read-loop ')) +
                 ('\n  /mods/active: saved to the run folder before the first mods-active, written back by '
                  'mods-active restore or at release' if any(modsteps.op_of(l) == 'mods-active'
                                                            for l in info['mods_steps']) else '') +
