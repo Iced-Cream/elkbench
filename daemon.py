@@ -2837,7 +2837,11 @@ class Daemon:
             log.append('$ modsgate %s\n%s%s' % (' '.join(args), r.stdout, r.stderr))
             return r
         try:
-            if self.mods_protocol(s, u, 'hardware', log) >= modsteps.READ_PROTOCOL:
+            proto = self.mods_protocol(s, u, 'hardware', log)
+            if proto < 0:
+                return False, [self.protocol_unknown('/mods files this claim created not removed') +
+                               '; left behind: %s' % ', '.join(paths)]
+            if proto >= modsteps.READ_PROTOCOL:
                 return self.telos_remove(s, u, log, [p[len('/mods/'):] for p in paths])
             for p in paths:
                 r = run('rm', p[len('/mods/'):])
@@ -2903,7 +2907,11 @@ class Daemon:
             r = run('ls', rel) if rel else run('ls')
             return None if r.returncode else mods_rows(r.stdout)
 
-        if self.mods_protocol(s, u, 'hardware', log) >= modsteps.READ_PROTOCOL:
+        proto = self.mods_protocol(s, u, 'hardware', log)
+        if proto < 0:
+            port.release()
+            return False, [self.protocol_unknown('/mods items not removed')]
+        if proto >= modsteps.READ_PROTOCOL:
             # no route (protocol 2): the library is flat, so a ~T folder is not visible. The files
             # the claim's manifest holds below it (a route-era put, before a migration) are
             # deleted by name; the folder itself cannot be shown gone, so the release says so.
@@ -4563,8 +4571,10 @@ class Daemon:
         if (unit, tgt) not in s.mods_saved:
             return True, 'no /mods/active saved: nothing to write back'
         saved = s.mods_saved[(unit, tgt)]
-        if isinstance(saved, dict) or (saved is None and
-                                       self.mods_protocol(s, unit, tgt, log) >= modsteps.READ_PROTOCOL):
+        proto = None if isinstance(saved, dict) else self.mods_protocol(s, unit, tgt, log)
+        if proto is not None and proto < 0:
+            return False, self.protocol_unknown('/mods/active NOT written back')
+        if isinstance(saved, dict) or (saved is None and proto >= modsteps.READ_PROTOCOL):
             ok, line = self.telos_restore(s, unit, tgt, log, saved or dict(active=None, on=[]))
             if ok:
                 del s.mods_saved[(unit, tgt)]
@@ -4599,7 +4609,10 @@ class Daemon:
         (release writes it back). -> (ok, line)"""
         if (unit, tgt) in s.mods_saved:
             return True, None
-        if self.mods_protocol(s, unit, tgt, log) >= modsteps.READ_PROTOCOL:
+        proto = self.mods_protocol(s, unit, tgt, log)
+        if proto < 0:
+            return False, self.protocol_unknown('/mods/active not saved')
+        if proto >= modsteps.READ_PROTOCOL:
             # no route: active by READ, and which entries are on by the TELOS list; release sets the
             # session's ~T entries back by SET (TELOS has no raw write of active)
             ents, why = self.telos_entries(s, unit, tgt, log)
@@ -4634,7 +4647,15 @@ class Daemon:
         or a port that failed), so the route path as before."""
         rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'info', timeout=60)
         m = re.search(r'^TELOS INFO OK\b.*\bprotocol=(\d+)', out or '', re.M)
-        return int(m.group(1)) if not rc and m else 0
+        if not rc and m:
+            return int(m.group(1))
+        if re.search(r'^TELOS INFO NOREPLY\b', out or '', re.M) or (not rc and 'TELOS INFO' not in (out or '')):
+            return 0                         # no TELOS answer: a loader before TELOS, or stock
+        return -1                            # BUSY past the wait, a port that failed, a stuck call: unknown
+
+    def protocol_unknown(self, what):
+        return ('%s: TELOS INFO was not answered OK, so whether the loader still has a /mods route is not known; '
+                'nothing done' % what)
 
     def telos_read(self, s, unit, tgt, log, name, out_path, timeout=120):
         """TELOS READ of `name` into out_path -> (status word, or None when there was no answer;
@@ -4673,9 +4694,11 @@ class Daemon:
         """Protocol 2: TELOS cannot write /mods/active itself, so the `~T` entries are set back by SET
         to whether they were on when it was saved (`saved`: dict(active=file or None, on=[names])),
         the owner's never touched; then active is READ and compared with the saved copy. -> (ok, line)"""
-        if self.mods_protocol(s, unit, tgt, log) < modsteps.READ_PROTOCOL:
-            return False, ('/mods/active was saved over TELOS (protocol 2), and the loader no longer answers '
-                           'protocol 2: not written back')
+        proto = self.mods_protocol(s, unit, tgt, log)
+        if proto < modsteps.READ_PROTOCOL:
+            return False, (self.protocol_unknown('/mods/active NOT set back') if proto < 0 else
+                           '/mods/active was saved over TELOS (protocol 2), and the loader now answers protocol %d: '
+                           'not written back' % proto)
         ents, why = self.telos_entries(s, unit, tgt, log)
         if ents is None:
             return False, '/mods/active NOT set back: %s' % why
@@ -4785,6 +4808,8 @@ class Daemon:
                 re.sub(r'[^\w-]+', '_', step['read']).strip('_') or 'name', time.strftime('%H%M%S')))
             args += [step['read'], '--out', dest]
         proto = self.mods_protocol(s, unit, tgt, log) if top == 'restart' else None
+        if proto is not None and proto < 0:
+            return 1, 'fail telos restart: %s\n' % self.protocol_unknown('no RESTART sent')
         rc, out = self.modsgate(s, unit, tgt, log, *args, timeout=300)
         lines = [l.strip() for l in out.splitlines() if l.strip()]
         res = next((l for l in reversed(lines) if l.startswith('TELOS %s ' % top.upper())), None)
@@ -4878,6 +4903,8 @@ class Daemon:
             try:
                 # each step asks the loader's TELOS protocol afresh: 2 or more has no /mods route
                 proto = 0 if step['op'] == 'telos' else self.mods_protocol(s, unit, tgt, log)
+                if proto < 0:
+                    return 1, 'fail %s\n' % self.protocol_unknown(step['op'])
                 if proto >= modsteps.READ_PROTOCOL and step['op'] in NO_TELOS and \
                         not (step['op'] == 'mods-active' and step['what'] == 'restore'):
                     return 1, ('fail %s: the loader answers TELOS protocol %d (drive-loader-ar2 0.21 / '
@@ -5869,6 +5896,8 @@ class Daemon:
         log = []
         try:
             proto = self.mods_protocol(s, unit, tgt, log)
+            if proto < 0:
+                return ['fail: ' + self.protocol_unknown('data text')]
             if proto >= modsteps.READ_PROTOCOL and '/' in rel:
                 return ['fail: the loader answers TELOS protocol %d (no /mods route): READ reads a top-level name '
                         '(%s or a listed entry), not %s' % (proto, ', '.join(modsteps.READ_NAMES), path)]

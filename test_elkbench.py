@@ -266,6 +266,26 @@ class ModsSteps(unittest.TestCase):
         calls = [c[0] for c in self.telos_state()['calls']]
         self.assertEqual(calls, ['info', 'read', 'info', 'read'])
 
+    def test_protocol_unknown_fails_the_step(self):
+        """INFO answered, but not OK (BUSY past the wait, say): route or no route is not known, so the
+        step fails without touching /mods."""
+        self.telos(protocol=2)
+        gate = os.path.join(self.dir, 'busy-gate.py')
+        real = self.d.modsgate
+
+        def busy(s, unit, tgt, log, *args, timeout=900):
+            if args[:2] == ('telos', 'info'):
+                return 0, 'TELOS INFO BUSY\n'
+            return real(s, unit, tgt, log, *args, timeout=timeout)
+        self.d.modsgate = busy
+        try:
+            rc, out = self.run_step('expect-status "boot"')
+        finally:
+            self.d.modsgate = real
+        self.assertEqual(rc, 1, out)
+        self.assertIn('TELOS INFO was not answered OK', out)
+        self.assertEqual([c[0] for c in self.telos_state().get('calls', [])], [])
+
     def test_protocol_1_keeps_the_route(self):
         """A loader answering protocol 1 (or no TELOS at all) reads .status over the route as before."""
         self.telos(protocol=1)
@@ -3490,7 +3510,10 @@ class InProcess(unittest.TestCase):
         ran = []
 
         def fake(cmd, **kw):                    # stock: no Drive Loader to answer a /mods listing
-            ran.append(tuple(cmd[cmd.index(daemon.MODSGATE) + 3:]))
+            args = tuple(cmd[cmd.index(daemon.MODSGATE) + 3:])
+            if args[:2] == ('telos', 'info'):    # nor TELOS: modsgate's NOREPLY, so the route path
+                return subprocess.CompletedProcess(cmd, 2, 'TELOS INFO NOREPLY no reply to INFO (seq 1) within 5 s\n', '')
+            ran.append(args)
             return subprocess.CompletedProcess(cmd, 1, '', 'no reply from the Drive Loader\n')
         saved = daemon.MODSGATE, daemon.subprocess.run
         daemon.MODSGATE = os.path.join(TMP, 'modsgate.py')

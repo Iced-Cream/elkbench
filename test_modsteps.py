@@ -182,6 +182,16 @@ class Parse(unittest.TestCase):
             with self.assertRaises(ValueError, msg=line):
                 modsteps.parse(line, self.d)
 
+    def test_telos_read_in_a_plan(self):
+        """telos read passes the plan checker and is no write (no FLAG, no machine-assertion error)."""
+        r = plancheck.check([('start', ['expect-screen s']),
+                             ('s', ['say proves works: status read', 'telos read .status save st.txt',
+                                    'telos read active expect=NOT_FOUND'])], unit='a4', here=self.d)
+        self.assertFalse(r['errors'], r['errors'])
+        self.assertFalse([x for x in r['flags'] if 'telos read' in x], r['flags'])
+        errors, flags = modsteps.plan_rules([('s', ['telos read .status'])], here=self.d, unit='rytm')
+        self.assertEqual((errors, flags), ([], []))
+
     def test_plant_armed(self):
         self.assertEqual(modsteps.parse('mods-plant-armed', self.d), dict(op='mods-plant-armed'))
         with self.assertRaises(ValueError):
@@ -232,6 +242,12 @@ class ExpectEntries(unittest.TestCase):
         self.assertFalse(ok)
         ok, lines, _ = self.run_('expect-mods-file active', there=())
         self.assertFalse(ok)
+        for line in ('expect-mods-file not=.armed', 'expect-mods-file "not=~T a-0.1.elemod.new"',
+                     'expect-mods-file not=%s.elemod' % ('x' * 30)):
+            ok, lines, asked = self.run_(line)          # nothing could show them: no vacuous pass
+            self.assertFalse(ok, line)
+            self.assertIn('neither READ nor the TELOS list', lines[-1])
+            self.assertEqual(asked, [])
         ok, lines = modsteps.expect_entries([(False, [], '.status', False)], [], lambda n: None)
         self.assertFalse(ok)
         self.assertIn('no answer', lines[-1])

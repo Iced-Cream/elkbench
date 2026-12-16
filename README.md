@@ -280,7 +280,8 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   mods step asks INFO first, afresh (a flash, a restart or a migration changes the loader); on
   protocol 2 or later: `expect-mods` and `expect-status` READ /mods/.status; `expect-mods-file NAME`
   checks a top-level name against the TELOS list (`.build`, `.status`, `.store`, `.units` and `active`
-  by READ) and fails a path with folders (the library is flat); `mods-backup` READs the loader's own
+  by READ) and fails a path with folders (the library is flat) or a name neither can show (another dot
+  file, a `.new` file, a name over 31 bytes), so a `not=` never passes unlooked; `mods-backup` READs the loader's own
   files and every listed entry and says PARTIAL in its output and INDEX.tsv (no pointer folders,
   `.new` files or names over 31 bytes); `telos restart` proves the reboot by reading /mods/.status
   again; `data text /mods/NAME` reads by READ. A `telos put` records the name in the claim's /mods
@@ -293,7 +294,9 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   in the manifest has its files deleted by name but cannot be shown gone, so the claim is kept and
   release says why. `mods-put`, `mods-remove`, `mods-active PATH|none`, `mods-clear-refused` and
   `mods-plant-armed` fail on protocol 2, naming the telos step to use. On protocol 1, or a loader
-  that does not answer INFO, every step runs over the route as before.
+  that does not answer INFO at all (modsgate's NOREPLY: stock, or a loader before TELOS), every step
+  runs over the route as before; an INFO answered but not OK (BUSY past the wait) or a port that
+  failed leaves the protocol unknown, so the step fails and release keeps the claim.
 - **A +Drive upload in the background** (Rytm and A4 plans; needs an analoghealth with
   `driveput.py`): `drive-put WAV PATH [gap=MS]` starts uploading a 16-bit 48 kHz WAV to the +Drive
   file PATH over the plan's own port (Elektron's sample-store RPC, as samplegate sends it; the write

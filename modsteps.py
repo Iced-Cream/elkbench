@@ -488,6 +488,12 @@ def expect_entries(paths, listed, read):
         if folders or is_folder:
             return False, lines + ['%s: a protocol-2 loader has no /mods folders over TELOS (a flat library '
                                    'by file name): name the file alone, or use telos list has=/not=' % shown]
+        if name not in READ_NAMES and (name.startswith('.') or name.endswith('.new') or
+                                       len(name.encode('latin-1', 'replace')) > 31):
+            # never in the TELOS list and not READ's: a not= would pass with nothing looked at
+            return False, lines + ['%s: neither READ nor the TELOS list can show this name on a protocol-2 loader '
+                                   '(a dot file other than %s, a .new file or a name over 31 bytes)'
+                                   % (shown, ', '.join(READ_NAMES))]
         if name in READ_NAMES:
             got = read(name)
             if got not in ('OK', 'NOT_FOUND'):
