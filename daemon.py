@@ -50,6 +50,7 @@ from concurrent.futures import ThreadPoolExecutor
 import batch
 import plancheck
 import modsteps
+import ownerclear
 import emuruntime
 
 WINDOWS = os.name == 'nt'
@@ -1184,6 +1185,7 @@ class Session:
         self.os_left = {}                 # unit -> (image name, stock?) after a hardware flash
         self.mods_saved = {}              # (unit, target) -> the /mods/active a mods-active step saved (file, or None:
                                           # there was none), until written back
+        self.owner_seen = {}              # (unit, target) -> TELOS protocol at this session's last owner-mods clear
         self.mods_gone = {}               # unit -> {'/mods/~T X': (step no, time, /mods after)}: a hardware
                                           # mods-remove removed it and listed /mods without it
         self.mods_dots = set()            # (unit, target) where a /mods listing showed a dot file (.armed): only
@@ -2056,6 +2058,14 @@ class Daemon:
             except ValueError as e:
                 raise Refused(str(e))
             vouched['mods'] = [(os.path.basename(f), d) for f, d, _n in mods_files]
+        # owner-mods = clear-for-run: the run starts from an empty owner store (ownerclear.py); the pass
+        # vouches for the setting only, nothing of the unit's store
+        try:
+            owner_clear = ownerclear.setting(settings.get(ownerclear.SETTING))
+        except ValueError as e:
+            raise Refused(str(e))
+        if owner_clear:               # left out otherwise, so earlier passes still count
+            vouched['owner_mods'] = ownerclear.VALUE
         if home:
             vouched['start'] = home
         if stock_writes:              # left out otherwise, so earlier passes still count
@@ -2106,6 +2116,8 @@ class Daemon:
             self.check_usb_audio(unit, steps, setup)
         if mods_lines:
             self.check_mods_steps(unit, steps, flash, setup, here)
+        if owner_clear:
+            self.check_owner_clear(unit, flash, setup, settings)
         # the plan checker's rules (plancheck.py): errors refuse the go, flags go into it
         check = plancheck.check(steps, unit=unit, refs=refs, flash=flash,
                                 stock=bool(flash_sha) and self.is_stock(unit, flash_sha), os_file=os_file,
@@ -2115,7 +2127,7 @@ class Daemon:
                     old_key=old_key, os_file=os_file, os_sha=os_sha, flash=flash, flash_sha=flash_sha, refs=refs, writes=writes, stock_writes=stock_writes, setup=setup, din=bool(din),
                     audio_waits=audio_waits(steps), power_cycles=cycles, replugs=plugs, usb_audio=plays, home=home,
                     mods_steps=mods_lines, mods_files=mods_files, stages=stage_steps(steps),
-                    runtime=runtimes,
+                    owner_clear=owner_clear, runtime=runtimes,
                     drive_puts=drive_puts,
                     name=settings.get('name') or os.path.splitext(os.path.basename(path))[0],
                     emulator=settings.get('emulator', 'no').lower() == 'yes', rel=rel)
@@ -2293,6 +2305,147 @@ class Daemon:
                 if setup and i < setup:
                     raise Refused('[%s] %s in the setup (snapshot-after): a setup snapshot holds no /mods state; '
                                   'put it after the setup' % (name, modsteps.op_of(l)))
+
+    def check_owner_clear(self, unit, flash, setup, settings):
+        """owner-mods = clear-for-run: on a unit with a Drive Loader and modsgate, in a plan that flashes
+        nothing and has no setup snapshot (a snapshot holds no /mods state). Whether the loader answers
+        TELOS protocol 3 is the unit's: run start asks INFO before any write, and the go refuses when the
+        emulator pass or the unit's last recorded INFO says less (owner_clear_gate)."""
+        if not UNITS[unit].get('mods'):
+            raise Refused('owner-mods = clear-for-run: the %s has no Drive Loader /mods' % unit)
+        need(MODSGATE, 'modsgate', 'the +Drive /mods tool (modsgate.py)')
+        if flash:
+            raise Refused('owner-mods = clear-for-run: a plan that flashes cannot clear the owner\'s mods (the clear '
+                          'runs on the loader the unit runs); flash in a plan of its own')
+        if setup:
+            raise Refused('owner-mods = clear-for-run with snapshot-after: a setup snapshot holds no /mods state, so a '
+                          'resumed run would skip the clear; leave snapshot-after out')
+        if settings.get('emulator', 'no').lower() == 'yes':
+            raise Refused('owner-mods = clear-for-run is for hardware plans (their emulator twin clears too)')
+
+    def owner_go_known(self, unit):
+        proto, t = self.last_hardware_protocol(unit)
+        return ('the %s\'s loader last answered TELOS protocol %d on hardware (%s)' % (unit, proto, stamp(t))
+                if proto is not None else 'no hardware TELOS INFO of the %s recorded yet: run start asks it' % unit)
+
+    def owner_state(self, s, unit, tgt):
+        return ownerclear.state_path(STATE, unit, tgt, s.sid)
+
+    def owner_telos(self, s, unit, tgt, log):
+        return ownerclear.Telos(lambda *a: self.modsgate(s, unit, tgt, log, *a, timeout=900), log=log)
+
+    def last_hardware_protocol(self, unit):
+        """-> (protocol, time) the unit's loader last answered TELOS INFO with on hardware, or (None, None)."""
+        r = read_json(os.path.join(STATE, 'unit-state', unit + '-telos.json'), {})
+        return r.get('protocol'), r.get('time')
+
+    def owner_clear_gate(self, info, ep):
+        """-> the reasons a go for an owner-mods = clear-for-run plan is refused now ([] when none)."""
+        out = []
+        if ep and (ep.get('owner_protocol') or 0) < ownerclear.OWNER_PROTOCOL:
+            out.append('its emulator pass did not clear the owner store on a TELOS protocol-3 loader (it saw %s): '
+                       'run_plan target emulator on a drive-loader-ar2 0.24 / drive-loader-a4mk2 0.11 build'
+                       % (ep.get('owner_protocol') if ep.get('owner_protocol') is not None else 'no clear'))
+        proto, _t = self.last_hardware_protocol(info['unit'])
+        if proto is not None and proto < ownerclear.OWNER_PROTOCOL:
+            out.append('the %s\'s loader last answered TELOS protocol %d on hardware: owner-mods = clear-for-run '
+                       'needs drive-loader-ar2 0.24 / drive-loader-a4mk2 0.11 (protocol 3) on the unit'
+                       % (info['unit'], proto))
+        rec = ownerclear.pending(ownerclear.state_path(STATE, info['unit'], 'hardware'))
+        if rec:
+            out.append('the %s\'s owner store is cleared and not yet back (backup %s, %s): release restores it '
+                       'first' % (info['unit'], os.path.dirname(rec.get('manifest') or '?'), rec.get('status')))
+        return out
+
+    def owner_clear_stage(self, s, unit, tgt, info):
+        """The first stage of an owner-mods = clear-for-run plan: TELOS protocol 3 and no pending .new
+        (before any write), the owner's store backed up with its manifest on disk, then switched off,
+        restarted, deleted and listed empty (ownerclear.py). The record on disk names the manifest:
+        release, mods-active restore and a failed run put the store back from it."""
+        folder = s.folder(unit) if tgt == 'hardware' else os.path.join(s.folder(unit), 'emulator')
+
+        def run(rc, out):
+            os.makedirs(folder, exist_ok=True)
+            log, path = [], self.owner_state(s, unit, tgt)
+            tel = self.owner_telos(s, unit, tgt, log)
+            try:
+                rec = ownerclear.pending(path)
+                if rec and (rec.get('status') != 'cleared' or rec.get('session') != s.sid):
+                    return 1, ('fail owner-mods clear-for-run: the owner store is already cleared and not back (%s, '
+                               'backup %s, by session %s): nothing written; release puts it back first\n' % (
+                                   rec.get('status'), os.path.dirname(rec.get('manifest') or '?'),
+                                   (rec.get('session') or '?')[:8]))
+                inf = ownerclear.preflight(tel)
+                s.owner_seen[(unit, tgt)] = inf['protocol']
+                if rec:
+                    # cleared by an earlier run of this claim and not back yet: the same backup stands
+                    left = [e['name'] for e in tel.entries() if not ownerclear.is_test(e['name'])]
+                    if left:
+                        return 1, ('fail owner-mods clear-for-run: the store was cleared by an earlier run (backup %s) '
+                                   'and now lists %s: not cleared again over that backup\n'
+                                   % (os.path.dirname(rec['manifest']), ', '.join(left)))
+                    return 0, ('ok owner-mods clear-for-run: still cleared by an earlier run of this claim (backup %s); '
+                               'no owner entry listed (TELOS protocol %d)\n' % (os.path.dirname(rec['manifest']),
+                                                                                inf['protocol']))
+                run_folder = os.path.join(folder, 'owner-clear-%s-%s' % (time.strftime('%Y%m%d-%H%M%S'),
+                                                                         secrets.token_hex(2)))
+                manifest = ownerclear.backup(tel, run_folder, unit, log)
+                with open(manifest, encoding='utf-8') as fh:
+                    m = json.load(fh)
+                ownerclear.record(path, manifest=manifest, manifest_sha256=sha256(manifest), status='backing-up',
+                                  session=s.sid, unit=unit, target=tgt, plan=info['name'])
+                said = ['ok owner-mods backup: %d owner mod(s), active %s, .store %s, .units %s, .tree %d line(s) '
+                        'into %s (manifest sha256 %s)' % (
+                            len(m['entries']), 'yes' if m['active'] else 'none', 'yes' if m['store'] else 'none',
+                            'yes' if m['units'] else 'none', len(m['tree']['lines']), os.path.dirname(manifest),
+                            sha256(manifest))]
+                said += ownerclear.clear(tel, manifest)
+                ownerclear.record(path, status='cleared')
+                said.insert(1, 'ok owner-mods clear-for-run (TELOS protocol %d): the run starts from an empty owner '
+                               'store' % inf['protocol'])
+                return 0, '\n'.join(said) + '\n'
+            except ownerclear.Fail as e:
+                return 1, 'fail owner-mods clear-for-run: %s%s\n' % (e, '' if not ownerclear.pending(path) else
+                                                                       '; release puts the owner store back')
+            finally:
+                with open(os.path.join(folder, 'owner-clear.log'), 'a', encoding='utf-8') as fh:
+                    fh.write('\n'.join(log) + '\n')
+        run.__name__ = 'owner-mods clear-for-run'
+        return run
+
+    def owner_restore(self, s, unit, tgt, log):
+        """Puts a cleared owner store back from the record's manifest (ownerclear.restore), and reads it
+        back. -> (ok, [lines]); (True, []) when nothing is cleared."""
+        path = self.owner_state(s, unit, tgt)
+        rec = ownerclear.pending(path)
+        if not rec:
+            return True, []
+        man = rec.get('manifest') or ''
+        if not os.path.isfile(man) or (rec.get('manifest_sha256') and sha256(man) != rec['manifest_sha256']):
+            ownerclear.record(path, status='restore-failed', why='manifest missing or changed')
+            return False, ['owner store NOT put back: its manifest %s is missing or not the one written (sha256)' % man]
+        try:
+            said, diffs, expected = ownerclear.restore(self.owner_telos(s, unit, tgt, log), man)
+        except ownerclear.Fail as e:
+            ownerclear.record(path, status='restore-failed', why=str(e))
+            return False, ['owner store NOT put back from %s: %s' % (os.path.dirname(man), e)]
+        if diffs:
+            ownerclear.record(path, status='restore-failed', why='; '.join(diffs))
+            return False, ['owner store put back from %s, and it reads back DIFFERENT: %s' % (
+                os.path.dirname(man), '; '.join(diffs))] + said
+        ownerclear.record(path, status='restored', expected=expected)
+        return True, ['owner store put back from %s and read back the same (files, .tree, active order, .store '
+                      'fields, .units)%s' % (os.path.dirname(man), ''.join('; expected: ' + x for x in expected))] + said
+
+    def owner_restore_logged(self, s, unit, tgt):
+        folder = s.folder(unit) if tgt == 'hardware' else os.path.join(s.folder(unit), 'emulator')
+        os.makedirs(folder, exist_ok=True)
+        log = []
+        try:
+            return self.owner_restore(s, unit, tgt, log)
+        finally:
+            with open(os.path.join(folder, 'owner-restore.log'), 'a', encoding='utf-8') as fh:
+                fh.write('\n'.join(log) + '\n')
 
     def snapshot_key(self, info, build):
         """What a setup snapshot vouches for: the unit, the emulator binary, the build and the
@@ -2680,7 +2833,20 @@ class Daemon:
             s.purpose[u] = purpose
             s.done.setdefault(u, [])
         handoff = [l for l in out if l.startswith(('last handoff', 'os:', 'active_project:'))]
-        return ['ok: claimed %s for "%s"' % (', '.join(units), purpose)] + handoff[:3]
+        return ['ok: claimed %s for "%s"' % (', '.join(units), purpose)] + handoff[:3] + self.owner_pending_lines(units)
+
+    def owner_pending_lines(self, units):
+        """A unit whose owner store an owner-mods = clear-for-run run cleared and no restore put back (a
+        crash, or a restore that failed): said wherever the unit is looked at."""
+        out = []
+        for u in units:
+            rec = ownerclear.pending(ownerclear.state_path(STATE, u, 'hardware'))
+            if rec:
+                out.append('WARNING %s: the owner\'s mods are CLEARED and not back (%s, session %s, %s): backup %s; '
+                           'the claim\'s release puts them back from its manifest' % (
+                               u, rec.get('status'), (rec.get('session') or '?')[:8], stamp(rec.get('time')),
+                               os.path.dirname(rec.get('manifest') or '?')))
+        return out
 
     def t_release(self, s, a):
         units = self.units(a)
@@ -2760,6 +2926,30 @@ class Daemon:
                               'it and release again, or say why in the note and pass accept_drive_left'
                               % (u, '; '.join(lines)))
             drive[u] = (ok, paths, lines, proved)
+        # owner-mods = clear-for-run: the owner's store back from the record's manifest, after the run's ~T
+        # items are gone, then read back; any difference keeps the claim (no accept_* waives it)
+        owner = {}
+        for u in mine:
+            rec = ownerclear.pending(ownerclear.state_path(STATE, u, 'hardware'))
+            if not rec:
+                continue
+            log = []
+            try:
+                self.check_connected(u, 'hardware')
+                port = self.busy_port(u, 'hardware', 'release: put the owner\'s mods back')
+                try:
+                    ok, lines = self.owner_restore(s, u, 'hardware', log)
+                finally:
+                    port.release()
+            except Refused as e:
+                ok, lines = False, ['owner store NOT put back: %s' % e]
+            with open(os.path.join(s.folder(u), 'release-owner-restore.log'), 'a', encoding='utf-8') as fh:
+                fh.write('\n'.join(log) + '\n')
+            if not ok:
+                raise Refused('%s: %s. The claim is kept: the backup is %s; release again to retry from the same '
+                              'manifest, or put the store back by hand from it' % (
+                                  u, '; '.join(lines[:1]), os.path.dirname(rec.get('manifest') or '?')))
+            owner[u] = lines[0]
         out = ['ok: released %s' % ', '.join(mine)]
         for u in mine:
             if u in cleared:
@@ -2772,6 +2962,9 @@ class Daemon:
             if u in restored:
                 out.append('%s: %s' % (u, restored[u]))
                 note_u += '; ' + restored[u]
+            if u in owner:
+                out.append('%s: %s' % (u, owner[u]))
+                note_u += '; ' + owner[u]
             if u in drive:
                 ok, paths, lines, proved = drive[u]
                 out += ['%s: %s' % (u, l) for l in lines]
@@ -3235,6 +3428,10 @@ class Daemon:
             if missing:
                 raise Refused('%s has no emulator run from start %s on the build of its pass: batch gate '
                               'true with this plan runs them' % (info['name'], ', '.join(missing)))
+            if info.get('owner_clear'):
+                why = self.owner_clear_gate(info, ep)
+                if why:
+                    raise Refused('%s (owner-mods = clear-for-run): %s' % (info['name'], '; '.join(why)))
             gate_line = ''
             if info['flash_sha']:
                 gate_line = self.gate_line(info['unit'], info['key'], info['flash_sha'], info['os_sha'],
@@ -3271,6 +3468,8 @@ class Daemon:
                         for f, d, n in info['mods_files']) +
                 ''.join('\n  MODS STEP (through modsgate and the write policy): ' + l.split('#')[0].strip()
                         for l in info['mods_steps']) +
+                ('\n  ' + ownerclear.GO_LINE + '; ' + self.owner_go_known(info['unit']) if info.get('owner_clear')
+                 else '') +
                 ''.join('\n  +DRIVE UPLOAD IN THE BACKGROUND (drive-put: Elektron\'s sample-store RPC over the '
                         'plan\'s own port, the write policy\'s sample path rule asked first; the next steps run '
                         'meanwhile): %s\n    writes %s; WAV %s, sha256 %s, %d bytes'
@@ -3448,12 +3647,23 @@ class Daemon:
                     gate.append('no emulator pass of these steps, refs and OS file yet')
                 missing, lines = self.start_lines(info, (ep or {}).get('os'))
                 gate += ['no run from start %s yet (batch gate runs it)' % m for m in missing]
+                if info.get('owner_clear'):
+                    owner_why = self.owner_clear_gate(info, ep)
+                    gate += owner_why
+                    if owner_why:
+                        bad += 1
+                    out_owner = '  owner-mods = clear-for-run: ' + self.owner_go_known(info['unit']) + \
+                        '; run start asks INFO (protocol 3) and READ .store.new/.units.new before any write'
+                else:
+                    out_owner = None
             infos.append(info)
             head = 'refused' if c['errors'] or info['emulator'] else 'ok'
             bad += head == 'refused'
             out.append('%s: %s (%s)%s' % (head, info['name'], info['path'],
                                           ': the plan checker would refuse it' if c['errors'] else ''))
             out += ['  ERROR: ' + e for e in c['errors']] + plancheck.go_lines(c) + ['  gate: ' + g for g in gate]
+            if not info['emulator'] and out_owner:
+                out.append(out_owner)
             if info['din'] and not info['emulator']:
                 out.append('  ' + self.din_go_line(info['unit']))
         for e in plancheck.shared_refs(infos):
@@ -3495,6 +3705,10 @@ class Daemon:
             out.append('last test-log row: ' + (rows[-1] if rows else 'none'))
         except OSError:
             out.append('last test-log row: no test log yet')
+        proto, t = self.last_hardware_protocol(u)
+        out.append('TELOS protocol (last hardware INFO): %s' % ('%d (%s)' % (proto, age(t)) if proto is not None
+                                                               else 'none recorded'))
+        out += self.owner_pending_lines([u])
         return out + ['A claim and a fresh look at the unit (OS, data ls) still come before any write.']
 
     def t_approve_plan(self, s, a):
@@ -4477,6 +4691,8 @@ class Daemon:
         plugs = sum(1 for l in between if is_replug_usb(l))
         plays = sum(1 for l in between if is_usb_audio_play(l))
         here, c, r, u = os.path.dirname(info['path']), 0, 0, 0
+        if info.get('owner_clear'):          # before the plan's first step (ownerclear.py)
+            stages.append(self.owner_clear_stage(s, unit, tgt, info))
         for i, part in enumerate(parts):
             if i and is_power_cycle(between[i - 1]):
                 c += 1
@@ -4703,6 +4919,9 @@ class Daemon:
         rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'info', timeout=60)
         m = re.search(r'^TELOS INFO OK\b.*\bprotocol=(\d+)', out or '', re.M)
         if not rc and m:
+            if tgt == 'hardware':         # what the go of an owner-mods plan checks (owner_clear_gate)
+                write_json(os.path.join(STATE, 'unit-state', unit + '-telos.json'),
+                           {'protocol': int(m.group(1)), 'time': time.time()})
             return int(m.group(1))
         if re.search(r'^TELOS INFO NOREPLY\b', out or '', re.M) or (not rc and 'TELOS INFO' not in (out or '')):
             return 0                         # no TELOS answer: a loader before TELOS, or stock
@@ -5049,6 +5268,10 @@ class Daemon:
                     if not ok:
                         return 1, 'fail mods-active restore: %s\n' % l
                     said.append('ok mods-active restore: ' + l)
+                    ok, more = self.owner_restore(s, unit, tgt, log)   # owner-mods = clear-for-run: theirs too
+                    if not ok:
+                        return 1, '\n'.join(said + ['fail mods-active restore: ' + more[0]]) + '\n'
+                    said += more[:1]
                 elif step['op'] == 'mods-active':
                     if (unit, tgt) not in s.mods_saved:     # E2b: saved first, written back before release
                         rc, out = self.modsgate(s, unit, tgt, log, 'ls')
@@ -5389,7 +5612,8 @@ class Daemon:
         job = Job(s, 'plan', unit, tgt, 'plan ' + info['name'])
         cycles = info['power_cycles']
         # in parts, elkbench's own steps between (runtime-start / runtime-wait too: the runner knows none of them)
-        staged = bool(cycles or info['replugs'] or info['usb_audio'] or info['mods_steps'] or info.get('runtime'))
+        staged = bool(cycles or info['replugs'] or info['usb_audio'] or info['mods_steps'] or info.get('runtime')
+                      or info.get('owner_clear'))
         st, want = (a.get('start') or '').strip().lower() or None, None
         snap = None                         # the setup snapshot an emulator run resumes or saves
         if st:
@@ -5468,6 +5692,10 @@ class Daemon:
             snap = None if st else self.setup_snapshot(s, info, a)
             if a.get('build'):              # a fresh emulator: no /mods/active saved on it yet
                 s.mods_saved.pop((unit, 'emulator'), None)
+                try:                        # nor an owner store cleared on it
+                    os.remove(self.owner_state(s, unit, 'emulator'))
+                except OSError:
+                    pass
             addr, started = self.emu_ready(s, unit, a.get('build'), snap and snap['live'], bool(cycles),
                                            bool(info['usb_audio']))
             if a.get('build'):
@@ -5607,6 +5835,8 @@ class Daemon:
                 self.record_pass(info['key'], dict({'plan': info['path'], 'run_dir': run_dir, 'unit': unit,
                                                     'start': began, 'os': booted,
                                                     'after': [h['what'] for h in before]},
+                                                   **({'owner_protocol': s.owner_seen.get((unit, 'emulator'))}
+                                                      if info.get('owner_clear') else {}),
                                                    **({'run_dirs': run_dirs} if cycles or info['replugs'] else {}),
                                                    **({'power_cycles': len(cycles)} if cycles else {}),
                                                    **({'replugs': len(info['replugs'])} if info['replugs'] else {})))
@@ -5620,6 +5850,26 @@ class Daemon:
                         'via': 'run_plan'}, began == 'a fresh emulator' and not before and fresh_card, job.lines)
             elif ok:
                 job.lines.append('references recorded; run again without record_refs for the pass')
+
+        if info.get('owner_clear'):
+            plain = done
+
+            def done(job, rc, out):
+                # the owner store goes back: in the emulator after every run (its gate covers the restore
+                # too, and a failed restore fails the pass), on the unit when the run failed (else at release)
+                if tgt == 'emulator':
+                    ok, lines = self.owner_restore_logged(s, unit, tgt)
+                    plain(job, rc if ok else (rc or 1), out + ''.join(
+                        ('ok ' if ok else 'fail ') + l + '\n' for l in lines[:1]))
+                    job.lines += lines[:1]
+                    if not ok:
+                        job.state = 'fail'
+                    return
+                plain(job, rc, out)
+                if job.state == 'fail':
+                    ok, lines = self.owner_restore_logged(s, unit, tgt)
+                    job.lines += (lines[:1] if ok else lines[:1] + [
+                        'the owner store is NOT back: the claim stays; release tries again from the same manifest'])
 
         return started + self.start(job, cmd, ANALOGHEALTH, done, port)
 
@@ -6317,6 +6567,9 @@ class Daemon:
                 units.add(a.get('unit'))
             else:
                 x['info'] = info
+                if info.get('owner_clear'):
+                    raise Refused('%s has owner-mods = clear-for-run: batches do not clear and restore the owner '
+                                  'store; run it with run_plan target emulator' % info['name'])
                 if info['stages'] and not gate:
                     raise Refused('%s has power-cycle, replug-usb, usb-audio or mods steps: batches do not run those yet, run it with '
                                   'run_plan target emulator (a gate batch runs only its start runs)'
