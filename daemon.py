@@ -2340,15 +2340,30 @@ class Daemon:
         r = read_json(os.path.join(STATE, 'unit-state', unit + '-telos.json'), {})
         return r.get('protocol'), r.get('time')
 
-    def owner_clear_gate(self, info, ep):
-        """-> the reasons a go for an owner-mods = clear-for-run plan is refused now ([] when none)."""
+    def owner_flash_accepts(self, ep, flashed):
+        """-> True when an earlier plan of the same go flashes the unit with the very build the
+        clear-for-run plan's emulator pass ran on (ep['os'] and flash_sha are both the .syx's sha256),
+        and that pass cleared the owner store on TELOS protocol 3. flashed: (plan name, sha) or None.
+        Run start still asks INFO before any write (ownerclear.preflight)."""
+        return bool(flashed and ep and ep.get('os') and ep.get('os') == flashed[1]
+                    and (ep.get('owner_protocol') or 0) >= ownerclear.OWNER_PROTOCOL)
+
+    def owner_flash_line(self, unit, flashed):
+        proto, _t = self.last_hardware_protocol(unit)
+        return ('hardware INFO said %d; accepted because plan %s flashes %s, run start re-asks INFO'
+                % (proto, flashed[0], flashed[1]))
+
+    def owner_clear_gate(self, info, ep, flashed=None):
+        """-> the reasons a go for an owner-mods = clear-for-run plan is refused now ([] when none).
+        flashed: (name, sha) of the last earlier plan in the same go that flashes this unit, or None;
+        with owner_flash_accepts it stands in for a lower last hardware INFO."""
         out = []
         if ep and (ep.get('owner_protocol') or 0) < ownerclear.OWNER_PROTOCOL:
             out.append('its emulator pass did not clear the owner store on a TELOS protocol-3 loader (it saw %s): '
                        'run_plan target emulator on a drive-loader-ar2 0.24 / drive-loader-a4mk2 0.11 build'
                        % (ep.get('owner_protocol') if ep.get('owner_protocol') is not None else 'no clear'))
         proto, _t = self.last_hardware_protocol(info['unit'])
-        if proto is not None and proto < ownerclear.OWNER_PROTOCOL:
+        if proto is not None and proto < ownerclear.OWNER_PROTOCOL and not self.owner_flash_accepts(ep, flashed):
             out.append('the %s\'s loader last answered TELOS protocol %d on hardware: owner-mods = clear-for-run '
                        'needs drive-loader-ar2 0.24 / drive-loader-a4mk2 0.11 (protocol 3) on the unit'
                        % (info['unit'], proto))
@@ -3438,6 +3453,7 @@ class Daemon:
         restores, word for word, or Refused with the reason it would refuse. Asks nobody."""
         items, text, infos = [], [], []
         boot = {}                     # unit -> (what the plans so far leave changed for the next boot, by whom)
+        flashed = {}                  # unit -> (name, sha256) of the last plan so far in this go that flashes it
         for p in a.get('plans') or []:
             info = self.plan_info(p)
             if info['emulator']:
@@ -3457,10 +3473,18 @@ class Daemon:
             if missing:
                 raise Refused('%s has no emulator run from start %s on the build of its pass: batch gate '
                               'true with this plan runs them' % (info['name'], ', '.join(missing)))
+            owner_known = None
             if info.get('owner_clear'):
-                why = self.owner_clear_gate(info, ep)
+                fl = flashed.get(info['unit'])
+                why = self.owner_clear_gate(info, ep, fl)
                 if why:
                     raise Refused('%s (owner-mods = clear-for-run): %s' % (info['name'], '; '.join(why)))
+                proto, _t = self.last_hardware_protocol(info['unit'])
+                owner_known = (self.owner_flash_line(info['unit'], fl)
+                               if proto is not None and proto < ownerclear.OWNER_PROTOCOL
+                               else self.owner_go_known(info['unit']))
+            if info['flash_sha']:
+                flashed[info['unit']] = (info['name'], info['flash_sha'])
             gate_line = ''
             if info['flash_sha']:
                 gate_line = self.gate_line(info['unit'], info['key'], info['flash_sha'], info['os_sha'],
@@ -3497,7 +3521,7 @@ class Daemon:
                         for f, d, n in info['mods_files']) +
                 ''.join('\n  MODS STEP (through modsgate and the write policy): ' + l.split('#')[0].strip() +
                         modsteps.go_note(l) for l in info['mods_steps']) +
-                ('\n  ' + ownerclear.GO_LINE + '; ' + self.owner_go_known(info['unit']) if info.get('owner_clear')
+                ('\n  ' + ownerclear.GO_LINE + '; ' + owner_known if info.get('owner_clear')
                  else '') +
                 ''.join('\n  +DRIVE UPLOAD IN THE BACKGROUND (drive-put: Elektron\'s sample-store RPC over the '
                         'plan\'s own port, the write policy\'s sample path rule asked first; the next steps run '
@@ -3659,6 +3683,7 @@ class Daemon:
         if not plans:
             raise Refused('give plans: hardware plan files')
         out, infos, bad = [], [], 0
+        flashed = {}                  # as go_request: an earlier plan here that flashes the unit
         for p in plans:
             try:
                 info = self.plan_info(p)
@@ -3677,7 +3702,7 @@ class Daemon:
                 missing, lines = self.start_lines(info, (ep or {}).get('os'))
                 gate += ['no run from start %s yet (batch gate runs it)' % m for m in missing]
                 if info.get('owner_clear'):
-                    owner_why = self.owner_clear_gate(info, ep)
+                    owner_why = self.owner_clear_gate(info, ep, flashed.get(info['unit']))
                     gate += owner_why
                     if owner_why:
                         bad += 1
@@ -3685,6 +3710,8 @@ class Daemon:
                         '; run start asks INFO (protocol 3) and READ .store.new/.units.new before any write'
                 else:
                     out_owner = None
+                if info['flash_sha']:
+                    flashed[info['unit']] = (info['name'], info['flash_sha'])
             infos.append(info)
             head = 'refused' if c['errors'] or info['emulator'] else 'ok'
             bad += head == 'refused'

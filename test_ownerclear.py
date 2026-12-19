@@ -450,6 +450,64 @@ class Plans(unittest.TestCase):
             os.remove(p)
         self.assertIn('drive-loader-ar2 0.24', O.GO_LINE)
 
+    def go_with_flash(self, order, flash_build=b'BUILD-024', pass_build=b'BUILD-024', proto=2):
+        """go_request over a flash plan F1 and an owner-mods plan, in the order given, with the
+        last hardware INFO at proto and the owner plan's emulator pass on pass_build."""
+        builds = {}
+        for name, data in (('f1', flash_build), ('pass', pass_build), ('base', b'BUILD-022')):
+            path = os.path.join(self.dir, name + '.syx')
+            with open(path, 'wb') as fh:
+                fh.write(data)
+            builds[name] = path
+        paths = {'F1': os.path.join(self.dir, 'f1.txt'), 'OWN': self.plan('owner-mods = clear-for-run')}
+        with open(paths['F1'], 'w', encoding='utf-8') as fh:
+            fh.write('format = 1\nname = F1\nunit = rytm\nflash = %s\nos = %s\n\n[start]\nwait 1\n'
+                     % (builds['f1'], builds['base']))
+        pass_sha = daemon.sha256(builds['pass'])
+        real = self.d.plan_info
+
+        def plan_info(path):                 # the plan checker's start-check rules are not what is tested
+            info = real(path)
+            info['check']['errors'] = []
+            return info
+        self.d.plan_info = plan_info
+        self.d.plan_pass = lambda info: ({'os': pass_sha, 'owner_protocol': 3, 'time': 0, 'run_dir': 'r'}
+                                         if info.get('owner_clear') else {'os': None, 'time': 0, 'run_dir': 'r'})
+        self.d.start_lines = lambda info, os_sha: ([], [])
+        self.d.gate_line = lambda *a: ''
+        s = daemon.Session('test-owner-go', os.getpid(), TE.TMP)
+        p = os.path.join(daemon.STATE, 'unit-state', 'rytm-telos.json')
+        daemon.write_json(p, {'protocol': proto, 'time': 0})
+        self.addCleanup(os.remove, p)
+        return self.d.go_request(s, {'plans': [paths[n] for n in order]})[1], daemon.sha256(builds['f1'])
+
+    def test_go_accepts_an_earlier_flash_of_the_pass_build(self):
+        body, sha = self.go_with_flash(['F1', 'OWN'])
+        self.assertIn('hardware INFO said 2; accepted because plan F1 flashes %s, run start re-asks INFO' % sha,
+                      body)
+
+    def test_go_refused_with_no_flash(self):
+        with self.assertRaisesRegex(daemon.Refused, 'last answered TELOS protocol 2'):
+            self.go_with_flash(['OWN'])
+
+    def test_go_refused_when_the_flash_is_another_build(self):
+        with self.assertRaisesRegex(daemon.Refused, 'last answered TELOS protocol 2'):
+            self.go_with_flash(['F1', 'OWN'], flash_build=b'BUILD-023')
+
+    def test_go_refused_when_the_flash_comes_after(self):
+        with self.assertRaisesRegex(daemon.Refused, 'last answered TELOS protocol 2'):
+            self.go_with_flash(['OWN', 'F1'])
+
+    def test_go_gate_flash_needs_a_protocol3_pass(self):
+        info = self.d.plan_info(self.plan('owner-mods = clear-for-run'))
+        p = os.path.join(daemon.STATE, 'unit-state', 'rytm-telos.json')
+        daemon.write_json(p, {'protocol': 2, 'time': 0})
+        self.addCleanup(os.remove, p)
+        self.assertEqual(self.d.owner_clear_gate(info, {'os': 'abc', 'owner_protocol': 3}, ('F1', 'abc')), [])
+        why = self.d.owner_clear_gate(info, {'os': 'abc', 'owner_protocol': 2}, ('F1', 'abc'))
+        self.assertTrue(any('last answered TELOS protocol 2' in w for w in why), why)
+        self.assertTrue(any('protocol-3 loader' in w for w in why), why)
+
 
 class P3Steps(Base):
     """The protocol-3 plan steps (modsteps telos tree, entries2, mkdir, link, unlink, store-send,
