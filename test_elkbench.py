@@ -859,7 +859,7 @@ class RestartForNewerCode(unittest.TestCase):
         self.code = os.path.join(TMP, 'code')
         shutil.rmtree(self.code, ignore_errors=True)
         os.makedirs(self.code)
-        for f in ('daemon.py', 'launcher.py', 'batch.py', 'plancheck.py', 'modsteps.py', 'emuruntime.py'):
+        for f in ('daemon.py', 'launcher.py', 'batch.py', 'plancheck.py', 'modsteps.py', 'emuruntime.py', 'ownerclear.py'):
             shutil.copy(os.path.join(HERE, f), self.code)
         shutil.copytree(os.path.join(HERE, 'elklock'), os.path.join(self.code, 'elklock'),
                         ignore=shutil.ignore_patterns('__pycache__'))

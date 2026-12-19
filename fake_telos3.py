@@ -227,8 +227,10 @@ class FakeTelos3:
                 self.pointers.pop(path.rstrip('/') + '/x')
                 return 0, 'TELOS MKDIR OK %s\n' % path
             if op == 'unlink':
-                if path not in self.pointers or self.no_unlink:
+                if self.no_unlink:
                     return 0, 'TELOS UNLINK BAD %s\n' % path
+                if path not in self.pointers:              # telos.c: no such path -> NOT_FOUND
+                    return 0, 'TELOS UNLINK %s %s\n' % ('BAD' if path in self.files else 'NOT_FOUND', path)
                 del self.pointers[path]
                 return 0, 'TELOS UNLINK OK %s\n' % path
             entry = rest[1]

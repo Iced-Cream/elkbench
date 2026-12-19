@@ -297,6 +297,28 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   that does not answer INFO at all (modsgate's NOREPLY: stock, or a loader before TELOS), every step
   runs over the route as before; an INFO answered but not OK (BUSY past the wait) or a port that
   failed leaves the protocol unknown, so the step fails and release keeps the claim.
+- **Protocol 3: folders, pointers and long names** (drive-loader-ar2 0.24, drive-loader-a4mk2 0.11;
+  modsgate with the owner-mods-clear companion patch): `telos info protocol=3`, `telos tree`,
+  `telos entries2`, `telos mkdir/link/unlink` (`~T ` paths only), `~T ` names up to 63 bytes on
+  put/read/delete/set, `telos read NAME match=FILE|saved:NAME`, `telos store-send saved:NAME` (only
+  bytes this run read from this unit; release drops a `.store.new` left) or `junk FILE expect=BAD`,
+  and `telos backup-restore-t`; syntax in modsteps.py. A plan with any of them needs an earlier
+  `telos info protocol=3`; each asks INFO first and fails below 3. Each adds its own words to its
+  line of the go request.
+- **`owner-mods = clear-for-run`** (a hardware plan's setting, Rytm and A4 on a protocol-3 loader;
+  ownerclear.py): the run starts from an empty owner store. The go is refused unless the unit's last
+  INFO on hardware and the emulator pass both said protocol 3 or later, and no earlier clear is still
+  pending; the go request says what is backed up, deleted and restored. At run start, before any
+  write, the clear stage refuses on protocol < 3 or a pending `.store.new`/`.units.new`, then backs
+  up every non-`~T` entry (ENTRY2), `/mods/active`, `.store`, `.units` and `.tree` into the run
+  folder's `owner-backup/` (size and listed CRC-32 checked, sha256 manifest fsynced first), switches
+  the owner's mods off, restarts, DELETEs each and lists none left. Release, `mods-active restore` and
+  every failed run restore from the manifest alone in telos_unit.restore's order, restart, and
+  compare files, `.tree`, active order, `.store` fields per mod and `.units`; a difference keeps the
+  claim (no accept waives it). An empty `transfers/` folder may stay and is named. The record in
+  `STATE/owner-clear/` survives a daemon crash: claim and unit_state show it pending, and the next
+  release restores from it. The emulator twin clears and restores too (restart included); its pass
+  key carries `owner_mods` and never the real store. Not with a flash, `snapshot-after` or batch.
 - **A +Drive upload in the background** (Rytm and A4 plans; needs an analoghealth with
   `driveput.py`): `drive-put WAV PATH [gap=MS]` starts uploading a 16-bit 48 kHz WAV to the +Drive
   file PATH over the plan's own port (Elektron's sample-store RPC, as samplegate sends it; the write

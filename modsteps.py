@@ -92,9 +92,41 @@ instead of a flashed build per test (decided 2026-11-09).
                                    of one file by name: .build, .status, .store, .units, active or a
                                    listed entry (any name: a read only), into the evidence folder as
                                    FILE (a bare file name; telos-read-NAME-HHMMSS.bin by default).
-                                   expect=NOT_FOUND passes on a name that is not there
-                                   TELOS names are `~T ` .elemod file names (31 bytes at most); read's
-                                   NAME is any name the loader reads
+                                   expect=NOT_FOUND passes on a name that is not there.
+                                   match=FILE (a file of the plan) or match=saved:NAME (an earlier
+                                   read's save NAME): the bytes read have that file's sha256
+    Protocol 3 (drive-loader-ar2 0.24, drive-loader-a4mk2 0.11; a plan with any of these needs an
+    earlier `telos info protocol=3`, and each step asks INFO afresh and fails below 3):
+      telos info protocol=N        INFO's protocol is N; from 3 its count at +26 is at least the
+                                   u16 entry count at +2
+      telos tree [has=SPEC]... [not=SPEC]... [save FILE]
+                                   READ .tree whole (read only): no line deeper than 3 folders, no
+                                   .lib, dot file or active line; SPEC is `D path/`, `F path`,
+                                   `P path`, `P path -> entry` or `P -> entry`
+      telos entries2 [has=NAME]... [not=NAME]...
+                                   ENTRY2 to INFO's count and ENTRY's list (read only): ENTRY's
+                                   short names first in its order, 32-63 byte names only past it
+      telos mkdir PATH [expect=S]  MKDIR of a `~T ` folder (every part `~T `, 3 deep at most); an
+                                   empty one stays after release (TELOS has no RMDIR)
+      telos link PATH ENTRY [expect=S]
+                                   LINK of a `~T ` pointer to a `~T ` entry (OK for the same one
+                                   again, EXISTS for another, NOT_FOUND for no such entry)
+      telos unlink PATH [expect=S] UNLINK of a `~T ` pointer or a transfers/`~T ` one (NOT_FOUND
+                                   when gone, BAD for a path that is not a pointer)
+      telos store-send saved:NAME  BEGIN .store of the bytes an earlier `telos read .store save
+                                   NAME` of this run took; kept as .store.new for the next boot
+                                   (read it back with telos read .store.new match=saved:NAME);
+                                   release DELETEs one no restart put in place
+      telos store-send junk FILE expect=BAD
+                                   a file the loader's ds_decode refuses (BAD); nothing kept
+      telos backup-restore-t       telos_unit's backup and restore on the `~T ` part only: read
+                                   the `~T ` entries, their folders, pointers and active order,
+                                   switch them off (a restart if one ran), delete, upload again,
+                                   rebuild, on in order, then compare the `~T ` .tree lines,
+                                   active order and bytes
+                                   TELOS write names are `~T ` .elemod file names (63 bytes at most
+                                   from protocol 3, 31 before); read's NAME is any name the loader
+                                   reads. Reads cover the whole store, owner's too; writes never do
 
 Protocol 2 (decided 2026-12-16): drive-loader-ar2 0.21 and drive-loader-a4mk2 0.9 have no /mods Data
 route; TELOS INFO says protocol 2 and READ reads a file by name. Each mods step asks INFO first (no

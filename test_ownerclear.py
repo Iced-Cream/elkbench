@@ -530,7 +530,7 @@ class P3Steps(Base):
         self.ok('telos unlink "transfers/~T A.elemod"')
         self.ok('telos tree "has=P ~T dir/~T sub/~T A.elemod -> ~T A.elemod" "not=P transfers/~T A.elemod"')
         self.ok('telos unlink "~T dir/~T sub/~T A.elemod"')
-        self.ok('telos unlink "~T dir/~T sub/~T A.elemod" expect=BAD')
+        self.ok('telos unlink "~T dir/~T sub/~T A.elemod" expect=NOT_FOUND')
         for bad in ('telos mkdir drums/x', 'telos link "drums/~T A.elemod" "~T A.elemod"',
                     'telos link "~T A.elemod" kick.elemod', 'telos unlink snare.elemod', 'telos unlink transfers/x.elemod'):
             with self.assertRaises(ValueError, msg=bad):

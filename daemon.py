@@ -7653,6 +7653,7 @@ SECRET = None
 STARTED = time.time()                     # main() sets it again
 GATE = threading.Lock()                   # one hello at a time decides on a restart
 CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, emuruntime.__file__,
+                                       ownerclear.__file__,
                                        elklock.__file__)]
 
 
