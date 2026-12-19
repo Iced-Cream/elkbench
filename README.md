@@ -443,6 +443,12 @@ twins sharing the key, release asking for stock and writing the handoff and log,
 the emulator-flash gate and the Engine needing every claim.
 `python test_plancheck.py`: the plan checker's rules and the templates in `templates/`, with no
 analoghealth checkout needed.
+`python test_ownerclear.py`: `owner-mods = clear-for-run` and the protocol-3 telos steps against
+`fake_telos3.py`, a protocol-3 loader as modsgate prints it (backup, clear, restore, the crash
+record, the daemon's gate and release). `python test_ownerclear_seam.py`: the same backup, clear and
+restore through the patched modsgate onto drive-loader-ar2's own telos.c, in elekloader's
+tests/drive_telos_host.c built in WSL (`OWNERCLEAR_SEAM_MODSGATE`, `OWNERCLEAR_SEAM_HOST`, `ELEKLOADER`;
+skipped without them).
 `audio\`: `python -m unittest test_audiocheck` there.
 
 ## Licence
