@@ -451,5 +451,154 @@ class Plans(unittest.TestCase):
         self.assertIn('drive-loader-ar2 0.24', O.GO_LINE)
 
 
+class P3Steps(Base):
+    """The protocol-3 plan steps (modsteps telos tree, entries2, mkdir, link, unlink, store-send,
+    backup-restore-t, info protocol=, long names, read match=) against the fake loader."""
+
+    def setUp(self):
+        super().setUp()
+        self.f = owner_unit()
+        self.d = daemon.Daemon()
+        self.d.modsgate = lambda s, unit, tgt, log, *a, timeout=900: self.f.call(*a)
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
+        self.s = daemon.Session('test-p3-%s' % os.path.basename(self.dir), os.getpid(), TE.TMP)
+        self.restart = O.Telos.restart
+        O.Telos.restart = lambda tel, back, folder, wait=60: self.restart(tel, 0, folder, 5)
+        self.addCleanup(setattr, O.Telos, 'restart', self.restart)
+        self.mod = self.file('~T A.elemod', b'TEST-A' * 10)
+        self.longmod = self.file('~T ' + 'L' * 40 + '.elemod', b'LONG-T' * 20)
+
+    def file(self, name, data):
+        p = os.path.join(self.dir, name)
+        with open(p, 'wb') as fh:
+            fh.write(data)
+        return p
+
+    def step(self, line):
+        return self.d.mods_stage(self.s, 'rytm', 'emulator', line, self.dir)(0, '')
+
+    def ok(self, line):
+        rc, out = self.step(line)
+        self.assertEqual(rc, 0, '%s: %s' % (line, out))
+        return out
+
+    def no(self, line, why):
+        rc, out = self.step(line)
+        self.assertEqual(rc, 1, '%s: %s' % (line, out))
+        self.assertIn(why, out)
+        return out
+
+    def test_info_protocol(self):
+        self.assertIn('count 5 >= entries 4', self.ok('telos info protocol=3'))
+        self.no('telos info protocol=2', 'expected 2')
+        real = self.f.call
+        self.d.modsgate = lambda s, u, t, log, *a, timeout=900: (0, 'TELOS INFO OK count=1 entries=5 protocol=3\n') \
+            if a[:2] == ('telos', 'info') else real(*a)
+        self.no('telos info protocol=3', 'count at +26')
+
+    def test_tree(self):
+        out = self.ok('telos tree "has=D empty/inner/" "has=P drums/alt.elemod -> k2.elemod" '
+                      '"has=P -> snare.elemod" "has=F notes/readme.txt" "not=P drums/k2.elemod" save t.txt')
+        self.assertTrue(os.path.isfile(os.path.join(self.s.folder('rytm'), 'emulator', 't.txt')), out)
+        self.no('telos tree "has=P drums/alt.elemod -> kick.elemod"', 'no line')
+        self.f.folders.add('a/b/c/d/')
+        self.no('telos tree', 'past 3 deep')
+        self.f.folders.discard('a/b/c/d/')
+        self.f.folders.add('.lib/')
+        self.no('telos tree', '.lib')
+
+    def test_entries2(self):
+        self.ok('telos entries2 "has=%s" "not=~T X.elemod"' % LONG)
+        self.no('telos entries2 "has=~T X.elemod"', '~T X.elemod not listed')
+        real = self.f.call
+
+        def call(*a):                     # ENTRY2 with a long name ahead of the short ones
+            rc, out = real(*a)
+            if a[:2] == ('telos', 'list') and '--short' not in a:
+                lines = out.splitlines()
+                out = '\n'.join([lines[-2]] + lines[:-2] + lines[-1:]) + '\n'
+            return rc, out
+        self.d.modsgate = lambda s, u, t, log, *a, timeout=900: call(*a)
+        self.no('telos entries2', 'not ENTRY\'s list in order')
+
+    def test_folders_and_pointers(self):
+        self.ok('telos put "%s"' % self.mod)
+        self.ok('telos mkdir "~T dir/~T sub"')
+        self.ok('telos link "~T dir/~T sub/~T A.elemod" "~T A.elemod"')
+        self.ok('telos link "~T dir/~T sub/~T A.elemod" "~T A.elemod"')        # the same pointer: OK
+        self.ok('telos link "~T dir/~T B.elemod" "~T NONE.elemod" expect=NOT_FOUND')
+        self.ok('telos unlink "transfers/~T A.elemod"')
+        self.ok('telos tree "has=P ~T dir/~T sub/~T A.elemod -> ~T A.elemod" "not=P transfers/~T A.elemod"')
+        self.ok('telos unlink "~T dir/~T sub/~T A.elemod"')
+        self.ok('telos unlink "~T dir/~T sub/~T A.elemod" expect=BAD')
+        for bad in ('telos mkdir drums/x', 'telos link "drums/~T A.elemod" "~T A.elemod"',
+                    'telos link "~T A.elemod" kick.elemod', 'telos unlink snare.elemod', 'telos unlink transfers/x.elemod'):
+            with self.assertRaises(ValueError, msg=bad):
+                daemon.modsteps.parse(bad, self.dir, 'rytm')
+
+    def test_long_name_put_read_match(self):
+        n = os.path.basename(self.longmod)
+        self.ok('telos put "%s"' % self.longmod)
+        self.ok('telos read "%s" match="%s"' % (n, self.longmod))
+        self.no('telos read "%s" match="%s"' % (n, self.mod), 'sha256')
+        self.ok('telos set "%s" on' % n)
+        self.ok('telos set "%s" off' % n)
+        self.ok('telos delete "%s"' % n)
+
+    def test_store_send(self):
+        self.ok('telos read .store save st.bin')
+        self.ok('telos store-send saved:st.bin')
+        self.ok('telos read .store.new match=saved:st.bin')
+        self.assertIn(('rytm', 'emulator'), self.s.store_sent)
+        junk = self.file('junk.bin', b'not a store')
+        self.ok('telos store-send junk "%s" expect=BAD' % junk)
+        with self.assertRaises(ValueError):
+            daemon.modsteps.parse('telos store-send junk "%s"' % junk, self.dir, 'rytm')     # junk only expect=BAD
+        self.no('telos store-send saved:none.bin', 'not in the run folder')
+
+    def test_backup_restore_t(self):
+        self.ok('telos put "%s" on' % self.mod)
+        self.ok('telos put "%s"' % self.longmod)
+        self.ok('telos mkdir "~T dir"')
+        self.ok('telos link "~T dir/~T A.elemod" "~T A.elemod"')
+        self.ok('telos unlink "transfers/~T A.elemod"')              # so the restore's upload pointer must go
+        before = self.f.tree()
+        out = self.ok('telos backup-restore-t')
+        self.assertIn('came back', out)
+        self.assertEqual(self.f.tree(), before)
+        self.assertEqual([n for n in self.f.active if n.startswith('~T ')], ['~T A.elemod'])
+        self.f.no_unlink = True
+        self.no('telos backup-restore-t', 'answered TELOS UNLINK BAD')
+        owner = {e for e in self.f.lib if not e.startswith('~T ')}
+        self.assertEqual(len(owner), 5)                              # the owner's untouched throughout
+
+    def test_protocol_2_unit_refuses_before_writing(self):
+        self.f.protocol = 2
+        n = len(self.writes(self.f))
+        self.no('telos mkdir "~T dir"', 'needs protocol 3')
+        self.no('telos read "%s"' % os.path.basename(self.longmod), 'needs protocol 3')
+        self.assertEqual(len(self.writes(self.f)), n)
+
+    def test_plan_rules(self):
+        rules = lambda lines: daemon.modsteps.plan_rules([('s', lines)], here=self.dir)
+        e, _f = rules(['telos tree'])
+        self.assertTrue(any('telos info protocol=3' in x for x in e), e)
+        e, _f = rules(['telos read "%s"' % os.path.basename(self.longmod)])
+        self.assertTrue(any('telos info protocol=3' in x for x in e), e)
+        e, _f = rules(['telos info protocol=3', 'telos tree', 'telos entries2', 'telos backup-restore-t'])
+        self.assertEqual(e, [])
+        e, _f = rules(['telos info protocol=3', 'telos store-send saved:st.bin'])
+        self.assertTrue(any('no earlier `telos read .store save st.bin`' in x for x in e), e)
+        e, f = rules(['telos info protocol=3', 'telos read .store save st.bin', 'telos store-send saved:st.bin',
+                      'telos read .store.new match=saved:st.bin'])
+        self.assertEqual(e, [])
+        self.assertTrue(any('SENDS' in x or 'writes the unit\'s .store back' in x for x in f), f)
+        e, _f = rules(['telos info protocol=3', 'telos read .store.new match=saved:x.bin'])
+        self.assertTrue(any('no earlier read of this plan saved' in x for x in e), e)
+        self.assertIn('STAYS after release', daemon.modsteps.go_note('telos mkdir "~T d"'))
+        self.assertIn('64-byte field', daemon.modsteps.go_note('telos read "%s"' % ('~T ' + 'x' * 40 + '.elemod')))
+        self.assertEqual(daemon.modsteps.go_note('telos info'), '')
+
+
 if __name__ == '__main__':
     unittest.main()

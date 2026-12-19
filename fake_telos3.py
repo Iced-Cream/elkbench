@@ -133,7 +133,10 @@ class FakeTelos3:
             extra = ' count=%d' % len(self.lib) if self.protocol >= 3 else ''
             return 0, 'TELOS INFO OK%s entries=%d protocol=%d version=0.24\n' % (extra, len(short), self.protocol)
         if op == 'list':
-            names = sorted(self.lib) if self.protocol >= 3 else sorted(n for n in self.lib if len(n) < 32)
+            short = sorted(n for n in self.lib if len(n.encode('latin-1')) < 32)
+            # ENTRY2 (protocol 3): the short names in ENTRY's order, then the long ones; --short: ENTRY's
+            names = short + sorted(n for n in self.lib if n not in short) \
+                if self.protocol >= 3 and '--short' not in rest else short
             out = ''
             for i, n in enumerate(names):
                 on_ = n in self.active
@@ -167,9 +170,16 @@ class FakeTelos3:
             elif w == 'off' and n in self.active:
                 self.active.remove(n)
             return 0, 'TELOS SET OK %s %s\n' % (n, w)
+        if op == 'store-send':
+            with open(rest[0], 'rb') as fh:
+                data = fh.read()
+            if self.protocol < 3 or data[:4] != b'DLST':
+                return 0, 'TELOS STORE-SEND BAD .store\n'
+            self.pending['.store.new'] = data
+            return 0, 'TELOS STORE-SEND OK .store (%d bytes)\n' % len(data)
         if op == 'delete':
             n = rest[0]
-            if not mine(n):
+            if not mine(n) and n not in ('.store.new', '.units.new'):
                 return 3, 'refused (write policy): owner name\n'
             if n in self.pending:
                 self.pending.pop(n)
@@ -207,8 +217,10 @@ class FakeTelos3:
             if self.protocol < 3:
                 return 3, 'refused: telos %s needs a protocol-3 loader\n' % op
             path = rest[0]
-            if not owner and not (path.split('/')[-1].startswith('~T ') or op == 'mkdir' and
-                                  path.split('/')[-1].startswith('~T')):
+            parts = path.rstrip('/').split('/')
+            if parts[0] == 'transfers' and op == 'unlink':
+                parts = parts[1:]
+            if not owner and not all(x.startswith('~T ') for x in parts):
                 return 3, 'refused (write policy): owner path\n'
             if op == 'mkdir':
                 self._point(path.rstrip('/') + '/x', None)

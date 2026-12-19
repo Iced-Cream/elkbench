@@ -176,7 +176,7 @@ class Parse(unittest.TestCase):
         st = modsteps.parse('telos read hello-1.0.elemod save hello.bin', self.d, unit='a4')   # a read: any name
         self.assertEqual((st['read'], st['save']), ('hello-1.0.elemod', 'hello.bin'))
         self.assertEqual(modsteps.parse('telos read active expect=NOT_FOUND', self.d)['expect'], 10)
-        for line in ('telos read', 'telos read a/b', 'telos read ' + 'x' * 32, 'telos read .status save',
+        for line in ('telos read', 'telos read a/b', 'telos read ' + 'x' * 64, 'telos read .status save',
                      'telos read .status save ../x', 'telos read .status save C:x', 'telos read .store .units',
                      'telos read .status has=x'):
             with self.assertRaises(ValueError, msg=line):

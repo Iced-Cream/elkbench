@@ -126,9 +126,15 @@ import shlex
 
 OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused', 'telos', 'mods-backup',
        'mods-plant-armed', 'expect-mods-file')
-TELOS_OPS = ('info', 'list', 'put', 'set', 'delete', 'abort', 'format', 'restart', 'read')
+TELOS_OPS = ('info', 'list', 'put', 'set', 'delete', 'abort', 'format', 'restart', 'read', 'tree', 'entries2',
+             'mkdir', 'link', 'unlink', 'store-send', 'backup-restore-t')
+# protocol 3 (drive-loader-ar2 0.24, -a4mk2 0.11; elekloader e69a730): these steps, and a `~T ` name of 32 to 63
+# bytes, need an earlier `telos info protocol=3` in the plan (precondition first), and ask INFO again when they run
+P3_OPS = ('tree', 'entries2', 'mkdir', 'link', 'unlink', 'store-send', 'backup-restore-t')
+OWNER_PROTOCOL = 3
 READ_PROTOCOL = 2                     # TELOS INFO's protocol from which the loader has READ and no /mods route
 READ_NAMES = ('.build', '.status', '.store', '.units', 'active')   # READ's own names (telos.c read_named)
+READ_NAMES3 = READ_NAMES + ('.tree', '.store.new', '.units.new')     # and protocol 3's
 BARE_FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}')         # telos read's save FILE
 TELOS_STATUS = ('OK', 'BUSY', 'BAD', 'NO_STORE', 'EXISTS', 'DIR_FULL', 'NO_ROOM', 'ORDER', 'CRC', 'WRITE',
                 'NOT_FOUND', 'NO_UPLOAD', 'NO_FIT', 'IN_USE', 'RUNNING')
@@ -382,8 +388,70 @@ def expect_files(entries, ls, dots_shown=False):
 
 
 def telos_name_ok(name):
-    """A TELOS name: the run's own `~T ` .elemod file name, 31 bytes at most (TELOS's 32-byte field)."""
-    return name.startswith('~T ') and name.endswith('.elemod') and '/' not in name and len(name.encode('latin-1', 'replace')) <= 31
+    """A TELOS name: the run's own `~T ` .elemod file name, 63 bytes at most (protocol 3's 64-byte field;
+    over 31 bytes only on a protocol-3 loader, which plan_rules asks the plan to prove first)."""
+    return name.startswith('~T ') and name.endswith('.elemod') and '/' not in name and len(name.encode('latin-1', 'replace')) <= 63
+
+
+def long_name(name):
+    return name is not None and len(name.encode('latin-1', 'replace')) > 31
+
+
+def tpath_ok(path, transfers=False):
+    """A /mods path a protocol-3 mkdir, link or unlink step may write: every part `~T `-led (the run's own
+    folders and pointers), 127 bytes at most, no empty or dot part; with `transfers` (unlink) also
+    transfers/`~T NAME`, the pointer an upload of the run's makes."""
+    parts = path.rstrip('/').split('/')
+    if transfers and len(parts) == 2 and parts[0] == 'transfers':
+        parts = parts[1:]
+    return bool(path) and not path.startswith('/') and len(path.encode('latin-1', 'replace')) <= 127 and \
+        all(p.startswith('~T ') and p.strip() == p for p in parts)
+
+
+TREE_SPEC = re.compile(r'(D) (.+/)$|(P) (.*?)(?: -> (.+))?$|(F) (.+)$')
+
+
+def tree_spec(v):
+    """A telos tree has=/not= value -> (kind, path or None, entry or None): `D path/`, `P path`,
+    `P path -> entry`, `P -> entry` (a pointer to it anywhere), `F path`."""
+    if v.startswith('P -> ') and v[5:]:
+        return 'P', None, v[5:]
+    m = TREE_SPEC.match(v)
+    if not m:
+        raise ValueError('telos tree has=/not=%r: `D path/`, `P path`, `P path -> entry`, `P -> entry` or `F path`' % v)
+    if m.group(1):
+        return 'D', m.group(2), None
+    if m.group(3):
+        path = m.group(4) or None
+        if path is None and not m.group(5):
+            raise ValueError('telos tree has=/not=%r: P needs a path, an entry or both' % v)
+        return 'P', path, m.group(5)
+    return 'F', m.group(7), None
+
+
+def tree_has(lines, spec):
+    kind, path, entry = spec
+    for l in lines:
+        if not l.startswith(kind + ' '):
+            continue
+        body = l[2:]
+        p, _t, val = body.partition('\t') if kind != 'D' else (body, '', '')
+        if (path is None or p == path) and (entry is None or val == entry):
+            return True
+    return False
+
+
+def tree_problems(lines):
+    """The loader's own rules for .tree (TELOS.md): 3 folders deep at most, no .lib, no dot part, no
+    top-level active. -> [lines that break them]."""
+    out = []
+    for l in lines:
+        body = l[2:].split('\t')[0]
+        parts = body.rstrip('/').split('/')
+        folders = len(parts) if l.startswith('D ') else len(parts) - 1
+        if folders > MAX_DEPTH or any(x.startswith('.') for x in parts) or body == 'active' or '.lib' in parts:
+            out.append(l)
+    return out
 
 
 def telos_status(word):
@@ -407,8 +475,14 @@ def parse_telos(w, here, unit):
     entries, has, nothas = [], [], []
     for x in w[2:]:
         k, eq, v = x.partition('=')
-        if eq and k in ('expect', 'code', 'back'):
+        if eq and k in ('expect', 'code', 'back', 'protocol', 'match'):
             opts[k] = v
+        elif eq and k in ('has', 'not') and top in ('tree', 'entries2'):
+            if top == 'tree':
+                tree_spec(v)
+            elif not telos_name_ok(v) and not (v and '/' not in v and len(v.encode('latin-1', 'replace')) <= 63):
+                raise ValueError('telos entries2 %s=%r: an entry name, 63 bytes at most' % (k, v))
+            (has if k == 'has' else nothas).append(v)
         elif eq and k in ('has', 'not', 'entry'):
             if top != 'list':
                 raise ValueError('telos %s: %s= is a list check' % (top, k))
@@ -424,7 +498,25 @@ def parse_telos(w, here, unit):
         else:
             plain.append(x)
     step = dict(op='telos', telos=top, expect=telos_status(opts.get('expect', 'OK')), on=False, name=None,
-                file=None, code=None, back=90, has=has, nothas=nothas, entries=entries, read=None, save=None)
+                file=None, code=None, back=90, has=has, nothas=nothas, entries=entries, read=None, save=None,
+                protocol=None, match=None, path=None, entry=None, saved=None, junk=None)
+    if 'protocol' in opts:
+        if top != 'info' or not opts['protocol'].isdigit():
+            raise ValueError('telos info protocol=N: a number, on info only')
+        step['protocol'] = int(opts['protocol'])
+    if 'match' in opts:
+        if top != 'read':
+            raise ValueError('telos match=FILE is a read check (sha256 of what READ gave)')
+        v = opts['match']
+        if v.startswith('saved:'):
+            if not BARE_FILE.fullmatch(v[6:]):
+                raise ValueError('telos read match=saved:FILE: FILE is a save name of an earlier read')
+            step['match'] = v
+        else:
+            mp = os.path.normpath(v if os.path.isabs(v) else os.path.join(here, v))
+            if not os.path.isfile(mp):
+                raise ValueError('telos read match=%s: no such file' % mp)
+            step['match'] = mp
     if 'code' in opts:
         if not opts['code'].isdigit() or top not in ('put', 'set'):
             raise ValueError('telos code=N: a number, on put or set (S_NO_FIT\'s refusal code)')
@@ -463,10 +555,46 @@ def parse_telos(w, here, unit):
         if len(plain) != 1:
             raise ValueError('telos read NAME [save FILE]')
         n = plain[0]
-        if not n or '/' in n or len(n.encode('latin-1', 'replace')) > 31:
-            raise ValueError('telos read %r: one name the loader reads (%s or a listed entry), 31 bytes at '
-                             'most, no /' % (n, ', '.join(READ_NAMES)))
+        if not n or '/' in n or len(n.encode('latin-1', 'replace')) > 63:
+            raise ValueError('telos read %r: one name the loader reads (%s or a listed entry), 63 bytes at '
+                             'most (over 31 on protocol 3 only), no /' % (n, ', '.join(READ_NAMES3)))
         step['read'] = n
+    elif top in ('tree', 'entries2'):
+        if top == 'tree' and len(plain) == 2 and plain[0].lower() == 'save':
+            if not BARE_FILE.fullmatch(plain[1]) or '..' in plain[1]:
+                raise ValueError('telos tree save FILE: a bare file name for the evidence folder')
+            step['save'], plain = plain[1], []
+        if plain:
+            raise ValueError('telos %s takes has=/not= checks%s, not %s' % (
+                top, ' and save FILE' if top == 'tree' else '', ' '.join(plain)))
+    elif top in ('mkdir', 'unlink', 'link'):
+        want = 2 if top == 'link' else 1
+        if len(plain) != want:
+            raise ValueError('telos mkdir PATH / unlink PATH / link PATH ENTRY')
+        if not tpath_ok(plain[0], top == 'unlink') or top != 'mkdir' and not plain[0].endswith('.elemod'):
+            raise ValueError('telos %s %r: a path below /mods each of whose parts is the run\'s own (`~T `), '
+                             '127 bytes at most%s' % (top, plain[0], '' if top == 'mkdir' else ', a .elemod pointer'))
+        step['path'] = plain[0]
+        if top == 'link':
+            if not telos_name_ok(plain[1]):
+                raise ValueError('telos link PATH %r: the entry is a `~T ` .elemod name, 63 bytes at most' % plain[1])
+            step['entry'] = plain[1]
+    elif top == 'store-send':
+        if len(plain) == 1 and plain[0].startswith('saved:') and BARE_FILE.fullmatch(plain[0][6:]):
+            step['saved'] = plain[0][6:]
+        elif len(plain) == 2 and plain[0] == 'junk':
+            jp = os.path.normpath(plain[1] if os.path.isabs(plain[1]) else os.path.join(here, plain[1]))
+            if not os.path.isfile(jp):
+                raise ValueError('telos store-send junk %s: no such file' % jp)
+            if step['expect'] != TELOS_STATUS.index('BAD'):
+                raise ValueError('telos store-send junk FILE: a junk file is sent only expected refused (expect=BAD)')
+            step['junk'] = jp
+        else:
+            raise ValueError('telos store-send saved:FILE (bytes an earlier `telos read .store save FILE` of this '
+                             'run read from this unit) or telos store-send junk FILE expect=BAD')
+    elif top == 'backup-restore-t':
+        if plain or step['expect'] != 0:
+            raise ValueError('telos backup-restore-t takes no arguments and passes on its own compare')
     elif plain:
         raise ValueError('telos %s takes no %s' % (top, ' '.join(plain)))
     if step['name'] is not None and not telos_name_ok(step['name']):
@@ -474,6 +602,8 @@ def parse_telos(w, here, unit):
                          'own `~T ` .elemod names, 31 bytes at most' % (top, step['name']))
     if top == 'abort' and step['expect'] != 0:
         raise ValueError('telos abort passes on its own sequence; no expect=')
+    step['p3'] = top in P3_OPS or long_name(step['name']) or long_name(step['read']) or \
+        (step['read'] or '') in ('.tree', '.store.new', '.units.new')
     return step
 
 
@@ -690,6 +820,8 @@ def plan_rules(steps, stock_flash=False, here='.', unit='rytm'):
     put, active = {}, set()          # ~T folders put and not removed (-> section); folders the active names
     armed, armed_boot, dots = None, False, False   # section of a plant not booted yet; the boot after
                                                    # one skips mods; a dot file shown listed earlier
+    p3_proved, saved = False, set()   # a `telos info protocol=3` seen (expect OK); save names of reads so far
+    store_saves = set()               # save names of `telos read .store`
     for name, lines in steps:
         for l in lines:
             w = words(l)
@@ -702,8 +834,27 @@ def plan_rules(steps, stock_flash=False, here='.', unit='rytm'):
                     step = parse(l, here, unit)
                 except ValueError as e:
                     errors.append('[%s] %s' % (name, e))
-                if stock_flash:
-                    errors.append('[%s] %s after a stock flash: stock has no /mods route' % (name, op))
+            if step and step['op'] == 'telos':
+                if step.get('p3') and not p3_proved:
+                    errors.append('[%s] telos %s needs TELOS protocol 3 (drive-loader-ar2 0.24, -a4mk2 0.11): '
+                                  'prove it first with `telos info protocol=3` earlier in the plan' % (name, step['telos']))
+                if step['telos'] == 'info' and step.get('protocol') is not None and step['expect'] == 0:
+                    p3_proved = step['protocol'] >= OWNER_PROTOCOL
+                if step['telos'] == 'store-send' and step.get('saved') and step['saved'] not in store_saves:
+                    errors.append('[%s] telos store-send saved:%s: no earlier `telos read .store save %s` in this '
+                                  'plan read those bytes from this unit' % (name, step['saved'], step['saved']))
+                if step['telos'] == 'store-send':
+                    flags.append('[%s] telos store-send: writes the unit\'s .store back (it waits as .store.new for '
+                                 'the next boot; release drops one this run left pending)' % name)
+                if (step.get('match') or '').startswith('saved:') and step['match'][6:] not in saved:
+                    errors.append('[%s] telos read match=%s: no earlier read of this plan saved that file'
+                                  % (name, step['match']))
+                if step['telos'] in ('read', 'tree') and step.get('save'):
+                    saved.add(step['save'])
+                    if step['telos'] == 'read' and step['read'] == '.store':
+                        store_saves.add(step['save'])
+            if op in OPS and stock_flash:
+                errors.append('[%s] %s after a stock flash: stock has no /mods route' % (name, op))
             if op == 'mods-active' and len(w) > 1 and w[1].lower() != 'restore':
                 seen_active = True
             if step and step['op'] == 'mods-put':
@@ -755,3 +906,35 @@ def plan_rules(steps, stock_flash=False, here='.', unit='rytm'):
                      '(mods-remove "%s") before the stock flash, or stock boots with the .elemod on /mods'
                      % (folder, name, folder))
     return errors, flags
+
+
+P3_GO = {
+    'info': 'TELOS INFO, read only: the protocol must be the one named, and from 3 the entry count at +26 at least '
+            'the u16 at +2',
+    'tree': 'READ .tree whole, read only (64-byte name field): 3 folders deep at most, no .lib, dot file or active; '
+            'the has/not lines',
+    'entries2': 'ENTRY2 for every index to INFO\'s count, and ENTRY\'s list, read only: the short names in ENTRY\'s '
+                'order, names of 32 to 63 bytes only past ENTRY\'s count',
+    'mkdir': 'MKDIR of a `~T ` folder (protocol 3); it STAYS after release, empty: TELOS has no RMDIR',
+    'link': 'LINK of a `~T ` pointer to a `~T ` entry (protocol 3); it goes with the entry at release',
+    'unlink': 'UNLINK of a `~T ` pointer (protocol 3), never an entry',
+    'store-send': 'SENDS .store BACK (BEGIN .store, protocol 3): only bytes an earlier read of this run took from this '
+                  'unit, or a junk file expected BAD; it waits as .store.new for the next boot, and release drops one '
+                  'no restart put in place',
+    'backup-restore-t': 'telos_unit\'s backup and restore on the `~T ` part only: the `~T ` entries read, switched off '
+                        '(a restart if any ran), deleted, uploaded again, `~T ` folders and pointers rebuilt, on in '
+                        'their order, then the `~T ` .tree lines, order and bytes compared',
+}
+
+
+def go_note(line):
+    """The go request's words for a protocol-3 telos step or a long `~T ` name ('' for others)."""
+    w = words(line)
+    if not w or w[0].lower() != 'telos' or len(w) < 2:
+        return ''
+    top = w[1].lower()
+    note = P3_GO.get(top, '') if top != 'info' or any(x.startswith('protocol=') for x in w) else ''
+    if top in ('put', 'set', 'delete', 'read') and any(long_name(x if top != 'put' else os.path.basename(x))
+                                                       for x in w[2:3]):
+        note = (note + '; ' if note else '') + 'a `~T ` name of 32 to 63 bytes (protocol 3\'s 64-byte field)'
+    return ' -- ' + note if note else ''

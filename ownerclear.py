@@ -73,8 +73,14 @@ def active_lines(raw):
 
 
 def active_names(raw):
-    """-> the entry names /mods/active switches on, in its order (telos_unit.backup's reading)."""
-    return [l.split()[0].rsplit('/', 1)[-1] for l in active_lines(raw)]
+    """-> the entry names /mods/active switches on, in its order: a line is `PATH CRC` (`.lib/NAME 1a2b3c4d`),
+    and a name may hold spaces (every `~T ` name does), so the CRC is taken off the end, not the first word
+    kept (telos_unit.backup's `split()[0]` cuts such a name at its space)."""
+    out = []
+    for l in active_lines(raw):
+        m = re.match(r'^(.*\S)\s+([0-9A-Fa-f]{8})$', l)
+        out.append((m.group(1) if m else l).rsplit('/', 1)[-1])
+    return out
 
 
 def tree_lines(raw):
@@ -530,3 +536,81 @@ GO_LINE = ('OWNER MODS CLEARED FOR THE RUN (owner-mods = clear-for-run; needs dr
            'back, the unit restarted and read back: files (CRC-32, sha256), .tree, active order, .store fields per '
            'mod, .units; any difference keeps the claim; an empty transfers/ folder may stay (no RMDIR), named in '
            'the report')
+
+
+# ---- telos backup-restore-t: telos_unit's backup and restore on the run's own `~T ` part only ----
+
+def t_line(l):
+    """A .tree line of the run's own: a pointer to a `~T ` entry, or a folder whose last part is `~T `-led."""
+    if l.startswith('P ') and '\t' in l:
+        return is_test(l.rsplit('\t', 1)[1])
+    if l.startswith('D '):
+        return l[2:].rstrip('/').split('/')[-1].startswith('~T ')
+    return False
+
+
+def t_roundtrip(tel, folder, back=5, wait=90):
+    """Back up the `~T ` entries, their .tree lines and their order in /mods/active; switch them off
+    (a restart when any ran), delete them; upload them again, make the `~T ` folders, link the `~T `
+    pointers (a transfers/ one comes back with its upload), unlink the transfers/ pointers the uploads
+    made that the backup did not have, switch them on in order; then compare the `~T ` lines and
+    order. Writes only `~T ` names. -> (lines, differences)."""
+    os.makedirs(folder, exist_ok=True)
+    tree0 = [l for l in tree_lines(tel.read_bytes('.tree', os.path.join(folder, 'tree-before.txt'))) if t_line(l)]
+    active0 = [n for n in active_names(tel.read_bytes('active', os.path.join(folder, 'active-before.bin')))
+               if is_test(n)]
+    ents = [e for e in tel.entries() if is_test(e['name'])]
+    if not ents:
+        raise Fail('telos backup-restore-t: no `~T ` entry listed to back up (put one first)')
+    data = {}
+    for i, e in enumerate(ents):
+        d = tel.read_bytes(e['name'], os.path.join(folder, 't%03d.bin' % i))
+        if d is None or len(d) != e['size']:
+            raise Fail('telos backup-restore-t: %s did not read whole' % e['name'])
+        data[e['name']] = (os.path.join(folder, 't%03d.bin' % i), d)
+    said = ['backed up %d `~T ` entr%s, %d .tree line(s), active order %s' % (
+        len(ents), 'y' if len(ents) == 1 else 'ies', len(tree0), ', '.join(active0) or 'none')]
+    ran = [e['name'] for e in ents if e['on']]          # on: in the build since a boot, so DELETE says IN_USE
+    for e in ents:
+        if e['on']:
+            tel.ask('set', e['name'], 'off')
+    if ran:
+        tel.restart(back, folder, wait)
+        said.append('switched off and restarted')
+    for e in ents:
+        tel.ask('delete', e['name'])
+    left = [e['name'] for e in tel.entries() if is_test(e['name'])]
+    if left:
+        raise Fail('telos backup-restore-t: still listed after the deletes: %s' % ', '.join(left))
+    said.append('deleted, the list holds no `~T ` entry')
+    for n, (p, _d) in data.items():
+        tel.ask('put', p, '--as', n)
+    for l in tree0:
+        if l.startswith('D '):
+            tel.ask('mkdir', l[2:].rstrip('/'))
+    want = sorted(tuple(l[2:].rsplit('\t', 1)) for l in tree0 if l.startswith('P '))
+    for path, entry in want:
+        if not path.startswith('transfers/'):
+            tel.ask('link', path, entry)
+    paths = {p for p, _e in want}
+    for l in tree_lines(tel.read_bytes('.tree', os.path.join(folder, 'tree-linked.txt'))):
+        if l.startswith('P ') and t_line(l):
+            p = l[2:].rsplit('\t', 1)[0]
+            if p.startswith('transfers/') and p not in paths:
+                tel.ask('unlink', p)
+    for n in active0:
+        tel.ask('set', n, 'on')
+    said.append('uploaded, %d pointer(s) linked, on in order' % len(want))
+    diffs = []
+    tree1 = [l for l in tree_lines(tel.read_bytes('.tree', os.path.join(folder, 'tree-after.txt'))) if t_line(l)]
+    diffs += ['.tree: missing %r' % l for l in sorted(set(tree0) - set(tree1))]
+    diffs += ['.tree: %r is new' % l for l in sorted(set(tree1) - set(tree0))]
+    active1 = [n for n in active_names(tel.read_bytes('active', os.path.join(folder, 'active-after.bin')))
+               if is_test(n)]
+    if active1 != active0:
+        diffs.append('active `~T ` order %s, was %s' % (active1, active0))
+    for n, (_p, d) in data.items():
+        got = tel.read_bytes(n, os.path.join(folder, 'readback.bin'))
+        if got != d:
+            diffs.append('%s reads back different' % n)
+    return said, diffs

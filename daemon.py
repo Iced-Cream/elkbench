@@ -1185,6 +1185,7 @@ class Session:
         self.os_left = {}                 # unit -> (image name, stock?) after a hardware flash
         self.mods_saved = {}              # (unit, target) -> the /mods/active a mods-active step saved (file, or None:
                                           # there was none), until written back
+        self.store_sent = set()           # (unit, target) where a telos store-send of this session answered OK
         self.owner_seen = {}              # (unit, target) -> TELOS protocol at this session's last owner-mods clear
         self.mods_gone = {}               # unit -> {'/mods/~T X': (step no, time, /mods after)}: a hardware
                                           # mods-remove removed it and listed /mods without it
@@ -2926,6 +2927,31 @@ class Daemon:
                               'it and release again, or say why in the note and pass accept_drive_left'
                               % (u, '; '.join(lines)))
             drive[u] = (ok, paths, lines, proved)
+        # telos store-send: a .store.new this session sent and no restart put in place is dropped (DELETE of
+        # the pending file, never the live .store)
+        dropped = {}
+        for u in mine:
+            if (u, 'hardware') not in s.store_sent:
+                continue
+            log = []
+            try:
+                self.check_connected(u, 'hardware')
+                port = self.busy_port(u, 'hardware', 'release: drop a pending .store.new')
+                try:
+                    rc, o = self.modsgate(s, u, 'hardware', log, 'telos', 'delete', '.store.new', timeout=120)
+                finally:
+                    port.release()
+                res = next((l.strip() for l in reversed((o or '').splitlines()) if l.startswith('TELOS DELETE ')), '')
+                ok = not rc and res.split()[2:3] in (['OK'], ['NOT_FOUND'])
+                line = ('a pending .store.new dropped (TELOS DELETE)' if res.split()[2:3] == ['OK'] else
+                        'no .store.new pending (a restart put it in place)') if ok else \
+                    '.store.new NOT dropped (%s)' % (res or 'modsgate exit %d' % rc)
+            except Refused as e:
+                ok, line = False, '.store.new NOT dropped: %s' % e
+            if not ok:
+                raise Refused('%s: %s, so the claim is kept: the next boot would put it in place' % (u, line))
+            s.store_sent.discard((u, 'hardware'))
+            dropped[u] = line
         # owner-mods = clear-for-run: the owner's store back from the record's manifest, after the run's ~T
         # items are gone, then read back; any difference keeps the claim (no accept_* waives it)
         owner = {}
@@ -2962,6 +2988,9 @@ class Daemon:
             if u in restored:
                 out.append('%s: %s' % (u, restored[u]))
                 note_u += '; ' + restored[u]
+            if u in dropped:
+                out.append('%s: %s' % (u, dropped[u]))
+                note_u += '; ' + dropped[u]
             if u in owner:
                 out.append('%s: %s' % (u, owner[u]))
                 note_u += '; ' + owner[u]
@@ -3466,8 +3495,8 @@ class Daemon:
                 ''.join('\n  SHORT IN THE EMULATOR, IN FULL ON THE UNIT: ' + w for w in info['audio_waits']) +
                 ''.join('\n  MODS FILE %s\n    sha256 %s, %d bytes' % (os.path.basename(f), d, n)
                         for f, d, n in info['mods_files']) +
-                ''.join('\n  MODS STEP (through modsgate and the write policy): ' + l.split('#')[0].strip()
-                        for l in info['mods_steps']) +
+                ''.join('\n  MODS STEP (through modsgate and the write policy): ' + l.split('#')[0].strip() +
+                        modsteps.go_note(l) for l in info['mods_steps']) +
                 ('\n  ' + ownerclear.GO_LINE + '; ' + self.owner_go_known(info['unit']) if info.get('owner_clear')
                  else '') +
                 ''.join('\n  +DRIVE UPLOAD IN THE BACKGROUND (drive-put: Elektron\'s sample-store RPC over the '
@@ -5061,7 +5090,17 @@ class Daemon:
         step's expected status. -> (0, [lines]) or (1, fail text)."""
         top = step['telos']
         said = []
-        if top in ('put', 'set', 'format'):          # these write /mods/active on the unit
+        if step.get('p3'):
+            # protocol 3's steps and long names: INFO again first (the plan proved it with telos info
+            # protocol=3 earlier; a flash or restart may have changed the loader since)
+            proto = self.mods_protocol(s, unit, tgt, log)
+            if proto < modsteps.OWNER_PROTOCOL:
+                return 1, ('fail telos %s: the loader answers TELOS protocol %d, and this step needs protocol 3 '
+                           '(drive-loader-ar2 0.24, drive-loader-a4mk2 0.11): nothing sent\n'
+                           % (top, proto) if proto >= 0 else 'fail telos %s: %s\n' % (top, self.protocol_unknown(top)))
+        if top in ('tree', 'entries2', 'backup-restore-t'):
+            return self.telos_p3_step(s, unit, tgt, log, folder, step)
+        if top in ('put', 'set', 'format', 'backup-restore-t'):          # these write /mods/active on the unit
             ok, line = self.mods_save_active(s, unit, tgt, log, folder)
             if not ok:
                 return 1, 'fail telos %s: %s\n' % (top, line)
@@ -5078,6 +5117,16 @@ class Daemon:
             args.append(step['name'])
         elif top == 'format':
             args.append('--wipe')
+        elif top in ('mkdir', 'unlink'):
+            args.append(step['path'])
+        elif top == 'link':
+            args += [step['path'], step['entry']]
+        elif top == 'store-send':
+            src = step['junk'] or os.path.join(folder, step['saved'])
+            if not os.path.isfile(src):
+                return 1, 'fail telos store-send: %s is not in the run folder (an earlier read saves it)\n' % src
+            args.append(src)
+            said.append('sending %s (%d bytes, sha256 %s) as .store' % (src, os.path.getsize(src), sha256(src)))
         elif top == 'read':
             os.makedirs(folder, exist_ok=True)
             dest = os.path.join(folder, step.get('save') or 'telos-read-%s-%s.bin' % (
@@ -5137,6 +5186,23 @@ class Daemon:
             s.mods_saved[(unit, tgt)] = None
         if top == 'read' and got == 'OK':
             said.append('READ %s: %d bytes, sha256 %s, in %s' % (step['read'], os.path.getsize(dest), sha256(dest), dest))
+            if step.get('match'):
+                mf = os.path.join(folder, step['match'][6:]) if step['match'].startswith('saved:') else step['match']
+                if not os.path.isfile(mf) or sha256(mf) != sha256(dest):
+                    return 1, 'fail telos read %s: sha256 %s, and %s is %s\n' % (
+                        step['read'], sha256(dest), mf, sha256(mf) if os.path.isfile(mf) else 'not there')
+                said.append('sha256 the same as %s' % mf)
+        if top == 'info' and step.get('protocol') is not None:
+            kv = dict(re.findall(r'(\w+)=(\S*)', res))
+            if kv.get('protocol') != str(step['protocol']):
+                return 1, 'fail telos info: protocol=%s, expected %d (%s)\n' % (kv.get('protocol'), step['protocol'], res)
+            if step['protocol'] >= modsteps.OWNER_PROTOCOL:
+                if not kv.get('count', '').isdigit() or int(kv['count']) < int(kv.get('entries') or 0):
+                    return 1, ('fail telos info: protocol 3\'s entry count at +26 (count=%s) is not at least the '
+                               'u16 at +2 (entries=%s)\n' % (kv.get('count'), kv.get('entries')))
+                said.append('protocol 3; count %s >= entries %s' % (kv['count'], kv.get('entries')))
+        if top == 'store-send' and got == 'OK':
+            s.store_sent.add((unit, tgt))           # release drops a .store.new this run left pending
         if top == 'restart':
             end = time.monotonic() + step['back']
             time.sleep(5)
@@ -5167,6 +5233,65 @@ class Daemon:
                         else '/mods listed again after the restart')
         said.insert(0, 'ok %s' % res)
         return 0, said
+
+    def telos_p3_step(self, s, unit, tgt, log, folder, step):
+        """telos tree, entries2 and backup-restore-t (protocol 3). -> (0, [lines]) or (1, fail text)."""
+        top = step['telos']
+        os.makedirs(folder, exist_ok=True)
+        tel = self.owner_telos(s, unit, tgt, log)
+        try:
+            if top == 'tree':
+                dest = os.path.join(folder, step.get('save') or 'telos-tree-%s.txt' % time.strftime('%H%M%S'))
+                if not tel.read('.tree', dest):
+                    return 1, 'fail telos tree: READ .tree answered NOT_FOUND\n'
+                with open(dest, 'rb') as fh:
+                    lines = ownerclear.tree_lines(fh.read())
+                bad = modsteps.tree_problems(lines)
+                if bad:
+                    return 1, 'fail telos tree: lines past 3 deep, or .lib, a dot file or active: %s\n' % '; '.join(bad)
+                for v in step['has']:
+                    if not modsteps.tree_has(lines, modsteps.tree_spec(v)):
+                        return 1, 'fail telos tree: no line %r (%s)\n' % (v, dest)
+                for v in step['nothas']:
+                    if modsteps.tree_has(lines, modsteps.tree_spec(v)):
+                        return 1, 'fail telos tree: a line %r is there (%s)\n' % (v, dest)
+                return 0, ['ok telos tree: %d line(s), 3 deep at most, no .lib, dot file or active; sha256 %s, in %s'
+                           % (len(lines), sha256(dest), dest)]
+            if top == 'entries2':
+                inf = tel.info()
+                long_ = tel.entries()                               # protocol 3: ENTRY2 to the count at +26
+                st, short_lines = tel.ask('list', '--short', want=None)
+                short = [re.match(r'ENTRY \d+ .* name=(.*)\|title=', l).group(1) for l in short_lines
+                         if re.match(r'ENTRY \d+ .* name=(.*)\|title=', l)]
+                names = [e['name'] for e in long_]
+                why = []
+                if st != 'OK':
+                    why.append('the ENTRY list answered %s' % st)
+                if len(names) != inf.get('count'):
+                    why.append('ENTRY2 gave %d entries, INFO\'s count is %s' % (len(names), inf.get('count')))
+                if len(short) != inf.get('entries') or names[:len(short)] != short:
+                    why.append('the first %d ENTRY2 names are not ENTRY\'s list in order (%s / %s)' % (
+                        len(short), names[:len(short)], short))
+                early = [n for n in names[:len(short)] if modsteps.long_name(n)]
+                late = [n for n in names[len(short):] if not modsteps.long_name(n)]
+                if early or late:
+                    why.append('names of 32 to 63 bytes come only past ENTRY\'s count: %s' % ', '.join(early + late))
+                why += ['%s not listed' % n for n in step['has'] if n not in names]
+                why += ['%s is listed' % n for n in step['nothas'] if n in names]
+                if why:
+                    return 1, 'fail telos entries2: %s\n' % '; '.join(why)
+                return 0, ['ok telos entries2: %d entries (%d short as ENTRY lists them, then %d long)'
+                           % (len(names), len(short), len(names) - len(short))]
+            ok, line = self.mods_save_active(s, unit, tgt, log, folder)    # backup-restore-t sets ~T on/off
+            if not ok:
+                return 1, 'fail telos backup-restore-t: %s\n' % line
+            said, diffs = ownerclear.t_roundtrip(tel, os.path.join(folder, 'backup-restore-t-%s' %
+                                                                    time.strftime('%H%M%S')))
+            if diffs:
+                return 1, 'fail telos backup-restore-t: %s (%s)\n' % ('; '.join(diffs), '; '.join(said))
+            return 0, ['ok telos backup-restore-t: the `~T ` entries, .tree lines and active order came back'] + said
+        except ownerclear.Fail as e:
+            return 1, 'fail telos %s: %s\n' % (top, e)
 
     def mods_stage(self, s, unit, tgt, line, here):
         """A stage running one Drive Loader step (modsteps.py) through modsgate."""
