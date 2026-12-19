@@ -26,6 +26,9 @@ import ownerclear
 GATE = os.environ.get('OWNERCLEAR_SEAM_MODSGATE')
 HOST = os.environ.get('OWNERCLEAR_SEAM_HOST')
 if GATE:
+    os.environ['ELKLOCK_DIR'] = tempfile.mkdtemp(prefix='test-seam-locks-')       # no manifest in the PC's state
+    if os.path.isfile(os.path.join(GATE, 'analoghealth_policy.py')):
+        os.environ['ANALOGHEALTH_POLICY'] = os.path.join(GATE, 'analoghealth_policy.py')
     sys.path.insert(0, GATE)
     import modsgate       # noqa: E402
 
