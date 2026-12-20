@@ -805,6 +805,9 @@ class GoScopePlans(unittest.TestCase):
             daemon.Daemon().plan_info(self.plan('B', body='[start]\nowner-mods put-back\nwait 1\n'))
         with self.assertRaisesRegex(daemon.Refused, 'put-back'):
             daemon.Daemon().plan_info(self.plan('C', body='[start]\nwait 1\nowner-mods keep\n'))
+        with self.assertRaisesRegex(daemon.Refused, r'\[on fail\] section'):
+            daemon.Daemon().plan_info(self.plan('F', body='[start]\nwait 1\n\n[on fail]\nowner-mods put-back\n'))
+        daemon.Daemon().plan_info(self.plan('G', body='[start]\nwait 1\nowner-mods put-back\n\n[on fail]\nshot x.png\n'))
         info = daemon.Daemon().plan_info(self.plan('D', body='[start]\nwait 1\nowner-mods put-back\n'))
         self.assertTrue(info['owner_putback'])
         plain = daemon.Daemon().plan_info(self.plan('E', body='[start]\nwait 1\n'))
@@ -845,6 +848,118 @@ class GoScopePlans(unittest.TestCase):
         out = self.d.t_check_plan(s, {'plans': [s0, d3]})
         self.assertTrue(out[0].startswith('ok'), out)
         self.assertTrue(any('finds it cleared by S0' in l for l in out), out)
+
+
+@TE.needs_runner
+class GoScopeRunPlan(unittest.TestCase):
+    """The chain through t_run_plan itself: the emulator's clear stage, the run's end (no put-back there),
+    the pass it records (owner_start, owner_cleared_by), the go over those passes, the unit's run of the
+    chain's second plan (owner_role and go from its pass and token), and the flash refused while cleared."""
+    setUp_ip = TE.InProcess.setUp
+    tearDown = TE.InProcess.tearDown
+    approve = TE.InProcess.approve
+
+    def setUp(self):
+        self.setUp_ip()
+        self.f = owner_unit()
+        self.d.modsgate = lambda s, unit, tgt, log, *a, timeout=900: self.f.call(*a)
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:7399'
+        self.restart = O.Telos.restart
+        O.Telos.restart = lambda tel, back, folder, wait=60: self.restart(tel, 0, folder, 5)
+        self.addCleanup(setattr, O.Telos, 'restart', self.restart)
+        for t in ('hardware', 'emulator'):
+            p = self.d.owner_state(self.s, 'rytm', t)
+            if os.path.exists(p):
+                os.remove(p)
+            self.addCleanup(lambda p=p: os.path.exists(p) and os.remove(p))
+        real = self.d.plan_info
+
+        def plan_info(path):                 # the plan checker's start rules are not what is tested
+            info = real(path)
+            info['check']['errors'] = []
+            return info
+        self.d.plan_info = plan_info
+        self.dir = tempfile.mkdtemp(dir=TE.TMP)
+        proc = type('P', (), {'poll': lambda self: None, 'pid': 99})()
+        self.d.emulators[(self.s.sid, 'rytm')] = dict(proc=proc, session=self.s.sid, build='x',
+                                                      address='tcp:127.0.0.1:7399')
+        p = os.path.join(daemon.STATE, 'unit-state', 'rytm-telos.json')
+        daemon.write_json(p, {'protocol': 3, 'time': 0})
+        self.addCleanup(os.remove, p)
+
+    def plan(self, name, body='[start]\nwait 1\n'):
+        p = os.path.join(self.dir, name + '.txt')
+        with open(p, 'w', encoding='utf-8') as fh:
+            fh.write('format = 1\nname = %s\nunit = rytm\nowner-mods = clear-for-run\n\n%s' % (name, body))
+        return p
+
+    def emu_run(self, plan, ok=True):
+        """t_run_plan on the emulator; its stages: the clear stage and any owner-mods step run against the
+        fake loader (the runner's parts are not run), then the run's end with a PASS or FAIL line."""
+        self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator'})
+        job, stages = self.started[-1]
+        names = [getattr(x, '__name__', '') for x in stages]
+        for x in stages:
+            if callable(x) and getattr(x, '__name__', '') in ('owner-mods clear-for-run', 'owner-mods put-back'):
+                rc, out = x(0, '')
+                self.assertEqual(rc, 0, out)
+        run = tempfile.mkdtemp(dir=TE.TMP)
+        with open(os.path.join(run, 'summary.json'), 'w') as fh:
+            json.dump({'emulator': True, 'pass': ok}, fh)
+        self.done(job, 0 if ok else 1, 'P on the emulator: %s (3 steps, 1 s) - %s' % ('PASS' if ok else 'FAIL', run))
+        return job, names
+
+    def test_chain_passes_go_and_unit_run(self):
+        s0, d1 = self.plan('S0'), self.plan('D1', '[start]\nwait 2\n')    # keys differ by steps, not names
+        d3 = self.plan('D3', '[start]\nwait 1\nowner-mods put-back\n')
+        job, names = self.emu_run(s0)
+        self.assertEqual(names.count('owner-mods clear-for-run'), 1, names)
+        self.assertEqual(job.state, 'pass', job.lines)
+        self.assertTrue(any('stays cleared for the go' in l for l in job.lines), job.lines)
+        self.assertNotIn('kick.elemod', self.f.lib)               # the run's end put nothing back
+        self.f.add('~T velocity-humanise-1.1.elemod', b'VH', on=True, at='transfers/~T velocity-humanise-1.1.elemod')
+        self.emu_run(d1)
+        self.assertIn('~T velocity-humanise-1.1.elemod', self.f.active)   # what V1 needs, kept
+        self.emu_run(d3)
+        self.assertIn('kick.elemod', self.f.lib)                  # D3's put-back step
+        self.assertNotIn('~T velocity-humanise-1.1.elemod', self.f.active)
+        ps = {n: self.d.plan_pass(self.d.plan_info(p)) for n, p in (('S0', s0), ('D1', d1), ('D3', d3))}
+        self.assertEqual((ps['S0']['owner_start'], ps['S0']['owner_cleared_by']), ('cleared', s0))
+        self.assertEqual((ps['D1']['owner_start'], ps['D1']['owner_cleared_by']), ('found', s0))
+        self.assertEqual((ps['D3']['owner_start'], ps['D3']['owner_put_back']), ('found', True))
+        body = self.d.go_request(self.s, {'plans': [s0, d1, d3]})[1]
+        self.assertIn('OWNER MODS CLEARED ONCE FOR THE GO', body)
+        self.assertEqual(body.count('OWNER MODS CLEARED ONCE'), 1)            # the full line on S0 only
+        self.assertEqual(body.count('OWNER MODS: kept cleared for the go'), 2)
+        with self.assertRaisesRegex(daemon.Refused, 'D1.*found the owner store already cleared'):
+            self.d.go_request(self.s, {'plans': [d1, d3]})                # D1's pass found S0's clear
+        # the unit: the go, a claim, S0 then D1 through t_run_plan hardware
+        token = self.approve(plans=[s0, d1, d3])
+        subprocess_claim(self.s)
+        self.d.check_connected = lambda unit, target: None
+        for name, plan in (('S0', s0), ('D1', d1)):
+            self.d.t_run_plan(self.s, {'plan': plan, 'target': 'hardware', 'approval': token})
+            job, stages = self.started[-1]
+            st = [x for x in stages if getattr(x, '__name__', '') == 'owner-mods clear-for-run'][0]
+            rc, out = st(0, '')
+            self.assertEqual(rc, 0, out)
+            self.assertIn('ok owner-mods backup' if name == 'S0' else 'still cleared for the go by S0', out)
+            self.done(job, 1 if name == 'D1' else 0, 'P: %s (1 steps, 1 s) - %s' % (
+                'FAIL' if name == 'D1' else 'PASS', tempfile.mkdtemp(dir=TE.TMP)))
+        rec = O.pending(O.state_path(daemon.STATE, 'rytm', 'hardware'))
+        self.assertEqual((rec['go'], rec['plan'], rec['status']), (token, 'S0', 'cleared'))   # D1 failed: kept
+        self.assertTrue(any('release puts it back' in l for l in job.lines), job.lines)
+        stock = os.path.join(self.dir, 'stock.syx')
+        with open(stock, 'wb') as fh:
+            fh.write(b'STOCK')
+        with self.assertRaisesRegex(daemon.Refused, 'owner store is cleared and not back.*Release now'):
+            self.d.t_flash(self.s, {'unit': 'rytm', 'target': 'hardware', 'image': stock, 'approval': token})
+
+
+def subprocess_claim(s):
+    import subprocess, sys
+    subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],
+                   env=s.env(), capture_output=True)
 
 
 class P3Steps(Base):

@@ -2332,7 +2332,11 @@ class Daemon:
         """`owner-mods put-back` (go scope, decided 2026-12-20): only in an owner-mods = clear-for-run
         plan, once, as its last step line, so nothing of the plan runs on the store it puts back.
         -> True when the plan has it."""
-        lines = [(n, l) for n, ls in steps for l in ls if l.split('#')[0].strip()]
+        bad = [n for n, ls in steps if plancheck.on_fail(n) for l in ls if modsteps.op_of(l) == 'owner-mods']
+        if bad:
+            raise Refused('[%s] owner-mods put-back in an [on fail] section: a readout after a failure changes '
+                          'nothing (release puts the store back after a failed run)' % bad[0])
+        lines = [(n, l) for n, ls in steps if not plancheck.on_fail(n) for l in ls if l.split('#')[0].strip()]
         at = [i for i, (_n, l) in enumerate(lines) if modsteps.op_of(l) == 'owner-mods']
         if not at:
             return False
@@ -2407,6 +2411,17 @@ class Daemon:
                                                 'back first, then the owner\'s store from the backup manifest, '
                                                 'restarted and read back' if info.get('owner_putback') else
                                                 '; the store stays cleared after it (~T items as it leaves them)')
+
+    def check_owner_not_cleared(self, unit, what):
+        """A hardware flash while the unit's owner store is cleared (a failed plan of the go left it so)
+        is refused: on another OS, stock above all, no protocol-3 loader would be there to put it back."""
+        rec = ownerclear.pending(ownerclear.state_path(STATE, unit, 'hardware'))
+        if rec:
+            raise Refused('%s refused: the %s\'s owner store is cleared and not back (%s, by %s, backup %s), and '
+                          'only the loader it was cleared on puts it back. Release now (accept_non_stock, the note '
+                          'saying why) puts it back on this loader first; then claim again for the flash'
+                          % (what, unit, rec.get('status'), rec.get('plan') or '?',
+                             os.path.dirname(rec.get('manifest') or '?')))
 
     def owner_go_known(self, unit):
         proto, t = self.last_hardware_protocol(unit)
@@ -3641,7 +3656,9 @@ class Daemon:
                         for f, d, n in info['mods_files']) +
                 ''.join('\n  MODS STEP (through modsgate and the write policy): ' + l.split('#')[0].strip() +
                         modsteps.go_note(l) for l in info['mods_steps']) +
-                ('\n  ' + ownerclear.GO_LINE + '; ' + owner_known if info.get('owner_clear')
+                ('\n  ' + (ownerclear.GO_LINE if roles[idx][0] == 'clears' else
+                            'OWNER MODS: kept cleared for the go (owner-mods = clear-for-run, as at %s above)'
+                            % roles[idx][1]['name']) + '; ' + owner_known if info.get('owner_clear')
                  else '') +
                 ''.join('\n  +DRIVE UPLOAD IN THE BACKGROUND (drive-put: Elektron\'s sample-store RPC over the '
                         'plan\'s own port, the write policy\'s sample path rule asked first; the next steps run '
@@ -5957,6 +5974,8 @@ class Daemon:
             if not ep:
                 raise Refused('no passing emulator run of these steps, refs and OS file: run_plan '
                               'target emulator first')
+            if info['flash']:
+                self.check_owner_not_cleared(unit, 'plan %s (it flashes)' % info['name'])
             if info.get('owner_clear'):     # go scope: the clear stage checks the store against the pass
                 info['owner_role'] = ep.get('owner_start') or 'cleared'
                 info['go'] = a.get('approval')
@@ -6193,6 +6212,7 @@ class Daemon:
         base = [sys.executable, '-m', 'elkflash', 'upgrade', img] + chunk_args(a['unit'])
         if tgt == 'hardware':
             self.check_hardware(s, [a['unit']])
+            self.check_owner_not_cleared(a['unit'], 'flash %s' % os.path.basename(img))
             if not self.flash_pass(a['unit'], d, self.os_on_unit(s, a['unit'], a.get('over'))):
                 raise Refused('this file has not flashed over the OS on the unit and booted in the %s emulator: '
                               'flash target emulator first, on an emulator booted on that OS' % a['unit'])

@@ -326,7 +326,10 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   are the owner's alone; release then deletes the `~T` names. `mods-active restore` writes the `~T`
   active only. A failed or stopped plan leaves the store cleared: release puts it back (after its
   own `~T` cleanup: `/mods/active` written back, test slots, +Drive items, a pending `.store.new`
-  dropped, then the owner's store). The go and check_plan refuse a plan of the unit between the
+  dropped, then the owner's store). Only the loader it was cleared on can, so a hardware flash of the
+  unit (`flash`, or a plan that flashes) is refused while the store is cleared: after a failed plan,
+  release first (`accept_non_stock`, the loader still on), then claim again for the stock flash. The
+  go request prints the full OWNER MODS line on the plan that clears, a short one on the others. The go and check_plan refuse a plan of the unit between the
   clear and the put-back that does not carry the setting (a flash included: a stock flash would
   leave no loader to put the store back with), a second clear after the put-back, and a go that
   leaves the store cleared. An empty `transfers/` folder may stay and is named. The record in
