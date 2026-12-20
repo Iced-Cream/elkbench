@@ -5216,7 +5216,7 @@ class Daemon:
         if ents is None:
             return False, '/mods/active NOT set back: %s' % why
         was_on = set(saved.get('on') or [])
-        done, other = [], []
+        done, other, offs, ons = [], [], [], []
         for n, e in sorted(ents.items()):
             now, want = bool(int(e[0]) & 1), n in was_on
             if now == want:
@@ -5224,16 +5224,40 @@ class Daemon:
             if not n.startswith('~T '):
                 other.append('%s %s' % (n, 'on' if now else 'off'))
                 continue
-            rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'set', n, 'on' if want else 'off', timeout=300)
-            res = next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS SET ')), '')
-            if rc or res.split()[2:3] != ['OK']:
-                return False, '/mods/active NOT set back: telos set %s %s answered %s' % (
-                    n, 'on' if want else 'off', res or 'nothing (exit %d)' % rc)
-            done.append('%s %s' % (n, 'on' if want else 'off'))
+            (ons if want else offs).append(n)
         back = (saved.get('active') or os.path.join(s.folder(unit) if tgt == 'hardware' else
                                                      os.path.join(s.folder(unit), 'emulator'),
                                                      'mods-active-none')) + '.after'
         os.makedirs(os.path.dirname(back), exist_ok=True)
+        if offs:
+            # off first, from the last line of /mods/active back: SET checks the set left after each, so a
+            # mod another one requires goes after the mods that need it; on after, in the order it was
+            st, res = self.telos_read(s, unit, tgt, log, 'active', back + '.before-off')
+            if st not in ('OK', 'NOT_FOUND'):
+                return False, '/mods/active NOT set back: it was not read for the switch-off order (%s)' % res
+            order = []
+            if st == 'OK':
+                with open(back + '.before-off', 'rb') as fh:
+                    order = ownerclear.active_names(fh.read())
+            rank = {n: i for i, n in enumerate(order)}
+            offs.sort(key=lambda n: rank.get(n, -1), reverse=True)
+        if ons:
+            order = list(saved.get('on') or [])
+            if saved.get('active') and os.path.isfile(saved['active']):
+                with open(saved['active'], 'rb') as fh:
+                    order = ownerclear.active_names(fh.read())
+            rank = {n: i for i, n in enumerate(order)}
+            ons.sort(key=lambda n: rank.get(n, len(rank)))
+        for i, (n, want) in enumerate([(n, False) for n in offs] + [(n, True) for n in ons]):
+            rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'set', n, 'on' if want else 'off', timeout=300)
+            res = next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS SET ')), '')
+            if rc or res.split()[2:3] != ['OK']:
+                left = offs[i:]
+                return False, ('/mods/active NOT set back: telos set %s %s answered %s (%s%s)' % (
+                    n, 'on' if want else 'off', res or 'nothing (exit %d)' % rc,
+                    'set before it: ' + ', '.join(done) if done else 'nothing set before it',
+                    '; still on: ' + ', '.join(left) if left and not want else ''))
+            done.append('%s %s' % (n, 'on' if want else 'off'))
         st, res = self.telos_read(s, unit, tgt, log, 'active', back)
         if st not in ('OK', 'NOT_FOUND'):
             return False, '/mods/active set back (%s) but not read back: %s' % (', '.join(done) or 'nothing to set', res)
@@ -5270,10 +5294,37 @@ class Daemon:
 
         def result(out, op):
             return next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS %s ' % op)), '')
+        # the names /mods/active holds off first, from its last line back: SET checks the set left after
+        # each, so a mod another one requires goes after the mods that need it. One that did not go off
+        # (NO_FIT) and those after it are not set off again below in another order
+        stuck = []
+        path = os.path.join(s.folder(u), 'release-active-before-off.bin')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        st, res = self.telos_read(s, u, 'hardware', log, 'active', path)
+        if st == 'OK':
+            with open(path, 'rb') as fh:
+                todo = [n for n in reversed(ownerclear.active_names(fh.read())) if n in names]
+            done = []
+            for i, n in enumerate(todo):
+                rc, out = self.modsgate(s, u, 'hardware', log, 'telos', 'set', n, 'off', timeout=300)
+                res = result(out, 'SET')
+                if rc or res.split()[2:3] != ['OK']:
+                    lines.append('/mods/%s: telos set off answered %s (from the last line of /mods/active back: '
+                                 '%s; still on: %s)' % (n, res or 'nothing (exit %d)' % rc,
+                                                        'switched off before it: ' + ', '.join(done) if done
+                                                        else 'nothing switched off before it', ', '.join(todo[i:])))
+                    stuck = todo[i:]
+                    break
+                done.append(n)
+            if done:
+                lines.append('switched off, last line of /mods/active first: %s' % ', '.join(done))
+        elif st != 'NOT_FOUND':
+            lines.append('/mods/active not read for the switch-off order (%s): an entry in it is set off '
+                         'when its DELETE answers IN_USE' % res)
         for n in names:
             rc, out = self.modsgate(s, u, 'hardware', log, 'telos', 'delete', n, timeout=300)
             res = result(out, 'DELETE')
-            if not rc and res.split()[2:3] == ['IN_USE']:
+            if not rc and res.split()[2:3] == ['IN_USE'] and n not in stuck:
                 rc2, out2 = self.modsgate(s, u, 'hardware', log, 'telos', 'set', n, 'off', timeout=300)
                 lines.append('/mods/%s was in /mods/active: telos set off answered %s'
                              % (n, result(out2, 'SET') or 'nothing (exit %d)' % rc2))

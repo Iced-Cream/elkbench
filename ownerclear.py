@@ -481,15 +481,35 @@ def load(manifest):
     return folder, m
 
 
+def switch_off(tel, names, path, owner=lambda n: not is_test(n)):
+    """SET off each of names, from the last line of /mods/active back (READ into path): SET checks the
+    set that is left after each, so a mod another one requires (smpl-machines under temposlice) goes
+    after the mods that need it. A name on and not in active goes last. A SET that answers anything
+    but OK (NO_FIT: a mod still on requires it) is a Fail naming the mod, what was switched off before
+    it and what is still on. -> the names switched off, in the order sent."""
+    order = active_names(tel.read_bytes('active', path) or b'')
+    rank = {n: i for i, n in enumerate(order)}
+    todo = sorted(names, key=lambda n: rank.get(n, -1), reverse=True)
+    done = []
+    for i, n in enumerate(todo):
+        try:
+            tel.ask('set', n, 'off', owner=owner(n))
+        except Fail as e:
+            raise Fail('%s (SET off from the last line of /mods/active back: %s; still on: %s)' % (
+                e, 'switched off before it: ' + ', '.join(done) if done else 'nothing switched off before it',
+                ', '.join(todo[i:])))
+        done.append(n)
+    return done
+
+
 def clear(tel, manifest, back=5, wait=90):
     """The owner's mods off (SET), a restart, each DELETEd, then the list shows none. -> lines."""
     folder, m = load(manifest)
     tel.manifest = manifest
     said = []
-    for e in tel.entries():
-        if e['on'] and not is_test(e['name']):
-            tel.ask('set', e['name'], 'off', owner=True)
-            said.append('set off %s' % e['name'])
+    on = [e['name'] for e in tel.entries() if e['on'] and not is_test(e['name'])]
+    for n in switch_off(tel, on, os.path.join(folder, 'active-before-clear.bin'), owner=lambda n: True):
+        said.append('set off %s' % n)
     tel.restart(back, folder, wait)
     said.append('restarted (the owner\'s mods off)')
     backed = {e['name'] for e in m['entries']}
@@ -539,12 +559,7 @@ def restore(tel, manifest, back=5, wait=90):
             if p.startswith('transfers/') and p not in paths and not is_test(entry):
                 tel.ask('unlink', p, owner=True)
     said.append('%d folder(s) made, %d pointer(s) linked' % (sum(l.startswith('D ') for l in lines), len(want)))
-    for e in tel.entries():
-        if e['on']:
-            if is_test(e['name']):
-                tel.ask('set', e['name'], 'off')
-            else:
-                tel.ask('set', e['name'], 'off', owner=True)
+    switch_off(tel, [e['name'] for e in tel.entries() if e['on']], os.path.join(scratch, 'active-before-off.bin'))
     on = (m.get('active') or {}).get('on') or []
     for n in on:
         tel.ask('set', n, 'on', owner=True)
@@ -727,9 +742,7 @@ def t_roundtrip(tel, folder, back=5, wait=90):
     said = ['backed up %d `~T ` entr%s, %d .tree line(s), active order %s' % (
         len(ents), 'y' if len(ents) == 1 else 'ies', len(tree0), ', '.join(active0) or 'none')]
     ran = [e['name'] for e in ents if e['on']]          # on: in the build since a boot, so DELETE says IN_USE
-    for e in ents:
-        if e['on']:
-            tel.ask('set', e['name'], 'off')
+    switch_off(tel, ran, os.path.join(folder, 'active-before-off.bin'))
     if ran:
         tel.restart(back, folder, wait)
         said.append('switched off and restarted')

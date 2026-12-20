@@ -1187,5 +1187,176 @@ class P3Steps(Base):
         self.assertEqual(daemon.modsteps.go_note('telos info'), '')
 
 
+class ReverseOff(Base):
+    """SET off checks the set that is left (drive-loader's requires): every switch-off of several mods
+    goes from the last line of /mods/active back, every switch-on in the order it was."""
+
+    def pair(self, f=None, t=''):
+        """smpl-machines on, then temposlice, which requires it (the Rytm's NO_FIT of 2026-12-20)."""
+        f = f or FakeTelos3()
+        a, b = t + 'smpl-machines-0.6.elemod', t + 'temposlice-0.4.elemod'
+        f.add(a, b'SMPL' * 9, on=True, at=a)
+        f.add(b, b'TEMPO' * 7, on=True, at=b)
+        f.requires[b] = {a}
+        return f, a, b
+
+    def test_forward_order_answers_no_fit(self):
+        f, a, b = self.pair()
+        rc, out = f.call('telos', 'set', a, 'off', '--owner', '--manifest', __file__)
+        self.assertIn('TELOS SET NO_FIT %s off' % a, out)
+        self.assertEqual(f.active, [a, b])
+        with self.assertRaisesRegex(O.Fail, 'NO_FIT %s' % a):
+            O.Telos(f.call, manifest=__file__).ask('set', a, 'off', owner=True)
+
+    def test_clear_and_put_back_of_a_dependent_pair(self):
+        f, a, b = self.pair()
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        said = O.clear(tel, man, back=0, wait=5)
+        self.assertEqual(said[:2], ['set off %s' % b, 'set off %s' % a])
+        self.assertEqual(f.lib, {})
+        # the run's own dependent pair, on, which the put-back switches off too
+        _f, ta, tb = self.pair(f, '~T ')
+        said, diffs, _e = O.restore(tel, man, back=0, wait=5)
+        self.assertEqual(diffs, [], said)
+        self.assertEqual(f.active, [a, b])                    # on in the order it was
+        offs = [c[2] for c in f.calls if c[1] == 'set' and c[3] == 'off']
+        self.assertEqual(offs, [b, a, tb, ta])
+        ons = [c[2] for c in f.calls if c[1] == 'set' and c[3] == 'on']
+        self.assertEqual(ons, [a, b])
+
+    def test_put_back_reverse_with_owner_and_run_lines_mixed(self):
+        f, a, b = self.pair()
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        O.clear(tel, man, back=0, wait=5)
+        f.add('~T X.elemod', b'XX', on=True, at='~T X.elemod')
+        f.requires['~T X.elemod'] = set()
+        # an upload the restore made itself is on too: both of the owner's and the run's go off by active
+        f.active = ['~T X.elemod']
+        said, diffs, _e = O.restore(tel, man, back=0, wait=5)
+        self.assertEqual(diffs, [], said)
+
+    def test_no_fit_in_reverse_order_fails_naming_the_mod(self):
+        f, a, b = self.pair()
+        f.add('~T NEEDS.elemod', b'N', on=True, at='~T NEEDS.elemod')
+        f.requires['~T NEEDS.elemod'] = {b}                    # the run's mod, left on by the clear, needs b
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        with self.assertRaises(O.Fail) as c:
+            O.clear(tel, man, back=0, wait=5)
+        msg = str(c.exception)
+        self.assertIn('telos set %s off answered TELOS SET NO_FIT %s off' % (b, b), msg)
+        self.assertIn('nothing switched off before it', msg)
+        self.assertIn('still on: %s, %s' % (b, a), msg)
+        self.assertEqual(f.active, [a, b, '~T NEEDS.elemod'])
+        # the store is as backed up: the put-back writes nothing
+        said, diffs, _e = O.restore(tel, man, back=0, wait=5)
+        self.assertEqual(diffs, [])
+        self.assertTrue(any('reads as backed up' in x for x in said), said)
+
+    def test_put_back_over_a_failed_clear_that_was_written_to(self):
+        """The 2026-12-20 Rytm state: the clear's first SET off answered NO_FIT, then a put-back by older
+        code put the files and links back before its own SET off failed. untouched() can not vouch for
+        it, so the put-back runs whole, offs from the last line back, and the read-back decides."""
+        f, a, b = self.pair()
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        f.requires[b] = {a}
+        f.call('telos', 'set', a, 'off', '--owner', '--manifest', man)          # forward: NO_FIT, nothing changed
+        self.assertEqual(f.active, [a, b])
+        real = O.untouched
+        O.untouched = lambda tel, m: False
+        self.addCleanup(setattr, O, 'untouched', real)
+        said, diffs, _e = O.restore(tel, man, back=0, wait=5)
+        self.assertEqual(diffs, [], said)
+        self.assertEqual(f.active, [a, b])
+        self.assertEqual([c[2] for c in f.calls if c[1] == 'set' and c[3] == 'off'][1:], [b, a])
+
+    def test_half_switched_is_said(self):
+        f, a, b = self.pair()
+        c3 = 'c-0.1.elemod'
+        f.add(c3, b'C', on=True, at=c3)
+        f.add('~T NEEDS.elemod', b'N', on=True, at='~T NEEDS.elemod')
+        f.active = [a, b, c3, '~T NEEDS.elemod']
+        f.requires['~T NEEDS.elemod'] = {b}
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        with self.assertRaisesRegex(O.Fail, 'switched off before it: %s; still on: %s, %s' % (c3, b, a)):
+            O.clear(tel, man, back=0, wait=5)
+
+
+class ReverseOffDaemon(Base):
+    """backup-restore-t, the protocol-2 mods-active restore and the release's removal, on a dependent
+    `~T ` pair."""
+    step, ok = P3Steps.step, P3Steps.ok
+
+    def setUp(self):
+        super().setUp()
+        self.d = daemon.Daemon()
+        self.d.modsgate = lambda s, unit, tgt, log, *a, timeout=900: self.f.call(*a)
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
+        self.s = daemon.Session('test-ro-%s' % os.path.basename(self.dir), os.getpid(), TE.TMP)
+        self.restart = O.Telos.restart
+        O.Telos.restart = lambda tel, back, folder, wait=60: self.restart(tel, 0, folder, 5)
+        self.addCleanup(setattr, O.Telos, 'restart', self.restart)
+        self.f = FakeTelos3()
+        self.f.add('~T A.elemod', b'A' * 9, on=True, at='~T A.elemod')
+        self.f.add('~T B.elemod', b'B' * 9, on=True, at='~T B.elemod')
+        self.f.requires['~T B.elemod'] = {'~T A.elemod'}
+
+    def offs(self):
+        return [c[2] for c in self.f.calls if c[1] == 'set' and c[3] == 'off']
+
+    def test_backup_restore_t(self):
+        out = self.ok('telos backup-restore-t')
+        self.assertIn('came back', out)
+        self.assertEqual(self.offs(), ['~T B.elemod', '~T A.elemod'])
+        self.assertEqual(self.f.active, ['~T A.elemod', '~T B.elemod'])
+
+    def test_mods_active_restore(self):
+        ok, line = self.d.telos_restore(self.s, 'rytm', 'emulator', [], dict(active=None, on=[]))
+        self.assertTrue(ok, line)
+        self.assertEqual(self.offs(), ['~T B.elemod', '~T A.elemod'])
+        self.assertEqual(self.f.active, [])
+
+    def test_mods_active_restore_no_fit_names_the_mod(self):
+        self.f.add('~T C.elemod', b'C', on=True, at='~T C.elemod')
+        self.f.requires['~T C.elemod'] = {'~T B.elemod'}
+        ok, line = self.d.telos_restore(self.s, 'rytm', 'emulator', [], dict(active=None, on=['~T C.elemod']))
+        self.assertFalse(ok)
+        self.assertIn('telos set ~T B.elemod off answered TELOS SET NO_FIT', line)
+        self.assertIn('still on: ~T B.elemod, ~T A.elemod', line)
+
+    def test_release_remove_no_fit_sets_nothing_off_forwards(self):
+        self.f.running = set()
+        self.f.add('~T C.elemod', b'C', on=True, at='~T C.elemod')   # not the release's: it stays, and needs B
+        self.f.requires['~T C.elemod'] = {'~T B.elemod'}
+        ok, lines = self.d.telos_remove(self.s, 'rytm', [], ['~T A.elemod', '~T B.elemod'])
+        self.assertFalse(ok)
+        text = ' / '.join(lines)
+        self.assertIn('/mods/~T B.elemod: telos set off answered TELOS SET NO_FIT', text)
+        self.assertIn('still on: ~T B.elemod, ~T A.elemod', text)
+        self.assertEqual(self.offs(), ['~T B.elemod'])                 # A not then set off in another order
+        self.assertEqual(self.f.active, ['~T A.elemod', '~T B.elemod', '~T C.elemod'])
+
+    def test_mods_active_restore_switches_on_in_the_saved_order(self):
+        self.f.active, self.f.running = [], set()
+        self.f.requires = {'~T A.elemod': {'~T B.elemod'}}             # A, sorted first, needs B
+        keep = os.path.join(self.dir, 'saved-active.bin')
+        with open(keep, 'wb') as fh:
+            fh.write(b'.lib/~T B.elemod 00000000\n.lib/~T A.elemod 00000000\n')
+        ok, line = self.d.telos_restore(self.s, 'rytm', 'emulator', [],
+                                        dict(active=keep, on=['~T A.elemod', '~T B.elemod']))
+        self.assertEqual(self.f.active, ['~T B.elemod', '~T A.elemod'], line)
+
+    def test_release_remove(self):
+        self.f.running = set()                                 # on since the last boot: DELETE takes it once off
+        ok, lines = self.d.telos_remove(self.s, 'rytm', [], ['~T A.elemod', '~T B.elemod'])
+        self.assertTrue(ok, lines)
+        self.assertEqual(self.offs(), ['~T B.elemod', '~T A.elemod'])
+        self.assertEqual(self.f.lib, {})
+
+
 if __name__ == '__main__':
     unittest.main()

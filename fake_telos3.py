@@ -73,6 +73,10 @@ class FakeTelos3:
         self.drop_store_on_boot = False   # a boot that does not put .store.new in place (its fields lost)
         self.no_unlink = False
         self.restarts = 0
+        self.requires = {}        # name -> names it requires (drive-loader's dependency check): SET
+                                  # answers NO_FIT for an on whose requirement is off, and for an off
+                                  # a mod left on requires; SET checks the set that is left. Its NO_FIT
+                                  # line's code=99 is made up, not the loader's refusal code
 
     # ---- setup helpers ----
     def add(self, name, data, on=False, at=None):
@@ -188,7 +192,14 @@ class FakeTelos3:
             if n not in self.lib:
                 return 0, 'TELOS SET NOT_FOUND %s %s\n' % (n, w)
             if w == 'on' and n not in self.active:
+                lack = [r for r in self.requires.get(n, ()) if r not in self.active]
+                if lack:
+                    return 0, 'NO_FIT %s code=99 requires %s\nTELOS SET NO_FIT %s %s\n' % (n, lack[0], n, w)
                 self.active.append(n)
+            elif w == 'off' and n in self.active and any(
+                    n in self.requires.get(m, ()) for m in self.active if m != n):
+                by = next(m for m in self.active if m != n and n in self.requires.get(m, ()))
+                return 0, 'NO_FIT %s code=99 required by %s\nTELOS SET NO_FIT %s %s\n' % (n, by, n, w)
             elif w == 'off' and n in self.active:
                 self.active.remove(n)
             return 0, 'TELOS SET OK %s %s\n' % (n, w)
