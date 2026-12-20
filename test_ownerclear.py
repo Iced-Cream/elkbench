@@ -194,6 +194,50 @@ class BackupClearRestore(Base):
         self.assertTrue(any('.store present fields of snare' in d for d in diffs), diffs)
         self.assertTrue(any('.store parked fields of old' in d for d in diffs), diffs)
 
+    def dirs_case(self, folders):
+        """Back up the owner unit, clear it, let the run make `folders` (no RMDIR), restore -> (diffs, expected)."""
+        f = owner_unit()
+        tel = self.tel(f)
+        man = O.backup(tel, tempfile.mkdtemp(dir=self.dir), 'rytm')
+        O.clear(tel, man, back=0, wait=5)
+        f.folders.update(folders)
+        _said, diffs, expected = O.restore(tel, man, back=0, wait=5)
+        return diffs, expected
+
+    def test_t_only_nested_dirs_expected_and_listed(self):
+        # the P3 run's mkdir "~T P3/~T a/~T b" (r-b23a23): its folders stay, as protocol 3 has no RMDIR
+        diffs, expected = self.dirs_case({'~T P3/', '~T P3/~T a/', '~T P3/~T a/~T b/'})
+        self.assertEqual(diffs, [])
+        line = [x for x in expected if 'run\'s own' in x]
+        self.assertEqual(len(line), 1, expected)
+        for d in ('~T P3/', '~T P3/~T a/', '~T P3/~T a/~T b/'):
+            self.assertIn(d, line[0])
+        self.assertIn('3 folder(s)', line[0])
+        self.assertTrue(any('transfers/' in x for x in expected), expected)    # still named apart
+
+    def test_mixed_dir_path_fails(self):
+        for bad in ('~T P3/owner/', 'drums/~T x/', 'plain/'):
+            diffs, expected = self.dirs_case({'~T P3/', bad})
+            self.assertEqual(diffs, [".tree: 'D %s' is new" % bad], bad)
+            self.assertTrue(any('~T P3/' in x for x in expected), expected)
+
+    def test_t_dir_with_a_file_still_fails(self):
+        f = owner_unit()
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        O.clear(tel, man, back=0, wait=5)
+        f.folders.add('~T P3/')
+        f.files['~T P3/~T f.txt'] = 3                  # an F line is never waived, ~T or not
+        _said, diffs, _e = O.restore(tel, man, back=0, wait=5)
+        self.assertEqual(diffs, [".tree: 'F ~T P3/~T f.txt\\t3' is new"])
+
+    def test_t_only_dir(self):
+        self.assertTrue(O.t_only_dir('D ~T a/~T b/'))
+        self.assertFalse(O.t_only_dir('D ~T a/b/'))
+        self.assertFalse(O.t_only_dir('D transfers/'))
+        self.assertFalse(O.t_only_dir('P ~T a/~T x.elemod\t~T x.elemod'))
+        self.assertFalse(O.t_only_dir('F ~T a\t3'))
+
     def units_case(self, f, after):
         """Back up f, clear it, let the run's boots leave `after` as .units, restore -> (diffs, expected)."""
         tel = self.tel(f)

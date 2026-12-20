@@ -16,7 +16,8 @@ made unlinked, every mod off and the owner's on in /mods/active's order, .store 
 <name>.new; then a restart, which puts them in place, and a read back compared with the backup:
 each file (size, CRC-32, sha256), .tree, /mods/active's lines in order, .store's present and parked
 fields per mod id, and .units byte for byte. Any difference fails it. Some differences are expected and
-named, not failed: an empty transfers/ folder the uploads made (TELOS has no RMDIR); where the backup had
+named, not failed: an empty transfers/ folder the uploads made, and the run's own folders (a D line
+whose every part is `~T `-led: the run's plans made them, and TELOS has no RMDIR); where the backup had
 no .store, the run's mods' parked fields in the one its boots wrote; where it had no .units, the one the
 boots wrote with that .store, when nothing in it is live (freed CCs, knob runs and pool ids only).
 
@@ -58,6 +59,15 @@ def setting(value):
 
 def is_test(name):
     return name.startswith('~T ')
+
+
+def t_only_dir(line):
+    """A .tree folder line (`D a/b/`) whose every path part is `~T `-led: one the run made, which stays
+    (protocol 3 has no RMDIR). A folder with any other part is not the run's."""
+    if not line.startswith('D '):
+        return False
+    parts = line[2:].rstrip('/').split('/')
+    return bool(parts) and all(is_test(p) for p in parts)
 
 
 def sha256_bytes(b):
@@ -555,12 +565,18 @@ def verify(tel, folder, m, scratch):
     t_was = m['tree']['lines']
     for l in sorted(set(t_was) - set(t_now)):
         diffs.append('.tree: missing %r' % l)
+    t_dirs = []
     for l in sorted(set(t_now) - set(t_was)):
         if l == EXPECTED_TRANSFERS:
             expected.append('.tree: an empty transfers/ folder the uploads made (TELOS has no RMDIR); it was not '
                             'there before the run')
+        elif t_only_dir(l):
+            t_dirs.append(l[2:])
         else:
             diffs.append('.tree: %r is new' % l)
+    if t_dirs:
+        expected.append('.tree: %d folder(s) of the run\'s own (every part ~T-led) stay, as TELOS has no RMDIR: %s'
+                        % (len(t_dirs), ', '.join(t_dirs)))
     a_now = tel.read_bytes('active', os.path.join(scratch, 'active-after.bin'))
     a_was = (m.get('active') or {}).get('lines')
     if a_was is None:
@@ -650,7 +666,7 @@ GO_LINE = ('OWNER MODS CLEARED ONCE FOR THE GO, PUT BACK AT ITS END (owner-mods 
            '/mods/active back first, then re-uploads the owner\'s mods, rebuilds folders and pointers, switches '
            'them on in /mods/active\'s order, sends .store and .units back, restarts the unit and reads back: files '
            '(CRC-32, sha256), .tree, active order, .store fields per mod, .units; any difference keeps the claim; an '
-           'empty transfers/ folder may stay (no RMDIR), named in the report')
+           'empty transfers/ folder and the run\'s own ~T folders may stay (no RMDIR), named in the report')
 
 
 # ---- telos backup-restore-t: telos_unit's backup and restore on the run's own `~T ` part only ----

@@ -1361,6 +1361,46 @@ class InProcess(unittest.TestCase):
         self.d.save_jobs()
         self.assertEqual(daemon.Daemon().t_status(self.s, {'run_id': job.id})[1:], ['PASS x'])
 
+    def test_status_shows_a_failed_runs_fail_line(self):
+        # r-b23a23: the put-back's fail line came after a dozen kept lines, so status showed none of it
+        why = ("fail owner-mods put-back: owner store put back from X, and it reads back DIFFERENT: "
+               ".tree: 'D ~T P3/' is new")
+        steps = [lambda rc, out: (0, ''.join('P%d part %d of 48 on the emulator: PASS (1 steps, 0 s) - D:\\r\\p%d\n'
+                                             % (i, i, i) for i in range(20))),
+                 lambda rc, out: (1, 'ok ~T /mods/active first\n%s\nuploaded 0 mod(s)\n' % why)]
+
+        def done(job, rc, out):                    # the plan's cap: the first lines only
+            job.state = 'fail'
+            job.lines = [l for l in out.splitlines() if l][:12]
+        job = daemon.Job(self.s, 'plan', 'rytm', 'emulator', 'p3.txt')
+        daemon.Daemon.start(self.d, job, steps, TMP, done)      # the real one: setUp captures it
+        res = self.d.t_status(self.s, {'run_id': job.id, 'wait_s': 20})
+        self.assertTrue(res[0].startswith('fail: ' + job.id), res)
+        self.assertEqual(res[1], 'fail line: ' + why)
+        self.assertNotIn(why, job.lines)
+        listed = self.d.t_status(self.s, {})
+        at = [i for i, l in enumerate(listed) if l.startswith('fail: ' + job.id)]
+        self.assertEqual(len(at), 1, listed)
+        self.assertEqual(listed[at[0] + 1], '  fail line: ' + why)
+        self.d.save_jobs()                         # and after a restart for newer code
+        self.assertEqual(daemon.Daemon().t_status(self.s, {'run_id': job.id})[1], 'fail line: ' + why)
+        job.lines.append(why)                      # held already: not twice
+        self.assertEqual(job.summary().count(why), 1)
+
+    def test_fail_lines(self):
+        out = ('$ cmd\nok a\nP part 1 of 2 on the emulator: PASS (1 steps, 0 s) - D:\\r\\1\n'
+               '  FAIL STORE CHECK, after telos list\nP part 2 of 2 on the emulator: FAIL (2 steps, 4 s) - D:\\r\\2\n'
+               'refused later\n')
+        self.assertEqual(daemon.fail_lines(out), ['failed at: P part 2 of 2 on the emulator: FAIL (2 steps, 4 s)',
+                                                  'fail line: FAIL STORE CHECK, after telos list'])
+        self.assertEqual(daemon.fail_lines('refused: the owner store is cleared\n'),
+                         ['fail line: refused: the owner store is cleared'])
+        self.assertEqual(daemon.fail_lines('ok x\nfailed to say\nPASS\n'), [])
+        self.assertTrue(daemon.fail_lines('fail ' + 'x' * 900)[0].endswith(' ...'))
+        job = daemon.Job(self.s, 'plan', 'rytm', 'emulator', 'x')
+        job.state, job.lines, job.fail = 'pass', ['PASS'], ['fail line: x']
+        self.assertEqual(job.summary()[1:], ['PASS'])     # only a failed run shows them
+
     def test_keeps_the_pc_awake_while_a_unit_is_claimed_or_a_run_goes(self):
         self.assertEqual(self.d.keeps_awake(), [])
         subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],

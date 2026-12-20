@@ -1422,11 +1422,38 @@ class Job:
         self.batch = None                 # a batch's batch.Batch: its progress while it runs
         self.limit = None                 # s before the job's commands are killed, or None
         self.midisrv = None               # the midisrv line logged when it started (hardware)
+        self.fail = []                    # a failed run's failing part and first FAIL/refused line (fail_lines)
+
+    def fail_shown(self):
+        """The fail lines its summary does not hold already (a cap on the kept lines can cut them)."""
+        return [l for l in self.fail if l not in self.lines] if self.state == 'fail' else []
 
     def summary(self):
         took = (self.ended or time.time()) - self.started
         head = '%s: %s %s (%s, %s) %.0f s' % (self.state, self.id, self.desc, self.unit, self.target, took)
-        return [head] + ([self.batch.progress()] if self.batch and self.state == 'running' else self.lines)
+        if self.batch and self.state == 'running':
+            return [head, self.batch.progress()]
+        return [head] + self.fail_shown() + self.lines
+
+
+FAIL_REASON = re.compile(r'(fail|FAIL|refused|REFUSED)\b')
+FAIL_PART = re.compile(r': FAIL \(')
+
+
+def fail_lines(out, most=600):
+    """A failed run's output -> its failing part (the first `...: FAIL (` verdict line, its run folder
+    cut) and its reason (the first line that starts with fail, FAIL or refused), each prefixed, for status:
+    the reason otherwise stood only in jobs/<run>.log once the kept lines' cap cut it."""
+    lines = [l.strip() for l in (out or '').splitlines() if l.strip()]
+    part = next((l for l in lines if FAIL_PART.search(l)), None)
+    why = next((l for l in lines if FAIL_REASON.match(l)), None)
+    cut = lambda l: l if len(l) <= most else l[:most] + ' ...'
+    res = []
+    if part:
+        res.append('failed at: ' + cut(re.sub(r' - \S.*$', '', part)))
+    if why:
+        res.append('fail line: ' + cut(why))
+    return res
 
 
 class Daemon:
@@ -2832,6 +2859,8 @@ class Daemon:
                         if rc:
                             break
                 done(job, rc, out)
+                if job.state == 'fail':
+                    job.fail = fail_lines(out)
             except Exception as e:                # noqa: BLE001 - becomes the job's verdict
                 job.state, job.lines = 'fail', ['%s: %s (log %s)' % (type(e).__name__, e, job.log)]
             finally:
@@ -3561,7 +3590,8 @@ class Daemon:
                               stamp(r['time'])) if r else 'none'))
         mine = [j for j in self.jobs.values() if j.sess is s]
         out += [j.summary()[0] for j in mine if j.state == 'running']
-        out += [j.summary()[0] for j in mine if j.state != 'running'][-3:]
+        for j in [j for j in mine if j.state != 'running'][-3:]:
+            out += [j.summary()[0]] + (['  ' + l for l in j.fail] if j.state == 'fail' else [])
         t = self.newer_code()
         if t and self.checked.get(t):
             out.append('newer elkbench code (%s) does not start, so this one keeps serving: %s'
