@@ -328,6 +328,19 @@ class Expect(unittest.TestCase):
     def test_count(self):
         self.assertFalse(modsteps.expect(STATUS, 3)[0])
 
+    def test_others_refused(self):
+        text = STATUS.replace('dl256-001 loaded', 'owner-a refused 30 0 core\nowner-b refused 10 0 owner-a\ndl256-001 loaded')
+        self.assertFalse(modsteps.expect(text, 2, ['dl256-002'])[0])          # refused records fail by default
+        ok, lines = modsteps.expect(text, 2, ['dl256-002'], True)
+        self.assertTrue(ok, lines)
+        self.assertIn('refused, not judged (others=refused): owner-a refused 30 0 core; owner-b refused 10 0 owner-a', lines)
+        # a named ID refused still fails, and so does a record dropped
+        self.assertFalse(modsteps.expect(text.replace('dl256-002 loaded 0 0', 'dl256-002 refused 35 0 x'), 1,
+                                         ['dl256-002'], True)[0])
+        self.assertFalse(modsteps.expect(text.replace('owner-b refused', 'owner-b dropped'), 2, [], True)[0])
+        self.assertEqual(modsteps.parse('expect-mods 2 loaded a b others=refused', '.'),
+                         dict(op='expect-mods', n=2, ids=['a', 'b'], others_refused=True))
+
     def test_missing_id(self):
         self.assertFalse(modsteps.expect(STATUS, 2, ['other'])[0])
 

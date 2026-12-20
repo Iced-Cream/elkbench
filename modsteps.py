@@ -30,8 +30,11 @@ instead of a flashed build per test (decided 2026-11-09).
                                    (the ~T active written back first, then the owner's mods from the
                                    backup manifest, a restart and the read back; ownerclear.py), so
                                    it is back before a later flash and its emulator pass covers it
-    expect-mods N loaded [ID...]   read /mods/.status: the last boot linked exactly N mods, all
+    expect-mods N loaded [ID...] [others=refused]
+                                   read /mods/.status: the last boot linked exactly N mods, all
                                    `loaded`, the IDs among them, nothing skipped, and a boot line.
+                                   others=refused: records the boot refused, of IDs not named, are
+                                   no failure (an owner's mod on that the build refuses).
                                    ID=K: that mod loaded with exactly K boot-linked sites applied
                                    (+Drive v2 `site` lines). A v2 `store:` line must not say
                                    `write failed`. Only `ID STATE CODE ARG [DETAIL]` lines are mod
@@ -271,11 +274,13 @@ def parse(line, here, unit='rytm'):
     if op == 'expect-mods':
         if len(w) < 3 or not w[1].isdigit() or w[2].lower() != 'loaded':
             raise ValueError('expect-mods N loaded [ID...]')
-        for i in w[3:]:
+        others = 'others=refused' in w[3:]
+        ids = [i for i in w[3:] if i != 'others=refused']
+        for i in ids:
             name, eq, k = i.partition('=')
             if not name or (eq and not k.isdigit()):
-                raise ValueError('expect-mods N loaded [ID...]: ID or ID=K (K sites applied)')
-        return dict(op=op, n=int(w[1]), ids=w[3:])
+                raise ValueError('expect-mods N loaded [ID...] [others=refused]: ID or ID=K (K sites applied)')
+        return dict(op=op, n=int(w[1]), ids=ids, others_refused=others)
     if op == 'expect-status':
         if len(w) < 2 or not all(t.strip() and t.strip() != 'not=' for t in w[1:]):
             raise ValueError('expect-status TEXT...: at least one non-empty text that a /mods/.status line holds')
@@ -792,8 +797,10 @@ def full_status(text):
     return ['/mods/.status as read:'] + ['  | ' + l.rstrip() for l in text.splitlines()]
 
 
-def expect(text, n, ids=()):
-    """expect-mods's verdict on /mods/.status text -> (ok, lines)."""
+def expect(text, n, ids=(), others_refused=False):
+    """expect-mods's verdict on /mods/.status text -> (ok, lines). others_refused: a record the boot
+    refused, of an ID not in ids, is no failure (a mod the owner keeps on that the running build
+    refuses links nothing; decided 2026-12-20)."""
     st = status(text)
     want_sites = {}
     plain = []
@@ -804,7 +811,8 @@ def expect(text, n, ids=()):
         plain.append(name)
     ids = plain
     loaded = [r[0] for r in st['records'] if r[1] == 'loaded']
-    other = ['%s %s %s %s %s' % r for r in st['records'] if r[1] != 'loaded']
+    left = [r for r in st['records'] if r[1] == 'refused' and r[0] not in ids] if others_refused else []
+    other = ['%s %s %s %s %s' % r for r in st['records'] if r[1] != 'loaded' and r not in left]
     lines = ['boot: %s' % (st['boot'] or 'none'), '%d records, %d loaded' % (len(st['records']), len(loaded))]
     if st['store']:
         lines.append('store: %s' % st['store'])
@@ -839,6 +847,8 @@ def expect(text, n, ids=()):
     if not st['boot']:
         lines.append('FAIL: no boot line: the loader did not run at this boot')
         ok = False
+    if left:
+        lines.append('refused, not judged (others=refused): %s' % '; '.join('%s %s %s %s %s' % r for r in left[:8]))
     if other:
         lines.append('FAIL: not loaded: %s' % '; '.join(other[:8]))
         ok = False

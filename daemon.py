@@ -5859,7 +5859,7 @@ class Daemon:
                     if step['op'] == 'expect-status':
                         ok, lines = modsteps.expect_status(text, step['texts'])
                     else:
-                        ok, lines = modsteps.expect(text, step['n'], step['ids'])
+                        ok, lines = modsteps.expect(text, step['n'], step['ids'], step.get('others_refused'))
                     if not ok:
                         return 1, '\n'.join(lines + ['fail %s (%s)' % (step['op'], got)]) + '\n'
                     said += lines
