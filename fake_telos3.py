@@ -67,6 +67,7 @@ class FakeTelos3:
         self.store = self.units = None
         self.pending = {}         # '.store.new' -> bytes
         self.calls = []
+        self.refused = {}         # name -> code: on, but the running build refused it (state 2)
         self.put_fail = set()     # names whose upload fails at END (CRC)
         self.crc_lie = set()      # names ENTRY gives a wrong CRC for
         self.drop_store_on_boot = False   # a boot that does not put .store.new in place (its fields lost)
@@ -164,8 +165,8 @@ class FakeTelos3:
                 crc = zlib.crc32(self.lib[n]) & 0xFFFFFFFF if on_ else 0
                 if n in self.crc_lie:
                     crc ^= 0xFFFF if crc else 0x1234
-                out += 'ENTRY %d flags=%d state=1 code=0 size=%d crc=%08x name=%s|title=x\n' % (
-                    i, int(on_), len(self.lib[n]), crc, n)
+                out += 'ENTRY %d flags=%d state=%d code=%d size=%d crc=%08x name=%s|title=x\n' % (
+                    i, int(on_), 2 if n in self.refused else 1, self.refused.get(n, 0), len(self.lib[n]), crc, n)
             return 0, out + 'TELOS LIST OK %d\n' % len(names)
         if op == 'read':
             n = rest[0]

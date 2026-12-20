@@ -167,6 +167,22 @@ class BackupClearRestore(Base):
         with self.assertRaisesRegex(O.Fail, 'lost.elemod has no pointer'):
             O.backup(self.tel(f), self.dir, 'rytm')
 
+    def test_refused_owner_mod_on_refuses_the_backup(self):
+        f = owner_unit()
+        f.refused['snare.elemod'] = 30                         # on, but the running build refused it
+        with self.assertRaisesRegex(O.Fail, r'snare\.elemod \(state 2, code 30\) is on but not loaded'):
+            O.backup(self.tel(f), self.dir, 'rytm')
+        self.assertEqual(self.writes(f), [])
+
+    def test_restore_of_an_untouched_store_writes_nothing(self):
+        f = owner_unit()
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')                 # a clear that then failed before any write
+        said, diffs, _e = O.restore(tel, man, back=0, wait=5)
+        self.assertEqual(diffs, [])
+        self.assertTrue(any('reads as backed up' in x for x in said), said)
+        self.assertEqual(self.writes(f), [])
+
     def test_a_backup_is_never_written_over(self):
         f = owner_unit()
         O.backup(self.tel(f), self.dir, 'rytm')

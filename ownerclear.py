@@ -400,6 +400,15 @@ def backup(tel, run_folder, unit, log=None):
         entries.append(dict(name=e['name'], on=e['on'], flags=e['flags'], state=e['state'], code=e['code'],
                             size=e['size'], crc=crc, listed_crc=e['crc'], file=rel, sha256=files[rel]))
     tests = [e['name'] for e in ents if is_test(e['name'])]
+    refused = ['%s (state %d, code %d)' % (e['name'], e['state'], e['code']) for e in entries
+               if e['on'] and (e['state'] != LOADED or e['code'])]
+    if refused:
+        # on in /mods/active but refused by the running build: TELOS SET off answers NO_FIT for it, and the
+        # put-back's SET on can never fit it on this build, so the store could not come back as it was
+        raise Fail('backup: %s %s on but not loaded by the running build, so it could not be switched off '
+                   'or put back on here: nothing written; run without owner-mods = clear-for-run (a refused '
+                   'mod links nothing, so expect-mods does not count it)' % (
+                       ', '.join(refused), 'is' if len(refused) == 1 else 'are'))
 
     def keep(name, rel, check_header=False):
         raw = tel.read_bytes(name, os.path.join(folder, rel + '.part'))
@@ -455,6 +464,9 @@ def backup(tel, run_folder, unit, log=None):
     return p
 
 
+LOADED = 1          # an ENTRY's state for a mod the running build linked (flags:state:code 1:1:0)
+
+
 def load(manifest):
     """The manifest, each file checked against its sha256 -> (folder, manifest); Fail when any differs."""
     folder = os.path.dirname(os.path.abspath(manifest))
@@ -502,6 +514,12 @@ def restore(tel, manifest, back=5, wait=90):
     said = []
     scratch = os.path.join(folder, 'after')
     os.makedirs(scratch, exist_ok=True)
+    if untouched(tel, m):
+        # a clear that failed before its first write (a SET off refused): the store is as backed up, so
+        # nothing is put back; verify reads it all back as for a restore
+        diffs, expected = verify(tel, folder, m, scratch)
+        if not diffs:
+            return ['the owner store reads as backed up (the clear wrote nothing): nothing put back'], [], expected
     for e in m['entries']:
         tel.ask('put', os.path.join(folder, e['file']), '--as', e['name'], owner=True)
     said.append('uploaded %d mod(s) from %s' % (len(m['entries']), folder))
@@ -539,6 +557,13 @@ def restore(tel, manifest, back=5, wait=90):
     said.append('restarted')
     diffs, expected = verify(tel, folder, m, scratch)
     return said, diffs, expected
+
+
+def untouched(tel, m):
+    """The TELOS list's owner entries are the backup's: the same names, sizes, CRCs and on flags."""
+    now = sorted((e['name'], e['size'], e['crc'], bool(e['on'])) for e in tel.entries() if not is_test(e['name']))
+    was = sorted((e['name'], e['size'], e['listed_crc'], bool(e['on'])) for e in m['entries'])
+    return bool(was) and now == was
 
 
 def verify(tel, folder, m, scratch):
