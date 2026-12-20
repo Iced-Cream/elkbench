@@ -10,8 +10,10 @@ each mod uploaded again, the folders made, each pointer linked, the transfers/ p
 made unlinked, every mod off and the owner's on in /mods/active's order, .store and .units sent as
 <name>.new; then a restart, which puts them in place, and a read back compared with the backup:
 each file (size, CRC-32, sha256), .tree, /mods/active's lines in order, .store's present and parked
-fields per mod id, and .units byte for byte. Any difference fails it. One difference is expected and
-named, not failed: an empty transfers/ folder the uploads made (TELOS has no RMDIR).
+fields per mod id, and .units byte for byte. Any difference fails it. Some differences are expected and
+named, not failed: an empty transfers/ folder the uploads made (TELOS has no RMDIR); where the backup had
+no .store, the run's mods' parked fields in the one its boots wrote; where it had no .units, the one the
+boots wrote with that .store, when nothing in it is live (freed CCs, knob runs and pool ids only).
 
 TELOS protocol 3 (INFO protocol 3) is needed: LINK, UNLINK, MKDIR, ENTRY2, 64-byte names, READ .tree
 and .store/.units sent back. Every call goes through modsgate (`telos ... --owner --manifest M` for the
@@ -139,6 +141,94 @@ def store_fields(raw):
         v['present'].sort()
         v['parked'].sort()
     return out
+
+
+UNIT_KNOB_FORMATS = (3, 4, 5, 6, 7, 8)       # drive_store: the formats with knob runs after the CCs
+UNIT_KINDS = {'fields': 'field(s)', 'codes': 'lock code(s)', 'ccs': 'CC(s)', 'knobs': 'knob run(s)',
+              'pool_ids': 'pool id(s)', 'freed_ccs': 'freed CC(s)', 'freed_knobs': 'freed knob run(s)',
+              'freed_pool_ids': 'freed pool id(s)'}
+
+
+def units_entries(raw):
+    """.units' records by kind -> {'fields': [mod...], 'codes': [mod...], 'ccs': [(mod, sym, cc)],
+    'freed_ccs': [...], 'knobs': [(mod, first, count)], 'freed_knobs': [...], 'pool_ids': [(mod, pool, id)],
+    'freed_pool_ids': [...]} (drive_store.decode's walk; split_units leaves fields and codes empty). Raises
+    ValueError for a file of a format or flag not known here, a wrong CRC or a record cut short."""
+    if not header_crc_ok(raw):
+        raise ValueError('not a .units this reads (magic, size or CRC)')
+    _m, fmt, flags = struct.unpack_from('>4sHH', raw, 0)
+    if fmt not in FORMATS or flags & ~1:
+        raise ValueError('.units format %d flags %d: not known here' % (fmt, flags))
+    try:
+        nids = raw[0x19]
+        nf, npk, ncd, nfc, ncc, nfcc = struct.unpack_from('>6H', raw, 0x1a)
+        scopes = 6 + (6 if fmt in EXT_FORMATS else 0) + (2 if fmt in COLD_FORMATS else 0)
+        at = 0x28 + 8 * scopes + 4 * nids
+        out = {k: [] for k in ('fields', 'codes', 'ccs', 'freed_ccs', 'knobs', 'freed_knobs', 'pool_ids',
+                               'freed_pool_ids')}
+
+        def names(at, la, lb):
+            a, b = raw[at:at + la], raw[at + la:at + la + lb]
+            if len(a) != la or len(b) != lb:
+                raise ValueError
+            return a.decode('utf-8'), b.decode('utf-8'), at + -(-(la + lb) // 4) * 4
+        for _i in range(nf + npk):
+            if fmt in EXT_FORMATS:
+                lm, ls = struct.unpack_from('>BB', raw, at + 16)
+                mod, _s, at = names(at + 20, lm, ls)
+            else:
+                lm, ls = struct.unpack_from('>BB', raw, at + 8)
+                mod, _s, at = names(at + 12, lm, ls)
+            out['fields'].append(mod)
+        for k, n in (('codes', ncd + nfc), ('ccs', ncc), ('freed_ccs', nfcc)):
+            for _i in range(n):
+                c, lm, ls, _kn = struct.unpack_from('>BBBB', raw, at)
+                mod, sym, at = names(at + 4, lm, ls)
+                out[k].append(mod if k == 'codes' else (mod, sym, c))
+        if fmt in UNIT_KNOB_FORMATS:
+            nk, nfk, _nxt = struct.unpack_from('>HHI', raw, at)
+            at += 8
+            for k, n in (('knobs', nk), ('freed_knobs', nfk)):
+                for _i in range(n):
+                    first, count, lm, _z = struct.unpack_from('>IHBB', raw, at)
+                    mod, _e, at = names(at + 8, lm, 0)
+                    out[k].append((mod, first, count))
+        if flags & 1:
+            nh, nfr = struct.unpack_from('>HH', raw, at)
+            at += 4
+            for k, n in (('pool_ids', nh), ('freed_pool_ids', nfr)):
+                for _i in range(n):
+                    v, _idx, lp, lm, _z = struct.unpack_from('>HHBBH', raw, at)
+                    pool, mod, at = names(at + 8, lp, lm)
+                    out[k].append((mod, pool, v))
+    except (struct.error, ValueError, UnicodeDecodeError):
+        raise ValueError('.units cut short in its records')
+    if at != len(raw):
+        raise ValueError('.units: %d byte(s) past its records' % (len(raw) - at))
+    return out
+
+
+def units_written_by_boot(raw):
+    """A .units there after the restart where the backup had none: the loader's boot writes it with each
+    .store it writes (boot.c write_store: ds_units_split, each file when its bytes changed), so the run's
+    own boots leave one. Taken as theirs, as .store's parked fields are, only when it holds nothing live:
+    no field, code, CC, knob run or pool id; the freed ones are the run's mods', freed when deleted.
+    -> (expected text, None) or (None, the difference)."""
+    try:
+        u = units_entries(raw)
+    except ValueError as e:
+        return None, '.units there, and there was none: %s' % e
+    live = [k for k in ('fields', 'codes', 'ccs', 'knobs', 'pool_ids') if u[k]]
+    if live:
+        mods = sorted({(x if isinstance(x, str) else x[0]) for k in live for x in u[k]})
+        return None, '.units there, and there was none: it holds %s (of %s), which the run\'s boots do not ' \
+                     'leave' % (', '.join('%d %s' % (len(u[k]), UNIT_KINDS[k]) for k in live), ', '.join(mods))
+    freed = ['%d %s' % (len(u[k]), UNIT_KINDS[k]) for k in ('freed_ccs', 'freed_knobs', 'freed_pool_ids')
+             if u[k]]
+    mods = sorted({x[0] for k in ('freed_ccs', 'freed_knobs', 'freed_pool_ids') for x in u[k]})
+    return ('.units: %d bytes the run\'s boots wrote (the backup had none), nothing live in it%s' % (
+        len(raw), '; %s of mod %s (the run\'s, freed when deleted)' % (', '.join(freed), ', '.join(mods))
+        if freed else '')), None
 
 
 class Telos:
@@ -486,7 +576,13 @@ def verify(tel, folder, m, scratch):
                         kind, mod, len(b), len(a), '' if len(a) != len(b) else ' (placed differently)'))
     u_now = tel.read_bytes('.units', os.path.join(scratch, 'units-after.bin'))
     u_was = m.get('units')
-    if (u_now is None) != (u_was is None) or (u_now is not None and sha256_bytes(u_now) != u_was['sha256']):
+    if u_was is None and u_now is not None:
+        ok, bad = units_written_by_boot(u_now)
+        if ok:
+            expected.append(ok)
+        else:
+            diffs.append(bad)
+    elif (u_now is None) != (u_was is None) or (u_now is not None and sha256_bytes(u_now) != u_was['sha256']):
         diffs.append('.units %s' % ('missing' if u_now is None else 'there, and there was none' if u_was is None
                                     else 'differs (%d bytes, was %d)' % (len(u_now), u_was['size'])))
     return diffs, expected

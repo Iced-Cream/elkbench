@@ -194,6 +194,79 @@ class BackupClearRestore(Base):
         self.assertTrue(any('.store present fields of snare' in d for d in diffs), diffs)
         self.assertTrue(any('.store parked fields of old' in d for d in diffs), diffs)
 
+    def units_case(self, f, after):
+        """Back up f, clear it, let the run's boots leave `after` as .units, restore -> (diffs, expected)."""
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        O.clear(tel, man, back=0, wait=5)
+        f.add('~T RUN.elemod', b'RUN', on=True, at='transfers/~T RUN.elemod')
+        f.units = after
+        _s, diffs, expected = O.restore(tel, man, back=0, wait=5)
+        return diffs, expected
+
+    def test_units_none_before_written_by_a_boot(self):
+        f = FakeTelos3()                                     # no .store, no .units before the run
+        empty = store_bytes(units=True, knobs=([], []))      # what a boot writes with no CCs or knob runs
+        diffs, expected = self.units_case(f, empty)
+        self.assertEqual(diffs, [])
+        self.assertTrue(any(x.startswith('.units: %d bytes the run\'s boots wrote' % len(empty)) and
+                            'nothing live' in x for x in expected), expected)
+        self.assertEqual(f.units, empty)                     # nothing sent back over it: there was none
+
+    def test_units_none_before_freed_records_are_the_runs(self):
+        f = FakeTelos3()
+        after = store_bytes(units=True, freed_ccs=[('~T', 'x', 20)], knobs=([], [('~T', 1, 2)]))
+        diffs, expected = self.units_case(f, after)
+        self.assertEqual(diffs, [])
+        self.assertTrue(any('1 freed CC(s), 1 freed knob run(s) of mod ~T' in x for x in expected), expected)
+
+    def test_units_none_before_live_records_fail(self):
+        f = FakeTelos3()
+        after = store_bytes(units=True, ccs=[('kick', 'tune', 21)], knobs=([('kick', 4, 2)], []))
+        diffs, _e = self.units_case(f, after)
+        self.assertTrue(any('.units there, and there was none: it holds 1 CC(s), 1 knob run(s) (of kick)' in d
+                            for d in diffs), diffs)
+        f = FakeTelos3()
+        self.dir = tempfile.mkdtemp(dir=TE.TMP)
+        diffs, _e = self.units_case(f, store_bytes(units=True, parked=[('kick', 'tune', 1, 100, 7)]))
+        self.assertTrue(any('it holds 1 field(s) (of kick)' in d for d in diffs), diffs)
+
+    def test_units_none_before_unreadable_fails(self):
+        f = FakeTelos3()
+        bad = bytearray(store_bytes(units=True))
+        bad[-1] ^= 1                                         # the header CRC no longer matches
+        diffs, _e = self.units_case(f, bytes(bad))
+        self.assertTrue(any(d.startswith('.units there, and there was none: not a .units this reads') for d in diffs),
+                        diffs)
+
+    def test_units_present_before_and_changed_fails(self):
+        f = owner_unit()
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        O.clear(tel, man, back=0, wait=5)
+        real = f.restart
+
+        def restart():                                       # a boot that writes its own .units over the one sent
+            real()
+            f.units = store_bytes(units=True, knobs=([], []))
+        f.restart = restart
+        _s, diffs, _e = O.restore(tel, man, back=0, wait=5)
+        self.assertTrue(any(d.startswith('.units differs') for d in diffs), diffs)
+
+    def test_units_present_before_and_gone_fails(self):
+        f = owner_unit()
+        tel = self.tel(f)
+        man = O.backup(tel, self.dir, 'rytm')
+        O.clear(tel, man, back=0, wait=5)
+        real = f.restart
+
+        def restart():
+            real()
+            f.units = None
+        f.restart = restart
+        _s, diffs, _e = O.restore(tel, man, back=0, wait=5)
+        self.assertIn('.units missing', diffs)
+
     def test_active_order_difference_detected(self):
         f = owner_unit()
         tel = self.tel(f)

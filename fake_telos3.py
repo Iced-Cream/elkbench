@@ -16,19 +16,32 @@ STATUS = ['OK', 'BUSY', 'BAD', 'NO_STORE', 'EXISTS', 'DIR_FULL', 'NO_ROOM', 'ORD
           'NOT_FOUND', 'NO_UPLOAD', 'NO_FIT', 'IN_USE', 'RUNNING']
 
 
-def store_bytes(fields=(), parked=(), fmt=1, units=False):
-    """A .store (drive_store format 1) holding `fields` and `parked`: [(mod, sym, scope 1..6, offset, bits)]."""
+def store_bytes(fields=(), parked=(), fmt=1, units=False, ccs=(), freed_ccs=(), knobs=None):
+    """A .store (drive_store format 1) holding `fields` and `parked`: [(mod, sym, scope 1..6, offset, bits)];
+    with `ccs`/`freed_ccs` [(mod, sym, cc)] its CC records, and with `knobs` ([(mod, first, count)] live,
+    [...] freed) format 4's knob runs after them (a .units the Rytm's boot writes)."""
+    def pad(b):
+        return b + bytes(-len(b) % 4)
+
     def rec(f):
         mod, sym, sc, off, bits = f
-        names = mod.encode() + sym.encode()
-        return struct.pack('>BBHIBBH', sc, bits, off, 0, len(mod.encode()), len(sym.encode()), 0) + \
-            names + bytes(-len(names) % 4)
+        return pad(struct.pack('>BBHIBBH', sc, bits, off, 0, len(mod.encode()), len(sym.encode()), 0) +
+                   mod.encode() + sym.encode())
+    if knobs is not None and fmt == 1:
+        fmt = 4
     body = bytearray(b'DLST' + struct.pack('>HHII', fmt, 0, 0, 0))
     body += struct.pack('>II BB 6H BB', 0x1234, 0x5678 if not units else 0x9abc, 127, 0, len(fields), len(parked),
-                        0, 0, 0, 0, 0, 0)
+                        0, 0, len(ccs), len(freed_ccs), 0, 0)
     body += bytes(8 * 6)
     for f in list(fields) + list(parked):
         body += rec(f)
+    for mod, sym, cc in list(ccs) + list(freed_ccs):
+        body += pad(struct.pack('>BBBB', cc, len(mod.encode()), len(sym.encode()), 0) + mod.encode() + sym.encode())
+    if knobs is not None:
+        live, freed = knobs
+        body += struct.pack('>HHI', len(live), len(freed), 0)
+        for mod, first, count in list(live) + list(freed):
+            body += pad(struct.pack('>IHBB', first, count, len(mod.encode()), 0) + mod.encode())
     struct.pack_into('>I', body, 8, len(body))
     struct.pack_into('>I', body, 12, zlib.crc32(bytes(body[:12]) + bytes(4) + bytes(body[16:])) & 0xFFFFFFFF)
     return bytes(body)
