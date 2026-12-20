@@ -29,8 +29,9 @@ reaches the hardware only with something that has already worked in the emulator
   and that needs a harness mod in the firmware, the test build is the mods under test plus the
   harness from the start, and the plan lists the harness apart from the mods under test.
 - **A gate step that can't run is a failure, not a skip.** If one emulator can't do a step,
-  use another, or name the gap in the plan and get the owner's explicit yes for that step.
-  That yes is part of the run's go and covers that run only.
+  use another, or name the gap in the plan and in the go. The owner's go accepts every gap the
+  go shows, with no separate yes per gap, and covers that run only: a rerun's go shows its gaps
+  again (inherited ones may be referenced when the full text is linked).
 - **A power cycle is a plan step** (`power-cycle`) where the emulator can run the OS's power-off
   save (analog-emu's or digiemu's `--power-off`): the emulator pass then covers a real power-off save and a
   cold boot on that card, and on the unit the run pauses at the step until the owner says the

@@ -220,6 +220,22 @@ class BackupClearRestore(Base):
         self.assertEqual(diffs, [])
         self.assertTrue(any('1 freed CC(s), 1 freed knob run(s) of mod ~T' in x for x in expected), expected)
 
+    def test_units_none_before_freed_machines_are_the_runs(self):
+        f = FakeTelos3()                                     # drive-loader-ar2 machine slots: header flags bit 1
+        after = store_bytes(units=True, machines=([], [('ms-a', 34, 3), ('ms-a', 35, 8), ('ms-b', 36, 8)]))
+        diffs, expected = self.units_case(f, after)
+        self.assertEqual(diffs, [])
+        self.assertTrue(any('3 freed machine slot(s) of mod ms-a, ms-b' in x for x in expected), expected)
+
+    def test_units_none_before_live_machine_fails(self):
+        f = FakeTelos3()
+        diffs, _e = self.units_case(f, store_bytes(units=True, machines=([('kick', 35, 8)], [])))
+        self.assertTrue(any('it holds 1 machine slot(s) (of kick)' in d for d in diffs), diffs)
+
+    def test_store_with_machine_slots_reads(self):
+        raw = store_bytes(fields=[('kick', 'tune', 1, 100, 7)], machines=([], [('ms-b', 36, 8)]))
+        self.assertEqual(O.store_fields(raw)['kick']['present'], [(1, 'tune', 100, 7)])
+
     def test_units_none_before_live_records_fail(self):
         f = FakeTelos3()
         after = store_bytes(units=True, ccs=[('kick', 'tune', 21)], knobs=([('kick', 4, 2)], []))

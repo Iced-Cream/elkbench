@@ -110,6 +110,7 @@ def header_crc_ok(raw):
 
 # .store's formats (elekloader drive_store.py): which add the extension scopes and which the cold ones
 EXT_FORMATS, COLD_FORMATS, FORMATS = (5, 6, 7, 8), (6, 8), (1, 2, 3, 4, 5, 6, 7, 8)
+FLAG_POOLS, FLAG_MACHINES = 1, 2   # the header's flags: id pools (bit 0), the Rytm's machine slots (bit 1, drive-loader-ar2's machine_knobs)
 
 
 def store_fields(raw):
@@ -122,7 +123,7 @@ def store_fields(raw):
     if not header_crc_ok(raw):
         raise ValueError('not a .store this reads (magic, size or CRC)')
     _m, fmt, flags = struct.unpack_from('>4sHH', raw, 0)
-    if fmt not in FORMATS or flags & ~1:
+    if fmt not in FORMATS or flags & ~(FLAG_POOLS | FLAG_MACHINES):
         raise ValueError('.store format %d flags %d: not known here' % (fmt, flags))
     nids = raw[0x19]
     nf, npk = struct.unpack_from('>HH', raw, 0x1a)
@@ -151,18 +152,19 @@ def store_fields(raw):
 UNIT_KNOB_FORMATS = (3, 4, 5, 6, 7, 8)       # drive_store: the formats with knob runs after the CCs
 UNIT_KINDS = {'fields': 'field(s)', 'codes': 'lock code(s)', 'ccs': 'CC(s)', 'knobs': 'knob run(s)',
               'pool_ids': 'pool id(s)', 'freed_ccs': 'freed CC(s)', 'freed_knobs': 'freed knob run(s)',
-              'freed_pool_ids': 'freed pool id(s)'}
+              'freed_pool_ids': 'freed pool id(s)', 'machines': 'machine slot(s)',
+              'freed_machines': 'freed machine slot(s)'}
 
 
 def units_entries(raw):
     """.units' records by kind -> {'fields': [mod...], 'codes': [mod...], 'ccs': [(mod, sym, cc)],
     'freed_ccs': [...], 'knobs': [(mod, first, count)], 'freed_knobs': [...], 'pool_ids': [(mod, pool, id)],
-    'freed_pool_ids': [...]} (drive_store.decode's walk; split_units leaves fields and codes empty). Raises
+    'freed_pool_ids': [...], 'machines': [(mod, slot, knobs)], 'freed_machines': [...]} (drive_store.decode's walk; split_units leaves fields and codes empty). Raises
     ValueError for a file of a format or flag not known here, a wrong CRC or a record cut short."""
     if not header_crc_ok(raw):
         raise ValueError('not a .units this reads (magic, size or CRC)')
     _m, fmt, flags = struct.unpack_from('>4sHH', raw, 0)
-    if fmt not in FORMATS or flags & ~1:
+    if fmt not in FORMATS or flags & ~(FLAG_POOLS | FLAG_MACHINES):
         raise ValueError('.units format %d flags %d: not known here' % (fmt, flags))
     try:
         nids = raw[0x19]
@@ -170,7 +172,7 @@ def units_entries(raw):
         scopes = 6 + (6 if fmt in EXT_FORMATS else 0) + (2 if fmt in COLD_FORMATS else 0)
         at = 0x28 + 8 * scopes + 4 * nids
         out = {k: [] for k in ('fields', 'codes', 'ccs', 'freed_ccs', 'knobs', 'freed_knobs', 'pool_ids',
-                               'freed_pool_ids')}
+                               'freed_pool_ids', 'machines', 'freed_machines')}
 
         def names(at, la, lb):
             a, b = raw[at:at + la], raw[at + la:at + la + lb]
@@ -206,6 +208,14 @@ def units_entries(raw):
                     v, _idx, lp, lm, _z = struct.unpack_from('>HHBBH', raw, at)
                     pool, mod, at = names(at + 8, lp, lm)
                     out[k].append((mod, pool, v))
+        if flags & FLAG_MACHINES:
+            nh, nfr = struct.unpack_from('>HH', raw, at)
+            at += 4
+            for k, n in (('machines', nh), ('freed_machines', nfr)):
+                for _i in range(n):
+                    slot, _idx, kn, lm = struct.unpack_from('>BBBB', raw, at)
+                    mod, _e, at = names(at + 4, lm, 0)
+                    out[k].append((mod, slot, kn))
     except (struct.error, ValueError, UnicodeDecodeError):
         raise ValueError('.units cut short in its records')
     if at != len(raw):
@@ -223,14 +233,14 @@ def units_written_by_boot(raw):
         u = units_entries(raw)
     except ValueError as e:
         return None, '.units there, and there was none: %s' % e
-    live = [k for k in ('fields', 'codes', 'ccs', 'knobs', 'pool_ids') if u[k]]
+    live = [k for k in ('fields', 'codes', 'ccs', 'knobs', 'pool_ids', 'machines') if u[k]]
     if live:
         mods = sorted({(x if isinstance(x, str) else x[0]) for k in live for x in u[k]})
         return None, '.units there, and there was none: it holds %s (of %s), which the run\'s boots do not ' \
                      'leave' % (', '.join('%d %s' % (len(u[k]), UNIT_KINDS[k]) for k in live), ', '.join(mods))
-    freed = ['%d %s' % (len(u[k]), UNIT_KINDS[k]) for k in ('freed_ccs', 'freed_knobs', 'freed_pool_ids')
-             if u[k]]
-    mods = sorted({x[0] for k in ('freed_ccs', 'freed_knobs', 'freed_pool_ids') for x in u[k]})
+    freed_kinds = ('freed_ccs', 'freed_knobs', 'freed_pool_ids', 'freed_machines')
+    freed = ['%d %s' % (len(u[k]), UNIT_KINDS[k]) for k in freed_kinds if u[k]]
+    mods = sorted({x[0] for k in freed_kinds for x in u[k]})
     return ('.units: %d bytes the run\'s boots wrote (the backup had none), nothing live in it%s' % (
         len(raw), '; %s of mod %s (the run\'s, freed when deleted)' % (', '.join(freed), ', '.join(mods))
         if freed else '')), None
