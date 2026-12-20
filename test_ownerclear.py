@@ -327,7 +327,7 @@ class DaemonWiring(Base):
     new daemon and session, from the record and manifest alone), and the go's refusals."""
 
     def setUp(self):
-        super().setUp()
+        Base.setUp(self)
         self.f = owner_unit()
         self.d = self.daemon(self.f)
         self.s = daemon.Session('test-owner-%s' % os.path.basename(self.dir), os.getpid(), TE.TMP)
@@ -386,7 +386,7 @@ class DaemonWiring(Base):
         rec = O.pending(self.d.owner_state(self.s, 'rytm', 'hardware'))
         rc, out = self.d.owner_clear_stage(self.s, 'rytm', 'hardware', dict(name='p2'))(0, '')
         self.assertEqual(rc, 0, out)
-        self.assertIn('still cleared by an earlier run', out)
+        self.assertIn('still cleared for the go by p', out)
         self.assertEqual(O.pending(self.d.owner_state(self.s, 'rytm', 'hardware'))['manifest'], rec['manifest'])
 
     def test_another_sessions_clear_refuses_the_run(self):
@@ -435,12 +435,21 @@ class DaemonWiring(Base):
         self.assertIn('not the one written', lines[0])
         self.assertEqual(len(self.writes(self.f)), n)
 
-    def test_mods_active_restore_puts_the_owner_store_back(self):
+    def test_mods_active_restore_keeps_the_owner_store_cleared(self):
+        """Go scope: mods-active restore writes the ~T active back only; owner-mods put-back puts the
+        owner's store back."""
         self.assertEqual(self.d.owner_clear_stage(self.s, 'rytm', 'emulator', dict(name='p'))(0, '')[0], 0)
         rc, out = self.d.mods_stage(self.s, 'rytm', 'emulator', 'mods-active restore', self.dir)(0, '')
         self.assertEqual(rc, 0, out)
-        self.assertIn('owner store put back', out)
+        self.assertIn('stays cleared for the go', out)
+        self.assertNotIn('kick.elemod', self.f.lib)
+        rc, out = self.d.mods_stage(self.s, 'rytm', 'emulator', 'owner-mods put-back', self.dir)(0, '')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok owner-mods put-back: owner store put back', out)
         self.assertIn('kick.elemod', self.f.lib)
+        rc, out = self.d.mods_stage(self.s, 'rytm', 'emulator', 'owner-mods put-back', self.dir)(0, '')
+        self.assertEqual(rc, 1, out)                             # nothing cleared any more
+        self.assertIn('no clear-for-run record pending', out)
 
     def test_release_restores_and_a_difference_keeps_the_claim(self):
         self.assertEqual(self.d.owner_clear_stage(self.s, 'rytm', 'hardware', dict(name='p'))(0, '')[0], 0)
@@ -532,7 +541,8 @@ class Plans(unittest.TestCase):
             with open(path, 'wb') as fh:
                 fh.write(data)
             builds[name] = path
-        paths = {'F1': os.path.join(self.dir, 'f1.txt'), 'OWN': self.plan('owner-mods = clear-for-run')}
+        paths = {'F1': os.path.join(self.dir, 'f1.txt'),
+                 'OWN': self.plan('owner-mods = clear-for-run', '[start]\nwait 1\nowner-mods put-back\n')}
         with open(paths['F1'], 'w', encoding='utf-8') as fh:
             fh.write('format = 1\nname = F1\nunit = rytm\nflash = %s\nos = %s\n\n[start]\nwait 1\n'
                      % (builds['f1'], builds['base']))
@@ -580,6 +590,261 @@ class Plans(unittest.TestCase):
         why = self.d.owner_clear_gate(info, {'os': 'abc', 'owner_protocol': 2}, ('F1', 'abc'))
         self.assertTrue(any('last answered TELOS protocol 2' in w for w in why), why)
         self.assertTrue(any('protocol-3 loader' in w for w in why), why)
+
+
+class GoScopeWiring(Base):
+    """Go scope (decided 2026-12-20): one clear per go and unit, the store kept cleared across the go's
+    plans and hand steps with the run's ~T items as they were left, the put-back once (the last plan's
+    owner-mods put-back, or release after a failure), and a crash's record."""
+    setUp = DaemonWiring.setUp
+    clean = DaemonWiring.clean
+    daemon = DaemonWiring.daemon
+    VH = '~T velocity-humanise-1.1.elemod'
+
+    def stage(self, name, role, go='G1', tgt='hardware', d=None, s=None):
+        info = dict(name=name, path=os.path.join(self.dir, name + '.txt'), owner_role=role, go=go)
+        return (d or self.d).owner_clear_stage(s or self.s, 'rytm', tgt, info)(0, '')
+
+    def owner_writes(self):
+        return [c for c in self.writes(self.f) if '--owner' in c]
+
+    def release(self, d=None, s=None):
+        d, s = d or self.d, s or self.s
+        d.check_connected = lambda u, t: None
+        d.busy_port = lambda u, t, what=None: types_port()
+        real_mine = daemon.elklock.mine
+        daemon.elklock.mine = lambda h, session=None: True
+        self.addCleanup(setattr, daemon.elklock, 'mine', real_mine)
+        d.empty_test_slots = lambda s, u: (True, [])
+        return d.t_release(s, {'unit': 'rytm', 'note': 'x', 'accept_drive_left': True, 'accept_slots_left': True})
+
+    def test_multi_plan_go_clears_once_keeps_t_and_puts_back_once(self):
+        rc, out = self.stage('S0', 'cleared')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok owner-mods backup', out)
+        rec = O.pending(self.d.owner_state(self.s, 'rytm', 'hardware'))
+        self.assertEqual((rec['go'], rec['plan']), ('G1', 'S0'))
+        restarts, owner_w = self.f.restarts, len(self.owner_writes())
+        # D1's steps: ~T A sent on; then the owner's hand step in the shop view (outside elkbench)
+        self.f.add(self.VH, b'VH-1.1', on=True, at='transfers/' + self.VH)
+        for name in ('D1', 'D2'):
+            rc, out = self.stage(name, 'found')
+            self.assertEqual(rc, 0, out)
+            self.assertIn('still cleared for the go by S0', out)
+            self.assertEqual(self.s.owner_run[('rytm', 'hardware')],
+                             {'start': 'found', 'cleared_by': os.path.join(self.dir, 'S0.txt')})
+        self.assertEqual(self.f.restarts, restarts)              # no second clear: no restart, no owner write
+        self.assertEqual(len(self.owner_writes()), owner_w)
+        self.assertIn(self.VH, self.f.active)                    # the run's ~T item as D1 left it
+        self.assertEqual(O.pending(self.d.owner_state(self.s, 'rytm', 'hardware'))['manifest'], rec['manifest'])
+        # D3 ends with owner-mods put-back: the one put-back
+        rc, out = self.d.mods_stage(self.s, 'rytm', 'hardware', 'owner-mods put-back', self.dir)(0, '')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('read back the same', out)
+        self.assertEqual([n for n in self.f.active if not n.startswith('~T ')], ['snare.elemod', LONG, 'kick.elemod'])
+        self.assertNotIn(self.VH, self.f.active)                 # switched off by the put-back, deleted at release
+        self.assertIsNone(O.pending(self.d.owner_state(self.s, 'rytm', 'hardware')))
+        n = len(self.owner_writes())
+        out = self.release()
+        self.assertFalse(any('owner store put back' in l for l in out), out)
+        self.assertEqual(len(self.owner_writes()), n)            # release did not put it back a second time
+
+    def test_failed_middle_plan_keeps_it_cleared_until_release(self):
+        self.assertEqual(self.stage('S0', 'cleared')[0], 0)
+        self.f.add(self.VH, b'VH-1.1', on=True, at='transfers/' + self.VH)
+        self.assertEqual(self.stage('D1', 'found')[0], 0)
+        # D2 fails: its pass cleared the store itself, so it does not run on this go's cleared store
+        n = len(self.writes(self.f))
+        rc, out = self.stage('D2', 'cleared')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('S0 of this go has cleared it already', out)
+        self.assertEqual(len(self.writes(self.f)), n)            # nothing written, nothing put back
+        self.assertEqual(O.pending(self.d.owner_state(self.s, 'rytm', 'hardware'))['status'], 'cleared')
+        # the go's last plan never runs; release puts the store back, once, after the ~T cleanup
+        out = self.release()
+        self.assertTrue(any('owner store put back' in l and 'read back the same' in l for l in out), out)
+        self.assertEqual([n for n in self.f.active if not n.startswith('~T ')], ['snare.elemod', LONG, 'kick.elemod'])
+        self.assertIsNone(O.pending(self.d.owner_state(self.s, 'rytm', 'hardware')))
+
+    def test_precondition_and_go_checks_write_nothing(self):
+        n = len(self.writes(self.f))
+        rc, out = self.stage('D1', 'found')                      # found, and nothing of this go cleared it
+        self.assertEqual(rc, 1, out)
+        self.assertIn('no plan of this go has cleared', out)
+        self.assertEqual(len(self.writes(self.f)), n)
+        self.assertEqual(self.stage('S0', 'cleared')[0], 0)
+        n = len(self.writes(self.f))
+        rc, out = self.stage('D1', 'found', go='G2')             # another go of the same session
+        self.assertEqual(rc, 1, out)
+        self.assertIn('another go', out)
+        self.assertEqual(len(self.writes(self.f)), n)
+
+    def test_crash_mid_go_restores_from_the_record(self):
+        self.assertEqual(self.stage('S0', 'cleared')[0], 0)
+        self.f.add(self.VH, b'VH-1.1', on=True, at='transfers/' + self.VH)
+        self.assertEqual(self.stage('D1', 'found')[0], 0)
+        d2 = self.daemon(self.f)                                 # the daemon went: a new one, a new session
+        s2 = daemon.Session('test-goscope-after-crash', os.getpid(), TE.TMP)
+        lines = d2.owner_pending_lines(['rytm'])
+        self.assertTrue(lines and 'CLEARED and not back' in lines[0], lines)
+        self.assertEqual(O.pending(d2.owner_state(s2, 'rytm', 'hardware'))['plan'], 'S0')
+        ok, lines = d2.owner_restore(s2, 'rytm', 'hardware', [])
+        self.assertTrue(ok, lines)
+        self.assertEqual([n for n in self.f.active if not n.startswith('~T ')], ['snare.elemod', LONG, 'kick.elemod'])
+        self.assertEqual(d2.owner_pending_lines(['rytm']), [])
+
+    def test_emulator_chain_records_cleared_then_found(self):
+        self.assertEqual(self.stage('S0', None, go=None, tgt='emulator')[0], 0)
+        s0 = os.path.join(self.dir, 'S0.txt')
+        self.assertEqual(self.s.owner_run[('rytm', 'emulator')], {'start': 'cleared', 'cleared_by': s0})
+        self.f.add(self.VH, b'VH-1.1', on=True, at='transfers/' + self.VH)
+        rc, out = self.stage('D1', None, go=None, tgt='emulator')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.s.owner_run[('rytm', 'emulator')], {'start': 'found', 'cleared_by': s0})
+        self.assertIn(self.VH, self.f.active)                    # V1 finds it on
+        rc, out = self.d.mods_stage(self.s, 'rytm', 'emulator', 'owner-mods put-back', self.dir)(0, '')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.stage('S0b', None, go=None, tgt='emulator')[0], 0)    # a new chain clears again
+        self.assertEqual(self.s.owner_run[('rytm', 'emulator')]['start'], 'cleared')
+
+
+def chain_info(name, own=False, back=False, flash=None, unit='rytm'):
+    return dict(name=name, path='/p/%s.txt' % name, unit=unit, owner_clear=own, owner_putback=back, flash=flash)
+
+
+class GoChain(unittest.TestCase):
+    """owner_chain: the go's order, per unit (the mixed setting refused), and owner_role_gate."""
+
+    def setUp(self):
+        self.d = daemon.Daemon()
+
+    def chain(self, *infos):
+        roles, errors = self.d.owner_chain(list(infos))
+        return {infos[i]['name']: (r, f['name']) for i, (r, f) in roles.items()}, errors
+
+    def test_the_shop_update_go(self):
+        roles, errors = self.chain(chain_info('F1', flash='p24t'), chain_info('S0', True), chain_info('D1', True),
+                                   chain_info('D2', True), chain_info('D3', True), chain_info('P3', True, True),
+                                   chain_info('F2', flash='stock'))
+        self.assertEqual(errors, [])
+        self.assertEqual(roles, {'S0': ('clears', 'S0'), 'D1': ('finds', 'S0'), 'D2': ('finds', 'S0'),
+                                 'D3': ('finds', 'S0'), 'P3': ('finds', 'S0')})
+
+    def test_mixed_refused(self):
+        _r, e = self.chain(chain_info('S0', True), chain_info('X'), chain_info('D3', True, True))
+        self.assertTrue(any('X runs on the rytm while the owner store is cleared' in x for x in e), e)
+        _r, e = self.chain(chain_info('S0', True), chain_info('F2', flash='stock'), chain_info('D3', True, True))
+        self.assertTrue(any('F2' in x and 'it flashes' in x for x in e), e)
+        _r, e = self.chain(chain_info('S0', True), chain_info('D3', True), chain_info('F2', flash='stock'))
+        self.assertTrue(any('F2' in x and 'it flashes' in x for x in e), e)
+        self.assertTrue(any('leaves the rytm\'s owner store cleared' in x for x in e), e)
+        _r, e = self.chain(chain_info('S0', True, True), chain_info('D1', True, True))
+        self.assertTrue(any('one clear per go' in x for x in e), e)
+        # another unit's plan between is not this unit's; a plain plan before the clear is fine
+        _r, e = self.chain(chain_info('X'), chain_info('S0', True), chain_info('A4', unit='a4'),
+                           chain_info('D3', True, True))
+        self.assertEqual(e, [])
+
+    def test_role_gate(self):
+        s0, d1 = chain_info('S0', True), chain_info('D1', True)
+        g = self.d.owner_role_gate
+        self.assertIsNone(g(s0, {'owner_start': 'cleared'}, 'clears', s0))
+        self.assertIsNone(g(s0, {}, 'clears', s0))                # a pass from before go scope cleared itself
+        self.assertIn('found the owner store already cleared', g(s0, {'owner_start': 'found'}, 'clears', s0))
+        self.assertIsNone(g(d1, {'owner_start': 'found', 'owner_cleared_by': '/p/S0.txt'}, 'finds', s0))
+        self.assertIn('cleared the owner store itself', g(d1, {'owner_start': 'cleared'}, 'finds', s0))
+        self.assertIn('cleared the owner store itself', g(d1, {}, 'finds', s0))
+        self.assertIn('run the chain from S0', g(d1, {'owner_start': 'found', 'owner_cleared_by': '/p/Z.txt'},
+                                                 'finds', s0))
+
+
+@unittest.skipUnless(TE.ANALOGHEALTH, 'needs analoghealth (testplan reads the plans)')
+class GoScopePlans(unittest.TestCase):
+    """The go and check_plan over real plan files: put-back step rules, the chain's passes, the go text."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=TE.TMP)
+        self.d = daemon.Daemon()
+        real = self.d.plan_info
+
+        def plan_info(path):
+            info = real(path)
+            info['check']['errors'] = []
+            return info
+        self.d.plan_info = plan_info
+        self.d.start_lines = lambda info, os_sha: ([], [])
+        self.d.gate_line = lambda *a: ''
+        p = os.path.join(daemon.STATE, 'unit-state', 'rytm-telos.json')
+        daemon.write_json(p, {'protocol': 3, 'time': 0})
+        self.addCleanup(os.remove, p)
+        self.passes = {}
+        self.d.plan_pass = lambda info: self.passes.get(info['name'])
+
+    def plan(self, name, extra='owner-mods = clear-for-run', body='[start]\nwait 1\n'):
+        p = os.path.join(self.dir, name + '.txt')
+        with open(p, 'w', encoding='utf-8') as fh:
+            fh.write('format = 1\nname = %s\nunit = rytm\n%s\n%s' % (name, extra, body))
+        return p
+
+    def ep(self, start=None, by=None):
+        e = {'os': None, 'owner_protocol': 3, 'time': 0, 'run_dir': 'r'}
+        if start:
+            e['owner_start'] = start
+        if by:
+            e['owner_cleared_by'] = by
+        return e
+
+    def go(self, plans):
+        s = daemon.Session('test-goscope-go', os.getpid(), TE.TMP)
+        return self.d.go_request(s, {'plans': plans})[1]
+
+    def test_put_back_step_rules(self):
+        with self.assertRaisesRegex(daemon.Refused, 'without owner-mods = clear-for-run'):
+            daemon.Daemon().plan_info(self.plan('A', '', '[start]\nwait 1\nowner-mods put-back\n'))
+        with self.assertRaisesRegex(daemon.Refused, 'last step, once'):
+            daemon.Daemon().plan_info(self.plan('B', body='[start]\nowner-mods put-back\nwait 1\n'))
+        with self.assertRaisesRegex(daemon.Refused, 'put-back'):
+            daemon.Daemon().plan_info(self.plan('C', body='[start]\nwait 1\nowner-mods keep\n'))
+        info = daemon.Daemon().plan_info(self.plan('D', body='[start]\nwait 1\nowner-mods put-back\n'))
+        self.assertTrue(info['owner_putback'])
+        plain = daemon.Daemon().plan_info(self.plan('E', body='[start]\nwait 1\n'))
+        self.assertNotEqual(info['key'], plain['key'])           # the put-back is in what the pass vouches for
+
+    def test_chain_go_accepted_with_its_text(self):
+        s0, d1 = self.plan('S0'), self.plan('D1')
+        d3 = self.plan('D3', body='[start]\nwait 1\nowner-mods put-back\n')
+        self.passes = {'S0': self.ep('cleared', s0), 'D1': self.ep('found', s0), 'D3': self.ep('found', s0)}
+        body = self.go([s0, d1, d3])
+        self.assertIn('CLEARED ONCE FOR THE GO, PUT BACK AT ITS END', body)
+        self.assertIn('owner store: this plan clears it for the go', body)
+        self.assertEqual(body.count('finds it cleared by S0 of this go'), 2)
+        self.assertIn('ENDS WITH owner-mods put-back', body)
+        self.assertIn('the store stays cleared after it', body)
+
+    def test_chain_go_refused_on_a_pass_from_the_wrong_start(self):
+        s0, d1 = self.plan('S0'), self.plan('D1')
+        d3 = self.plan('D3', body='[start]\nwait 1\nowner-mods put-back\n')
+        self.passes = {'S0': self.ep('cleared', s0), 'D1': self.ep('cleared', d1), 'D3': self.ep('found', s0)}
+        with self.assertRaisesRegex(daemon.Refused, 'D1.*cleared the owner store itself'):
+            self.go([s0, d1, d3])
+        self.passes['D1'] = self.ep('found', s0)
+        self.passes['S0'] = self.ep('found', d1)
+        with self.assertRaisesRegex(daemon.Refused, 'S0.*found the owner store already cleared'):
+            self.go([s0, d1, d3])
+
+    def test_mixed_go_and_check_plan_refused(self):
+        s0, x = self.plan('S0'), self.plan('X', '')
+        d3 = self.plan('D3', body='[start]\nwait 1\nowner-mods put-back\n')
+        self.passes = {'S0': self.ep('cleared', s0), 'X': self.ep(), 'D3': self.ep('found', s0)}
+        with self.assertRaisesRegex(daemon.Refused, 'X runs on the rytm while the owner store is cleared'):
+            self.go([s0, x, d3])
+        s = daemon.Session('test-goscope-check', os.getpid(), TE.TMP)
+        out = self.d.t_check_plan(s, {'plans': [s0, x, d3]})
+        self.assertTrue(out[0].startswith('refused'), out)
+        self.assertTrue(any(l.startswith('refused: owner-mods = clear-for-run: X runs') for l in out), out)
+        out = self.d.t_check_plan(s, {'plans': [s0, d3]})
+        self.assertTrue(out[0].startswith('ok'), out)
+        self.assertTrue(any('finds it cleared by S0' in l for l in out), out)
 
 
 class P3Steps(Base):

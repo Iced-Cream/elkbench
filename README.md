@@ -312,13 +312,36 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   write, the clear stage refuses on protocol < 3 or a pending `.store.new`/`.units.new`, then backs
   up every non-`~T` entry (ENTRY2), `/mods/active`, `.store`, `.units` and `.tree` into the run
   folder's `owner-backup/` (size and listed CRC-32 checked, sha256 manifest fsynced first), switches
-  the owner's mods off, restarts, DELETEs each and lists none left. Release, `mods-active restore` and
-  every failed run restore from the manifest alone in telos_unit.restore's order, restart, and
-  compare files, `.tree`, active order, `.store` fields per mod and `.units`; a difference keeps the
-  claim (no accept waives it). An empty `transfers/` folder may stay and is named. The record in
-  `STATE/owner-clear/` survives a daemon crash: claim and unit_state show it pending, and the next
-  release restores from it. The emulator twin clears and restores too (restart included); its pass
-  key carries `owner_mods` and never the real store. Not with a flash, `snapshot-after` or batch.
+  the owner's mods off, restarts, DELETEs each and lists none left.
+  **Go scope** (decided 2026-12-20): the clear is once per go and unit. The go's first plan of the
+  unit that carries the setting clears; every later plan of the unit carries it too and finds the
+  store cleared (it checks no owner entry is listed and writes nothing more); the run's `~T` items
+  stay exactly as the plans leave them, across the hand steps between plans too. The go's last such
+  plan ends with the step `owner-mods put-back` (its last step line; refused anywhere else, and in a
+  plan without the setting): it writes the run's `~T` `/mods/active` back first, then puts the
+  owner's store back from the manifest alone in telos_unit.restore's order (every `~T` entry still on
+  switched off), restarts and compares files, `.tree`, active order, `.store` fields per mod and
+  `.units`; a difference fails the step and keeps the claim (no accept waives it). So the owner
+  put-back runs after the `~T` active is back, and the active order and `.store` fit it reads back
+  are the owner's alone; release then deletes the `~T` names. `mods-active restore` writes the `~T`
+  active only. A failed or stopped plan leaves the store cleared: release puts it back (after its
+  own `~T` cleanup: `/mods/active` written back, test slots, +Drive items, a pending `.store.new`
+  dropped, then the owner's store). The go and check_plan refuse a plan of the unit between the
+  clear and the put-back that does not carry the setting (a flash included: a stock flash would
+  leave no loader to put the store back with), a second clear after the put-back, and a go that
+  leaves the store cleared. An empty `transfers/` folder may stay and is named. The record in
+  `STATE/owner-clear/` (manifest, session, go, the plan that cleared) survives a daemon crash: claim
+  and unit_state show it pending, and the next release restores from it.
+  **Emulator chain**: the plans run in the go's order on one emulator, as any chain; the clear stage
+  clears when this session's emulator has no pending clear and finds it cleared otherwise, and the
+  pass records which (`owner_start` cleared or found, `owner_cleared_by` the plan that cleared, and
+  `owner_put_back`). The go takes a pass only for its place: the first plan's pass cleared (a pass
+  from before go scope counts so), every later one's ran on the store the go's first plan cleared,
+  and the last plan's pass covers the put-back step (it is in the plan's key). On the unit the clear
+  stage checks the same before any write: a plan whose pass found the store cleared does not clear,
+  one whose pass cleared does not run on this go's cleared store, and another go's clear refuses.
+  The pass key carries `owner_mods` and never the real store. Not with a flash, `snapshot-after` or
+  batch.
 - **A +Drive upload in the background** (Rytm and A4 plans; needs an analoghealth with
   `driveput.py`): `drive-put WAV PATH [gap=MS]` starts uploading a 16-bit 48 kHz WAV to the +Drive
   file PATH over the plan's own port (Elektron's sample-store RPC, as samplegate sends it; the write

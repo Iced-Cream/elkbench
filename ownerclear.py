@@ -4,7 +4,12 @@ Before the plan's first step elkbench backs up every mod of the owner's (every e
 /mods/active, .store, .units and .tree into the run folder's owner-backup/, with a manifest written
 and fsynced before the first write; switches the owner's mods off, restarts the unit, deletes each and
 lists the store to show none left. The plan then runs as any other: its steps name `~T ` files only.
-At release, at `mods-active restore` and when a run fails, the store goes back from the manifest
+Go scope (decided 2026-12-20): the clear is once per go and unit, before the go's first plan that
+carries the setting; the store stays cleared across the go's later such plans and the hand steps
+between them, and the `~T ` items stay as the plans leave them. The `owner-mods put-back` step that
+ends the go's last such plan (or release, after a failed or stopped run, or a crash's record) puts
+it back, after the run's `~T ` /mods/active is written back (so active order and the read back see
+the owner's lines only). The store goes back from the manifest
 alone, in elekloader telos_unit.restore()'s order (e69a730, drive-loader-ar2 0.24 / -a4mk2 0.11):
 each mod uploaded again, the folders made, each pointer linked, the transfers/ pointers those uploads
 made unlinked, every mod off and the owner's on in /mods/active's order, .store and .units sent as
@@ -623,15 +628,18 @@ def pending(path):
     return r if r and r.get('status') in ('backing-up', 'cleared', 'restore-failed') else None
 
 
-GO_LINE = ('OWNER MODS CLEARED FOR THE RUN (owner-mods = clear-for-run; needs drive-loader-ar2 0.24 / '
-           'drive-loader-a4mk2 0.11, TELOS protocol 3, checked before any write): before the first step every '
-           'owner mod (each non-~T entry, long names too), /mods/active, .store, .units and .tree are backed up '
-           'into the run folder\'s owner-backup/ with a sha256 manifest, then the owner\'s mods are switched off, '
-           'the unit restarted and each DELETEd; AT RELEASE (and at mods-active restore or a failed run) they are '
-           're-uploaded, folders and pointers rebuilt, switched on in /mods/active\'s order, .store and .units sent '
-           'back, the unit restarted and read back: files (CRC-32, sha256), .tree, active order, .store fields per '
-           'mod, .units; any difference keeps the claim; an empty transfers/ folder may stay (no RMDIR), named in '
-           'the report')
+GO_LINE = ('OWNER MODS CLEARED ONCE FOR THE GO, PUT BACK AT ITS END (owner-mods = clear-for-run; needs '
+           'drive-loader-ar2 0.24 / drive-loader-a4mk2 0.11, TELOS protocol 3, checked before any write): before '
+           'the first step of the go\'s first such plan of the unit every owner mod (each non-~T entry, long names '
+           'too), /mods/active, .store, .units and .tree are backed up into the run folder\'s owner-backup/ with a '
+           'sha256 manifest, then the owner\'s mods are switched off, the unit restarted and each DELETEd; the store '
+           'STAYS CLEARED across the go\'s later plans and the hand steps between them (each later plan checks it '
+           'finds no owner entry; the run\'s ~T items stay as the plans leave them); the owner-mods put-back step '
+           'that ends the go\'s last such plan (or RELEASE, after a failed or stopped run) writes the ~T '
+           '/mods/active back first, then re-uploads the owner\'s mods, rebuilds folders and pointers, switches '
+           'them on in /mods/active\'s order, sends .store and .units back, restarts the unit and reads back: files '
+           '(CRC-32, sha256), .tree, active order, .store fields per mod, .units; any difference keeps the claim; an '
+           'empty transfers/ folder may stay (no RMDIR), named in the report')
 
 
 # ---- telos backup-restore-t: telos_unit's backup and restore on the run's own `~T ` part only ----

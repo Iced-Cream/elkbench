@@ -23,7 +23,13 @@ instead of a flashed build per test (decided 2026-11-09).
                                    (paths below /mods, in ~T folders). The first one in a session
                                    saves the active that was there; release writes it back
     mods-active none               an empty /mods/active: the next boot links nothing
-    mods-active restore            write the saved active back now (before a stock flash, say)
+    mods-active restore            write the saved active back now (before a stock flash, say); the
+                                   ~T active only: an owner store cleared for the go stays cleared
+    owner-mods put-back            in a plan with owner-mods = clear-for-run, as its last step: the
+                                   go's last such plan of the unit puts the owner's store back here
+                                   (the ~T active written back first, then the owner's mods from the
+                                   backup manifest, a restart and the read back; ownerclear.py), so
+                                   it is back before a later flash and its emulator pass covers it
     expect-mods N loaded [ID...]   read /mods/.status: the last boot linked exactly N mods, all
                                    `loaded`, the IDs among them, nothing skipped, and a boot line.
                                    ID=K: that mod loaded with exactly K boot-linked sites applied
@@ -157,7 +163,7 @@ import re
 import shlex
 
 OPS = ('mods-put', 'mods-active', 'expect-mods', 'expect-status', 'mods-remove', 'mods-clear-refused', 'telos', 'mods-backup',
-       'mods-plant-armed', 'expect-mods-file')
+       'mods-plant-armed', 'expect-mods-file', 'owner-mods')
 TELOS_OPS = ('info', 'list', 'put', 'set', 'delete', 'abort', 'format', 'restart', 'read', 'tree', 'entries2',
              'mkdir', 'link', 'unlink', 'store-send', 'backup-restore-t')
 # protocol 3 (drive-loader-ar2 0.24, -a4mk2 0.11; elekloader e69a730): these steps, and a `~T ` name of 32 to 63
@@ -296,6 +302,11 @@ def parse(line, here, unit='rytm'):
         if len(w) != 1:
             raise ValueError('mods-plant-armed takes no arguments (it writes /mods/.armed only)')
         return dict(op=op)
+    if op == 'owner-mods':
+        if len(w) != 2 or w[1].lower() != 'put-back':
+            raise ValueError('owner-mods put-back: the one owner-mods step (the go\'s last owner-mods = '
+                             'clear-for-run plan of the unit ends with it)')
+        return dict(op=op, what='put-back')
     if op == 'expect-mods-file':
         if len(w) < 2:
             raise ValueError('expect-mods-file PATH... | not=PATH...: at least one path below /mods')

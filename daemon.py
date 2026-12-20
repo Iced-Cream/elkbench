@@ -1187,6 +1187,8 @@ class Session:
                                           # there was none), until written back
         self.store_sent = set()           # (unit, target) where a telos store-send of this session answered OK
         self.owner_seen = {}              # (unit, target) -> TELOS protocol at this session's last owner-mods clear
+        self.owner_run = {}               # (unit, target) -> {start: cleared|found, cleared_by: plan path} of the
+                                          # last owner-mods clear stage (an emulator pass records it)
         self.mods_gone = {}               # unit -> {'/mods/~T X': (step no, time, /mods after)}: a hardware
                                           # mods-remove removed it and listed /mods without it
         self.mods_dots = set()            # (unit, target) where a /mods listing showed a dot file (.armed): only
@@ -2119,6 +2121,7 @@ class Daemon:
             self.check_mods_steps(unit, steps, flash, setup, here)
         if owner_clear:
             self.check_owner_clear(unit, flash, setup, settings)
+        owner_putback = self.check_owner_putback(steps, owner_clear)
         # the plan checker's rules (plancheck.py): errors refuse the go, flags go into it
         check = plancheck.check(steps, unit=unit, refs=refs, flash=flash,
                                 stock=bool(flash_sha) and self.is_stock(unit, flash_sha), os_file=os_file,
@@ -2128,7 +2131,7 @@ class Daemon:
                     old_key=old_key, os_file=os_file, os_sha=os_sha, flash=flash, flash_sha=flash_sha, refs=refs, writes=writes, stock_writes=stock_writes, setup=setup, din=bool(din),
                     audio_waits=audio_waits(steps), power_cycles=cycles, replugs=plugs, usb_audio=plays, home=home,
                     mods_steps=mods_lines, mods_files=mods_files, stages=stage_steps(steps),
-                    owner_clear=owner_clear, runtime=runtimes,
+                    owner_clear=owner_clear, owner_putback=owner_putback, runtime=runtimes,
                     drive_puts=drive_puts,
                     name=settings.get('name') or os.path.splitext(os.path.basename(path))[0],
                     emulator=settings.get('emulator', 'no').lower() == 'yes', rel=rel)
@@ -2324,6 +2327,87 @@ class Daemon:
         if settings.get('emulator', 'no').lower() == 'yes':
             raise Refused('owner-mods = clear-for-run is for hardware plans (their emulator twin clears too)')
 
+    @staticmethod
+    def check_owner_putback(steps, owner_clear):
+        """`owner-mods put-back` (go scope, decided 2026-12-20): only in an owner-mods = clear-for-run
+        plan, once, as its last step line, so nothing of the plan runs on the store it puts back.
+        -> True when the plan has it."""
+        lines = [(n, l) for n, ls in steps for l in ls if l.split('#')[0].strip()]
+        at = [i for i, (_n, l) in enumerate(lines) if modsteps.op_of(l) == 'owner-mods']
+        if not at:
+            return False
+        if not owner_clear:
+            raise Refused('[%s] owner-mods put-back in a plan without owner-mods = clear-for-run: there is no '
+                          'owner store cleared for it to put back' % lines[at[0]][0])
+        if len(at) > 1 or at[0] != len(lines) - 1:
+            raise Refused('[%s] owner-mods put-back is the plan\'s last step, once: nothing after it runs on '
+                          'the store it puts back' % lines[at[0]][0])
+        return True
+
+    def owner_chain(self, infos):
+        """Go scope of owner-mods = clear-for-run (decided 2026-12-20), over a go's plans in order ->
+        ({plan index: (role, first plan info)}, [errors]). Per unit: the first plan that carries the
+        setting clears the owner store for the go (role 'clears'); every later plan of the unit up to
+        the one ending with `owner-mods put-back` carries it too and finds the store cleared ('finds');
+        the put-back plan is the go's last that carries it. A plan of the unit between them without
+        the setting (a flash too: the setting refuses flashing plans) is refused: it would run on a
+        cleared store the go did not gate it on, and a stock flash would leave nothing to put it back
+        with. A go that leaves the store cleared (no put-back) is refused."""
+        roles, errors, at = {}, [], {}          # unit -> (state 'cleared' | 'back', first info, put-back info)
+        for i, info in enumerate(infos):
+            st, first, back = at.get(info['unit'], (None, None, None))
+            if info.get('owner_clear'):
+                if st == 'back':
+                    errors.append('%s carries owner-mods = clear-for-run after %s put the %s\'s owner store back: '
+                                  'one clear per go (put it back in the go\'s last such plan)'
+                                  % (info['name'], back['name'], info['unit']))
+                    continue
+                roles[i] = ('finds' if st == 'cleared' else 'clears', first or info)
+                at[info['unit']] = ('back', first or info, info) if info.get('owner_putback') else \
+                    ('cleared', first or info, None)
+            elif st == 'cleared':
+                errors.append('%s runs on the %s while the owner store is cleared for the go (by %s) and does not '
+                              'carry owner-mods = clear-for-run%s: every plan of the unit from the first that '
+                              'clears to the one ending with owner-mods put-back carries it' % (
+                                  info['name'], info['unit'], first['name'],
+                                  ' (it flashes: put the store back in the plan before it)' if info['flash'] else ''))
+        for u, (st, first, _b) in sorted(at.items()):
+            if st == 'cleared':
+                errors.append('the go leaves the %s\'s owner store cleared (by %s): its last owner-mods = '
+                              'clear-for-run plan ends with owner-mods put-back, so the store is back before '
+                              'anything later (a stock flash) and its emulator pass covers the put-back'
+                              % (u, first['name']))
+        return roles, errors
+
+    @staticmethod
+    def owner_role_gate(info, ep, role, first):
+        """-> the reason a plan's emulator pass does not stand for its place in the go's clear, or None.
+        A pass recorded before go scope cleared the store itself (no owner_start): it stands for 'clears'."""
+        got = (ep or {}).get('owner_start') or 'cleared'
+        if role == 'clears' and got != 'cleared':
+            return ('its emulator pass found the owner store already cleared (by %s), and in this go it is the '
+                    'first plan of the %s that carries the setting, so it clears: run it on the emulator from a '
+                    'store it clears (a fresh build, or the chain from its start)'
+                    % (ep.get('owner_cleared_by') or '?', info['unit']))
+        if role == 'finds':
+            if got != 'found':
+                return ('its emulator pass cleared the owner store itself, and in this go %s clears it first: run '
+                        'it on the emulator after %s in the chain, so its pass starts from the store %s cleared'
+                        % (first['name'], first['name'], first['name']))
+            if os.path.normcase(ep.get('owner_cleared_by') or '') != os.path.normcase(first['path']):
+                return ('its emulator pass ran on a store %s cleared, and in this go %s clears it: run the chain '
+                        'from %s on the emulator' % (ep.get('owner_cleared_by') or '?', first['name'], first['name']))
+        return None
+
+    @staticmethod
+    def owner_role_line(role, first, info):
+        what = ('clears it for the go (before its first step)' if role == 'clears' else
+                'finds it cleared by %s of this go (no second clear)' % first['name'])
+        return 'owner store: this plan %s%s' % (what, '; it ENDS WITH owner-mods put-back: ~T active written '
+                                                'back first, then the owner\'s store from the backup manifest, '
+                                                'restarted and read back' if info.get('owner_putback') else
+                                                '; the store stays cleared after it (~T items as it leaves them)')
+
     def owner_go_known(self, unit):
         proto, t = self.last_hardware_protocol(unit)
         return ('the %s\'s loader last answered TELOS protocol %d on hardware (%s)' % (unit, proto, stamp(t))
@@ -2374,42 +2458,66 @@ class Daemon:
         return out
 
     def owner_clear_stage(self, s, unit, tgt, info):
-        """The first stage of an owner-mods = clear-for-run plan: TELOS protocol 3 and no pending .new
-        (before any write), the owner's store backed up with its manifest on disk, then switched off,
-        restarted, deleted and listed empty (ownerclear.py). The record on disk names the manifest:
-        release, mods-active restore and a failed run put the store back from it."""
+        """The first stage of an owner-mods = clear-for-run plan. Go scope (decided 2026-12-20): the
+        go's first such plan of the unit clears, the later ones find the store cleared and keep it so.
+        Clearing: TELOS protocol 3 and no pending .new (before any write), the owner's store backed up
+        with its manifest on disk, then switched off, restarted, deleted and listed empty (ownerclear.py).
+        The record on disk names the manifest, the session, the go and the plan that cleared; the go's
+        owner-mods put-back step or release puts the store back from it.
+        On the unit the plan's emulator pass says which it must be (info['owner_role']: 'cleared' or
+        'found'): a plan whose pass cleared does not run on a store this go already cleared, and one whose
+        pass found it cleared does not clear (precondition first). In the emulator it clears when no
+        record of this session is pending, else finds; the pass records which (owner_run)."""
         folder = s.folder(unit) if tgt == 'hardware' else os.path.join(s.folder(unit), 'emulator')
+        want = info.get('owner_role') if tgt == 'hardware' else None
+        go = info.get('go') if tgt == 'hardware' else None
 
         def run(rc, out):
             os.makedirs(folder, exist_ok=True)
             log, path = [], self.owner_state(s, unit, tgt)
             tel = self.owner_telos(s, unit, tgt, log)
+            s.owner_run.pop((unit, tgt), None)
             try:
                 rec = ownerclear.pending(path)
-                if rec and (rec.get('status') != 'cleared' or rec.get('session') != s.sid):
+                if rec and (rec.get('status') != 'cleared' or rec.get('session') != s.sid
+                            or (tgt == 'hardware' and rec.get('go') != go)):
                     return 1, ('fail owner-mods clear-for-run: the owner store is already cleared and not back (%s, '
-                               'backup %s, by session %s): nothing written; release puts it back first\n' % (
+                               'backup %s, by session %s%s): nothing written; release puts it back first\n' % (
                                    rec.get('status'), os.path.dirname(rec.get('manifest') or '?'),
-                                   (rec.get('session') or '?')[:8]))
+                                   (rec.get('session') or '?')[:8],
+                                   ', another go' if rec.get('session') == s.sid and rec.get('status') == 'cleared'
+                                   else ''))
+                if want == 'found' and not rec:
+                    return 1, ('fail owner-mods clear-for-run: this plan\'s emulator pass ran on a store an earlier '
+                               'plan of the go cleared, and no plan of this go has cleared the %s\'s: nothing '
+                               'written (run the go\'s plans in order)\n' % unit)
+                if want == 'cleared' and rec:
+                    return 1, ('fail owner-mods clear-for-run: this plan\'s emulator pass cleared the store itself, '
+                               'and %s of this go has cleared it already (backup %s): nothing written\n'
+                               % (rec.get('plan') or '?', os.path.dirname(rec['manifest'])))
                 inf = ownerclear.preflight(tel)
                 s.owner_seen[(unit, tgt)] = inf['protocol']
                 if rec:
-                    # cleared by an earlier run of this claim and not back yet: the same backup stands
+                    # cleared by an earlier plan of this go and kept cleared: the same backup stands
                     left = [e['name'] for e in tel.entries() if not ownerclear.is_test(e['name'])]
                     if left:
-                        return 1, ('fail owner-mods clear-for-run: the store was cleared by an earlier run (backup %s) '
+                        return 1, ('fail owner-mods clear-for-run: the store was cleared by %s (backup %s) '
                                    'and now lists %s: not cleared again over that backup\n'
-                                   % (os.path.dirname(rec['manifest']), ', '.join(left)))
-                    return 0, ('ok owner-mods clear-for-run: still cleared by an earlier run of this claim (backup %s); '
-                               'no owner entry listed (TELOS protocol %d)\n' % (os.path.dirname(rec['manifest']),
-                                                                                inf['protocol']))
+                                   % (rec.get('plan') or 'an earlier plan', os.path.dirname(rec['manifest']),
+                                      ', '.join(left)))
+                    s.owner_run[(unit, tgt)] = dict(start='found', cleared_by=rec.get('plan_path'))
+                    return 0, ('ok owner-mods clear-for-run: still cleared for the go by %s (backup %s); no owner '
+                               'entry listed (TELOS protocol %d); the run\'s ~T items stay as earlier plans left '
+                               'them\n' % (rec.get('plan') or 'an earlier plan', os.path.dirname(rec['manifest']),
+                                           inf['protocol']))
                 run_folder = os.path.join(folder, 'owner-clear-%s-%s' % (time.strftime('%Y%m%d-%H%M%S'),
                                                                          secrets.token_hex(2)))
                 manifest = ownerclear.backup(tel, run_folder, unit, log)
                 with open(manifest, encoding='utf-8') as fh:
                     m = json.load(fh)
                 ownerclear.record(path, manifest=manifest, manifest_sha256=sha256(manifest), status='backing-up',
-                                  session=s.sid, unit=unit, target=tgt, plan=info['name'])
+                                  session=s.sid, unit=unit, target=tgt, plan=info['name'],
+                                  plan_path=info.get('path'), go=go)
                 said = ['ok owner-mods backup: %d owner mod(s), active %s, .store %s, .units %s, .tree %d line(s) '
                         'into %s (manifest sha256 %s)' % (
                             len(m['entries']), 'yes' if m['active'] else 'none', 'yes' if m['store'] else 'none',
@@ -2417,8 +2525,10 @@ class Daemon:
                             sha256(manifest))]
                 said += ownerclear.clear(tel, manifest)
                 ownerclear.record(path, status='cleared')
+                s.owner_run[(unit, tgt)] = dict(start='cleared', cleared_by=info.get('path'))
                 said.insert(1, 'ok owner-mods clear-for-run (TELOS protocol %d): the run starts from an empty owner '
-                               'store' % inf['protocol'])
+                               'store, kept cleared for the go until its owner-mods put-back or release'
+                            % inf['protocol'])
                 return 0, '\n'.join(said) + '\n'
             except ownerclear.Fail as e:
                 return 1, 'fail owner-mods clear-for-run: %s%s\n' % (e, '' if not ownerclear.pending(path) else
@@ -3454,8 +3564,13 @@ class Daemon:
         items, text, infos = [], [], []
         boot = {}                     # unit -> (what the plans so far leave changed for the next boot, by whom)
         flashed = {}                  # unit -> (name, sha256) of the last plan so far in this go that flashes it
-        for p in a.get('plans') or []:
-            info = self.plan_info(p)
+        all_infos = [self.plan_info(p) for p in a.get('plans') or []]
+        # owner-mods = clear-for-run is go-scoped: one clear per unit, kept across the go's plans, put back
+        # by the last such plan's owner-mods put-back (owner_chain)
+        roles, chain_errors = self.owner_chain(all_infos)
+        if chain_errors:
+            raise Refused('owner-mods = clear-for-run: ' + '; '.join(chain_errors))
+        for idx, (p, info) in enumerate(zip(a.get('plans') or [], all_infos)):
             if info['emulator']:
                 raise Refused('%s is an emulator plan; approve the hardware plan' % p)
             if info.get('runtime'):
@@ -3477,12 +3592,17 @@ class Daemon:
             if info.get('owner_clear'):
                 fl = flashed.get(info['unit'])
                 why = self.owner_clear_gate(info, ep, fl)
+                role, first = roles[idx]
+                bad = self.owner_role_gate(info, ep, role, first)
+                if bad:
+                    why.append(bad)
                 if why:
                     raise Refused('%s (owner-mods = clear-for-run): %s' % (info['name'], '; '.join(why)))
                 proto, _t = self.last_hardware_protocol(info['unit'])
                 owner_known = (self.owner_flash_line(info['unit'], fl)
                                if proto is not None and proto < ownerclear.OWNER_PROTOCOL
-                               else self.owner_go_known(info['unit']))
+                               else self.owner_go_known(info['unit'])) + '\n  ' + \
+                    self.owner_role_line(role, first, info)
             if info['flash_sha']:
                 flashed[info['unit']] = (info['name'], info['flash_sha'])
             gate_line = ''
@@ -3684,10 +3804,18 @@ class Daemon:
             raise Refused('give plans: hardware plan files')
         out, infos, bad = [], [], 0
         flashed = {}                  # as go_request: an earlier plan here that flashes the unit
+        loaded = []
         for p in plans:
             try:
-                info = self.plan_info(p)
+                loaded.append((p, self.plan_info(p), None))
             except Refused as e:
+                loaded.append((p, None, e))
+        # owner-mods = clear-for-run's go scope over the plans as a go would take them (owner_chain)
+        hw = [i for _p, i, _e in loaded if i and not i['emulator']]
+        roles, chain_errors = self.owner_chain(hw)
+        roles = {id(hw[k]): r for k, r in roles.items()}
+        for p, info, e in loaded:
+            if e is not None:
                 out.append('refused: %s: %s' % (p, e))
                 bad += 1
                 continue
@@ -3703,11 +3831,16 @@ class Daemon:
                 gate += ['no run from start %s yet (batch gate runs it)' % m for m in missing]
                 if info.get('owner_clear'):
                     owner_why = self.owner_clear_gate(info, ep, flashed.get(info['unit']))
+                    role, first = roles.get(id(info), ('clears', info))
+                    bad_role = self.owner_role_gate(info, ep, role, first) if ep else None
+                    if bad_role:
+                        owner_why.append(bad_role)
                     gate += owner_why
                     if owner_why:
                         bad += 1
                     out_owner = '  owner-mods = clear-for-run: ' + self.owner_go_known(info['unit']) + \
-                        '; run start asks INFO (protocol 3) and READ .store.new/.units.new before any write'
+                        '; run start asks INFO (protocol 3) and READ .store.new/.units.new before any write\n  ' + \
+                        self.owner_role_line(role, first, info)
                 else:
                     out_owner = None
                 if info['flash_sha']:
@@ -3724,6 +3857,9 @@ class Daemon:
                 out.append('  ' + self.din_go_line(info['unit']))
         for e in plancheck.shared_refs(infos):
             out.append('refused: ' + e)
+            bad += 1
+        for e in chain_errors:
+            out.append('refused: owner-mods = clear-for-run: ' + e)
             bad += 1
         return ['%s: %d plan(s) checked, %d refused' % ('ok' if not bad else 'refused', len(plans), bad)] + out
 
@@ -5420,10 +5556,26 @@ class Daemon:
                     if not ok:
                         return 1, 'fail mods-active restore: %s\n' % l
                     said.append('ok mods-active restore: ' + l)
-                    ok, more = self.owner_restore(s, unit, tgt, log)   # owner-mods = clear-for-run: theirs too
+                    if ownerclear.pending(self.owner_state(s, unit, tgt)):
+                        said.append('the owner store stays cleared for the go (owner-mods put-back or release '
+                                    'puts it back)')
+                elif step['op'] == 'owner-mods':
+                    # go scope: the go's last owner-mods = clear-for-run plan of the unit ends here. The ~T
+                    # active goes back first (its saved copy is the cleared store's), so the put-back's
+                    # active order and read back see only the owner's lines; ownerclear.restore switches
+                    # any ~T entry still on off and verify leaves ~T names out; release deletes them
+                    if not ownerclear.pending(self.owner_state(s, unit, tgt)):
+                        return 1, ('fail owner-mods put-back: no owner store of this session is cleared on the %s '
+                                   '(no clear-for-run record pending)\n' % unit)
+                    ok, l = self.mods_restore(s, unit, tgt, log)
                     if not ok:
-                        return 1, '\n'.join(said + ['fail mods-active restore: ' + more[0]]) + '\n'
-                    said += more[:1]
+                        return 1, 'fail owner-mods put-back: the ~T /mods/active first: %s\n' % l
+                    said.append('ok ~T /mods/active first: ' + l)
+                    ok, more = self.owner_restore(s, unit, tgt, log)
+                    if not ok:
+                        return 1, '\n'.join(said + ['fail owner-mods put-back: ' + more[0]] + more[1:]) + '\n'
+                    said.append('ok owner-mods put-back: ' + more[0])
+                    said += more[1:]
                 elif step['op'] == 'mods-active':
                     if (unit, tgt) not in s.mods_saved:     # E2b: saved first, written back before release
                         rc, out = self.modsgate(s, unit, tgt, log, 'ls')
@@ -5805,6 +5957,9 @@ class Daemon:
             if not ep:
                 raise Refused('no passing emulator run of these steps, refs and OS file: run_plan '
                               'target emulator first')
+            if info.get('owner_clear'):     # go scope: the clear stage checks the store against the pass
+                info['owner_role'] = ep.get('owner_start') or 'cleared'
+                info['go'] = a.get('approval')
             left = s.os_left.get(unit)
             if info['os_sha'] and left and (len(left) < 3 or left[2] != info['os_sha']):
                 raise Refused('this plan runs on %s (os =), and this session left %s on %s: stop and check '
@@ -5987,7 +6142,10 @@ class Daemon:
                 self.record_pass(info['key'], dict({'plan': info['path'], 'run_dir': run_dir, 'unit': unit,
                                                     'start': began, 'os': booted,
                                                     'after': [h['what'] for h in before]},
-                                                   **({'owner_protocol': s.owner_seen.get((unit, 'emulator'))}
+                                                   **({'owner_protocol': s.owner_seen.get((unit, 'emulator')),
+                                                       'owner_start': (s.owner_run.get((unit, 'emulator')) or {}).get('start'),
+                                                       'owner_cleared_by': (s.owner_run.get((unit, 'emulator')) or {}).get('cleared_by'),
+                                                       'owner_put_back': bool(info.get('owner_putback'))}
                                                       if info.get('owner_clear') else {}),
                                                    **({'run_dirs': run_dirs} if cycles or info['replugs'] else {}),
                                                    **({'power_cycles': len(cycles)} if cycles else {}),
@@ -6007,21 +6165,15 @@ class Daemon:
             plain = done
 
             def done(job, rc, out):
-                # the owner store goes back: in the emulator after every run (its gate covers the restore
-                # too, and a failed restore fails the pass), on the unit when the run failed (else at release)
-                if tgt == 'emulator':
-                    ok, lines = self.owner_restore_logged(s, unit, tgt)
-                    plain(job, rc if ok else (rc or 1), out + ''.join(
-                        ('ok ' if ok else 'fail ') + l + '\n' for l in lines[:1]))
-                    job.lines += lines[:1]
-                    if not ok:
-                        job.state = 'fail'
-                    return
+                # go scope (decided 2026-12-20): no put-back at a plan's end, in the emulator or on the unit,
+                # passed or failed; the go's owner-mods put-back step or release puts the store back
                 plain(job, rc, out)
-                if job.state == 'fail':
-                    ok, lines = self.owner_restore_logged(s, unit, tgt)
-                    job.lines += (lines[:1] if ok else lines[:1] + [
-                        'the owner store is NOT back: the claim stays; release tries again from the same manifest'])
+                rec = ownerclear.pending(self.owner_state(s, unit, tgt))
+                if rec:
+                    job.lines.append('the owner store stays cleared for the go (by %s, backup %s): %s' % (
+                        rec.get('plan') or '?', os.path.dirname(rec.get('manifest') or '?'),
+                        'release puts it back' if tgt == 'hardware' else
+                        'the chain\'s next owner-mods plan on this emulator finds it so'))
 
         return started + self.start(job, cmd, ANALOGHEALTH, done, port)
 
