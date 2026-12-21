@@ -12,8 +12,10 @@ Types: "screen differs", "flash", "unit silent or slower than the wait",
 Flash outcomes: "nothing committed", "sent, restart not confirmed", "never restarted",
 "other OS than expected", and "not known" when the messages do not settle it.
 
-sent: "yes", "no" or "not known", for the failing operation only (the step, key, write or
-flash that failed), counting only what can change the unit: keys, turns, writes, flash data.
+sent: "yes", "no" or "not known", for the failing call only (the one key action, send, write
+or flash that failed), counting only what can change the unit: keys, turns, writes, flash
+data. Earlier calls in the same plan section may have reached the unit either way, so "no"
+never means the section can simply run again.
 "no" needs proof in the messages (the flasher's opening ping went unanswered, every Windows
 send try reported "nothing sent", the port was never found, the run was refused before it
 started). Without that proof the answer is "not known", never "no".
@@ -84,7 +86,7 @@ _FAIL_LINE = re.compile(
     r"|FAIL: .*"
     r"|Command '.*' timed out after .*"
     r"|elklock: .*"
-    r"|[A-Za-z_][\w.]*(?:Error|Exception|Refused): .*)$")
+    r"|[A-Za-z_][\w.]*(?:Error|Exception|Refused|Expired): .*)$")
 _FLASH_OK = re.compile(r"^ok: back after \d+ s: (?P<name>.+?), OS (?P<os>\S+)\s*$")
 _FLASH_CMD = re.compile(r"-m elkflash upgrade\b")
 
@@ -96,7 +98,7 @@ def _lines(text: str) -> list[str]:
 def _split_section(rest: str) -> tuple[str | None, str]:
     """'NAME: Message' -> (NAME, Message). The section name may itself hold ': ' (rare);
     the message starts at the first known error word, else at the first ': '."""
-    m = re.search(r": ((?:[A-Za-z_][\w.]*(?:Error|Exception|Refused)|flash failed|flash came back"
+    m = re.search(r": ((?:[A-Za-z_][\w.]*(?:Error|Exception|Refused|Expired)|flash failed|flash came back"
                   r"|a hardware flash|failed \(exit)\b.*)$", rest)
     if m:
         return rest[:m.start()], m.group(1)
@@ -148,7 +150,9 @@ def _flash_from_log(flash_log: str) -> tuple[str, str] | None:
         return NOT_CONFIRMED, YES
     progress = re.findall(r"(\d+)/(\d+) bytes", t)
     if progress and progress[-1][0] == progress[-1][1]:
-        return NOT_CONFIRMED, YES             # every byte went out; no summary, no restart seen
+        # Every byte went out but no summary followed: the last chunk's reply or the commit
+        # (OsUpgradeEnd) went unanswered, so whether the unit took the file is not known.
+        return NOT_KNOWN, YES
     if progress or re.search(r"^-> seq \d+ cmd 0x5[01]\b", t, re.M):
         return NOTHING_COMMITTED, YES         # upgrade data went out, the unit never took it all
     if re.search(r"no reply to command 0x01 \(seq 1\)", t) and "cmd 0x50" not in t:
@@ -197,6 +201,8 @@ def _flash(msg: str, text: str, expected_os: str | None, flash_log: str | None):
 
 
 def _flash_actor(outcome: str, sent: str) -> str:
+    """Choice 4 of the plan: only a flash that sent nothing is tried again, and only one whose
+    data all went in waits and reads the OS again; the rest end the run for the owner."""
     if outcome == NOTHING_COMMITTED:
         return ELKBENCH if sent == NO else OWNER     # choice 4: one more try only if nothing sent
     if outcome == NOT_CONFIRMED:
@@ -293,6 +299,8 @@ def classify(text: str, *, kind: str | None = None, expected_os: str | None = No
                  r"|not listed again within|\.status not read", msg):
         sent = YES if "after the keys" in msg else NOT_KNOWN
         return out(SILENT, ELKBENCH, sent, "the unit did not answer within the wait")
+    if re.search(r"TimeoutExpired: Command .* timed out after", msg):
+        return out(SILENT, ELKBENCH, reason="a command to the unit did not finish within its time")
     if re.search(r"expected one .* MIDI port pair", msg):
         return out(SILENT, ELKBENCH, NO, "the unit's port is not on USB; nothing could be sent")
 
