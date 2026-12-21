@@ -196,5 +196,75 @@ class UndrivenRelease(Base):
         self.assertEqual(self.calls, ['rytm'])
 
 
+class ReadSteps(Base):
+    """The steps tool runs the read-only steps too, in the order given; every write stays refused."""
+
+    def setUp(self):
+        Base.setUp(self)
+        self.order = []
+        self.fail = None                      # a step group device_do fails
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
+        self.d.check_connected = lambda unit, target: None
+
+        def device_do(s, unit, tgt, steps, timeout=180, need='steps'):
+            self.order.append(steps)
+            return steps != self.fail, 'done %s' % steps, 'folder'
+        self.d.device_do = device_do
+        self.d.t_data = lambda s, a: self.order.append('data %s %s' % (a['op'], a['path'])) or [
+            'ok: 1 line(s) for %s:' % a['path'], '  ~T X  id 121']
+        folder = os.path.join(tb.TMP, 'read-steps')
+        os.makedirs(folder, exist_ok=True)
+        os.environ['FAKE_MODS'] = os.path.join(folder, 'mods.json')
+        os.environ['FAKE_TELOS'] = os.path.join(folder, 'telos.json')
+        self.addCleanup(os.environ.pop, 'FAKE_TELOS', None)
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump({}, fh)
+        with open(os.environ['FAKE_TELOS'], 'w') as fh:
+            json.dump(dict(protocol=2, entries={'~T a.elemod': {'on': 1, 'data': '00'}},
+                           files={'.status': 'drive-loader 0.21\nboot: 1 mods\ndl256-001 loaded 0 0\n'}), fh)
+
+    def steps(self, text, target='emulator', unit='rytm'):
+        return self.d.t_steps(self.s, {'unit': unit, 'target': target, 'steps': text})
+
+    def telos_calls(self):
+        with open(os.environ['FAKE_TELOS']) as fh:
+            return [c[0] for c in json.load(fh).get('calls', [])]
+
+    def test_reads_run_in_order(self):
+        out = self.steps('tap NO; version\ndata ls /projects\ntelos info protocol=2\ntelos list has="~T a.elemod"\n'
+                         'expect-status "boot: 1 mods"\nexpect-mods 1 loaded dl256-001\nshot a.png')
+        self.assertTrue(out[0].startswith('ok: 8 step(s), 6 read(s)'), out)
+        self.assertEqual(self.order, ['tap NO; ping', 'data ls /projects', 'shot a.png'])
+        self.assertEqual(set(self.telos_calls()), {'info', 'list', 'read'})
+
+    def test_writes_stay_refused_and_send_nothing(self):
+        for bad in ('telos put x.elemod', 'telos set "~T a.elemod" off', 'telos delete "~T a.elemod"',
+                    'telos restart', 'telos format', 'telos store-send x', 'mods-put "~T B" a.elemod',
+                    'mods-active none', 'mods-active restore', 'mods-remove "~T B"', 'mods-plant-armed',
+                    'owner-mods put-back', 'data clear /projects/121', 'data put /projects/121 x.bin',
+                    'data roundtrip /projects/121', 'data ls'):
+            with self.assertRaisesRegex(daemon.Refused, 'is not allowed here', msg=bad):
+                self.steps('telos info; tap NO; ' + bad)
+        self.assertEqual((self.order, self.telos_calls()), ([], []))
+
+    def test_a_failure_ends_the_call(self):
+        out = self.steps('expect-status "no such line"\ntap YES')
+        self.assertTrue(out[0].startswith('fail: expect-status'), out)
+        self.assertEqual(self.order, [])
+        self.fail = 'tap NO'
+        out = self.steps('tap NO\ndata ls /projects')
+        self.assertTrue(out[0].startswith('fail: a step before `data ls /projects` failed'), out)
+        self.assertEqual(self.order, ['tap NO'])
+
+    def test_the_unit_needs_the_claim(self):
+        with self.assertRaisesRegex(daemon.Refused, 'claim rytm first'):
+            self.steps('telos info', target='hardware')
+        self.assertEqual(self.telos_calls(), [])
+
+    def test_no_loader_on_the_digitone(self):
+        with self.assertRaisesRegex(daemon.Refused, 'run on the Rytm and the A4'):
+            self.steps('telos list', unit='digitone')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

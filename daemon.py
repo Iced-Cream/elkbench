@@ -359,6 +359,26 @@ STEP_OPS = {'tap', 'hold', 'release', 'keys', 'turn', 'shot', 'cc', 'nrpn', 'not
 
 
 SHORT_SEND_OPS = ('cc', 'nrpn', 'note', 'bend', 'at', 'pc')     # analogrun's short-message steps
+# reads the steps tool runs besides analogrun's own steps (each read-only on the unit): `version` is
+# analogrun's ping (product and OS), `data ls PATH` the data tool's ls, the rest Drive Loader steps
+# (modsteps) run through modsgate as in a plan. Every other mods, telos or data step stays refused.
+READ_TELOS = ('info', 'list')
+READ_MODS_OPS = ('expect-mods', 'expect-status', 'expect-mods-file')
+READ_STEPS = ('version', 'data ls PATH', 'telos info', 'telos list') + READ_MODS_OPS
+
+
+def read_step(w):
+    """A steps line's words -> 'version', 'data' or 'mods' when it is one of READ_STEPS, else None."""
+    op = w[0].lower() if w else ''
+    if op == 'version' and len(w) == 1:
+        return 'version'
+    if op == 'data' and len(w) == 3 and w[1].lower() == 'ls':
+        return 'data'
+    if op == 'telos' and len(w) > 1 and w[1].lower() in READ_TELOS:
+        return 'mods'
+    if op in READ_MODS_OPS:
+        return 'mods'
+    return None
 
 
 def din_steps(lines):
@@ -7389,15 +7409,20 @@ class Daemon:
         if not parts:
             raise Refused('no steps')
         total = 0.0
-        for p in parts:
-            w = shlex.split(p, comments=True)
+        reads = []                        # (index, kind) of the READ_STEPS lines, run by elkbench itself
+        for i, p in enumerate(parts):
+            w = modsteps.words(p) if modsteps.is_mods_step(p) else shlex.split(p, comments=True)
             if not w:
                 continue
             op = w[0].lower()
+            kind = read_step(w)
+            if kind:
+                reads.append((i, kind))
+                continue
             allowed = STEP_OPS - no_steps(a.get('unit'))
             if op not in allowed:
-                raise Refused('step %r is not allowed here (allowed: %s; screens: expect_screen)'
-                              % (op, ', '.join(sorted(allowed))))
+                raise Refused('step %r is not allowed here (allowed: %s; reads: %s; screens: expect_screen)'
+                              % (op, ', '.join(sorted(allowed)), ', '.join(READ_STEPS)))
             why = plancheck.arg_error(w)
             if why:
                 raise Refused(why)
@@ -7420,6 +7445,8 @@ class Daemon:
             self.check_stats(a['unit'], digest, {shlex.split(p, comments=True)[0].lower()
                                                  for p in parts if shlex.split(p, comments=True)},
                              'the OS on this %s' % tgt)
+        if reads:
+            return self.steps_with_reads(s, a, tgt, parts, dict(reads))
         # a failure is typed from this call's part of the runner's steps.log (device_do notes where it
         # starts in CALL.steps_log) and its last line
         CALL.steps_log = None
@@ -7437,6 +7464,70 @@ class Daemon:
             typed = self.sort_steps_failure(getattr(CALL, 'steps_log', None), line)
             return ['fail: %s' % line] + ([typed] if typed else []) + ['folder: %s' % folder]
         return ['%s: %s' % ('ok' if ok else 'fail', line), 'folder: %s' % folder]
+
+    def steps_with_reads(self, s, a, tgt, parts, reads):
+        """A steps call holding READ_STEPS lines: the runs of analogrun steps between them go through
+        t_steps as before, each read runs here, in the order given; the first failure ends the call."""
+        unit = a.get('unit')
+        self.unit(unit)
+        for i, kind in reads.items():
+            if kind == 'mods':
+                if not UNITS[unit].get('mods'):
+                    raise Refused('%s: mods and telos reads run on the Rytm and the A4 (the Drive Loader)' % parts[i])
+                need(MODSGATE, 'modsgate', 'the +Drive /mods tool (modsgate.py)')
+                try:
+                    modsteps.parse(parts[i], s.folder(unit), unit)
+                except ValueError as e:
+                    raise Refused(str(e))
+            elif kind == 'version' and UNITS[unit].get('runner') == 'digirun' and 'ping' in no_steps(unit):
+                raise Refused('version is a ping, which this %s runner lacks' % unit)
+        out, group = [], []
+
+        def flush():
+            if group:
+                res = self.t_steps(s, dict(a, steps='; '.join(group)))
+                out.extend(res)
+                del group[:]
+                return res[0].startswith('ok')
+            return True
+        for i, p in enumerate(parts):
+            kind = reads.get(i)
+            if kind == 'version':
+                group.append('ping')      # the unit's product and OS, read by the runner
+                continue
+            if not kind:
+                group.append(p)
+                continue
+            if not flush():
+                return ['fail: a step before `%s` failed; it was not run' % p] + out
+            if kind == 'data':
+                res = self.t_data(s, dict(unit=unit, target=tgt, op='ls', path=shlex.split(p)[2]))
+                ok = res[0].startswith('ok')
+            else:
+                ok, res = self.read_mods_step(s, unit, tgt, p)
+            out += res
+            if not ok:
+                return ['fail: %s' % p] + out
+        if not flush():
+            return ['fail: the last steps failed'] + out
+        return ['ok: %d step(s), %d read(s) by elkbench' % (len(parts), len(reads))] + out
+
+    def read_mods_step(self, s, unit, tgt, line):
+        """One read-only Drive Loader step (telos info or list, expect-mods, expect-status,
+        expect-mods-file) through modsgate, as a plan runs it, under this session's claim or on its
+        emulator. -> (ok, lines)."""
+        if tgt == 'hardware':
+            self.check_hardware(s, [unit])
+            self.check_connected(unit, tgt)
+            port = self.busy_port(unit, tgt, 'steps: %s' % line[:40])
+        else:
+            port = self.busy_port('%s@%s' % (unit, self.emu_port(s, unit)), tgt, 'steps: %s' % line[:40])
+        try:
+            rc, text = self.mods_stage(s, unit, tgt, line, s.folder(unit))(0, '')
+        finally:
+            port.release()
+        lines = [l for l in text.splitlines() if l.strip()]
+        return not rc, ['%s %s' % ('ok' if not rc else 'fail', line)] + ['  ' + l for l in lines]
 
     def sort_steps_failure(self, where, line):
         """Type a failed steps call from its part of steps.log (where: (path, offset), or None) and its
@@ -8812,7 +8903,9 @@ TOOLS = [
               'analoghealth with short-capture; add realtime, realtime=noclock or rt=XX to keep real-time bytes F8-FF, '
               'analoghealth with realtime-capture), ping, save-project, save-kit...) on a unit or its emulator, any '
               'local write policy applied; up to 2 min. din: over the unit\'s DIN MIDI (Rytm, A4; Digitone/Digitakt with a digirun.py that has --din; '
-              'hardware: units.X.din in config).',
+              'hardware: units.X.din in config). Reads run too, in the order given: version (product and OS), '
+              'data ls PATH, and on the Rytm and A4 telos info, telos list, expect-mods, expect-status and '
+              'expect-mods-file, as in a plan; mods, telos and data steps that write are refused here.',
      S(unit=UNIT(), target=TARGET(), steps={'type': 'string', 'req': True})),
     ('shot', 'Screenshot into this session\'s evidence folder.',
      S(unit=UNIT(), target=TARGET(), name={'type': 'string', 'description': 'bare .png or .bin name'})),
