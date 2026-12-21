@@ -5136,6 +5136,91 @@ class InProcess(unittest.TestCase):
         self.assertTrue(out[0].startswith('ok: nothing to gate'), out)
         self.assertEqual(len(ran), n)
 
+    @needs_runner
+    def test_run_plan_records_a_staged_plans_pass_from_its_start(self, unit='rytm'):
+        """A plan with start = START and power-cycle (or mods) steps, which batches do not run:
+        run_plan with build builds that start on a fresh emulator, runs the plan's parts, and
+        records its pass as from the built-in start; a gate batch then runs only its start runs."""
+        self.with_starts(unit)
+        self.fake_power_off_emulator(unit)
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        self.d.guard_projects = lambda info, addr, cmd, folder: cmd
+        built = []
+        self.d.start_steps = lambda s, unit, v, addr, work, minutes: built.append(v['start'])
+        plan = os.path.join(PLANS, 'pc-homed.txt')
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write(read(self.sample('power-cycle.txt', unit)).replace(
+                'name = power cycle', 'name = pc homed\nstart = testslot').replace('out = runs', 'out = runs-pc-homed').replace(
+                'tap GLOBAL\nexpect-screen global-menu 2\ntap NO\n',
+                'tap GLOBAL\nsay contrast fresh, dirty, occupied, testslot-cleared: the menu differs\n'
+                'expect-screen global-menu 2\ntap NO\n', 1))
+        self.addCleanup(os.remove, plan)
+        info = self.d.plan_info(plan)
+        self.assertEqual(info['home'], 'testslot')
+        build = os.path.join(TMP, 'os', 'test-build.syx')
+        with self.assertRaisesRegex(daemon.Refused, 'builds that start on a fresh emulator first: give build'):
+            self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator'})
+        self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator', 'build': build})
+        job, cmd = self.started[-1]
+        self.assertEqual([c.__name__ for c in cmd], ['build start testslot', 'part 1 of the plan',
+                                                     'power cycle 1 (emulator: power-off save, cold boot)',
+                                                     'part 2 of the plan'])
+        self.assertEqual(cmd[0](0, '')[0], 0)
+        self.assertEqual(built, ['testslot'])
+        out = ''
+        for n in range(2):
+            d = os.path.join(TMP, 'pc-homed-run-%d' % n)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, 'summary.json'), 'w') as fh:
+                json.dump({'emulator': True, 'pass': True}, fh)
+            out += 'pc homed on the emulator: PASS (4 steps, 1 s) - %s\n' % d
+        self.done(job, 0, out)
+        self.assertEqual(job.state, 'pass', job.lines)
+        self.assertIn('recorded as the emulator pass for this plan', job.lines)
+        ep = self.d.find_pass(info['key'])
+        self.assertEqual((ep['start'], ep['power_cycles']), ('built-in start testslot', 1))
+        # the gate batch no longer refuses it: it runs only its start runs, and names run_plan for its own pass
+        saved = daemon.ANALOG_EMU, daemon.ELKFLASH
+        daemon.ANALOG_EMU = daemon.ELKFLASH = TMP
+        self.addCleanup(lambda: setattr(daemon, 'ANALOG_EMU', saved[0]) or setattr(daemon, 'ELKFLASH', saved[1]))
+        self.d.emu_has_snapshots = lambda unit: False
+        self.d.batch_emulator = lambda unit, build, work, minutes, snapshot=None, din=False, **kw: (
+            None, 'tcp:127.0.0.1:7005', None, None)
+        self.d.saved_projects = lambda addr, folder: {121: ('~T A', 'a')}
+        twins = []
+
+        def run(cmd, **kw):
+            twin = read(cmd[-1])
+            o = re.search(r'^out = (.+)$', twin, re.M).group(1)
+            os.makedirs(o, exist_ok=True)
+            if 'start ' in twin.splitlines()[0]:
+                with open(os.path.join(o, 'summary.json'), 'w') as fh:
+                    json.dump({'emulator': True, 'pass': True}, fh)
+                return subprocess.CompletedProcess(cmd, 0, 'x on the emulator: PASS (1 steps, 1 s) - %s\n' % o, '')
+            twins.append(twin)
+            d = os.path.join(o, 'run-%d' % len(twins))
+            os.makedirs(d)
+            with open(os.path.join(d, 'summary.json'), 'w') as fh:
+                json.dump({'emulator': True, 'pass': False,
+                           'steps': [{'step': 'start', 'result': 'FAIL', 'detail': 'differs'}]}, fh)
+            return subprocess.CompletedProcess(cmd, 1, 'x on the emulator: FAIL (3 steps, 1 s) - %s\n' % d, '')
+        import types
+        daemon.subprocess = types.SimpleNamespace(**dict(vars(subprocess), run=run))
+        self.addCleanup(setattr, daemon, 'subprocess', subprocess)
+        out = self.d.t_batch(self.s, {'gate': True, 'plans': [plan], 'build': build})
+        text = '\n'.join(out)
+        self.assertIn('its own pass from start testslot comes from run_plan target emulator with build', text)
+        res = self.d.t_status(self.s, {'run_id': out[0].split('run_id ')[1].split()[0], 'wait_s': 30})
+        self.assertTrue(res[0].startswith('done: '), res)
+        self.assertIn('0 of 0 plan(s) passed and recorded as their emulator pass; 4 of 4 start run(s)', '\n'.join(res))
+        self.assertEqual(len(twins), 4)                        # no own run: run_plan recorded it
+        for t in twins:
+            self.assertNotIn('power-cycle', t)
+        info = self.d.plan_info(plan)
+        self.assertEqual(self.d.find_pass(info['key'])['start'], 'built-in start testslot')
+        _, body = self.d.go_request(self.s, {'plans': [plan]})
+        self.assertIn('(from built-in start testslot)', body)
+
     def test_a_flash_plan_needs_no_built_in_starts(self):
         """A plan that flashes boots the OS before its flash, often stock with no remote keys: the
         built-in starts cannot be built there, and the flash is gated as a transition."""

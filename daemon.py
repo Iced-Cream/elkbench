@@ -6019,6 +6019,14 @@ class Daemon:
                       or info.get('owner_clear'))
         st, want = (a.get('start') or '').strip().lower() or None, None
         snap = None                         # the setup snapshot an emulator run resumes or saves
+        # A plan with start = START and power-cycle, replug, usb-audio or mods steps: batches do not
+        # run those steps, so its own pass comes from here. With build, a fresh emulator builds its
+        # start first (as a gate batch would), then the plan runs in its parts, and the pass is
+        # recorded as from that built-in start. The gate batch runs only its start runs.
+        own = info.get('home') if staged and tgt == 'emulator' and not st and not info['emulator'] else None
+        if own and not a.get('build'):
+            raise Refused('%s has start = %s: its own run builds that start on a fresh emulator first: give build'
+                          % (info['name'], own))
         if st:
             # A start run outside a gate batch (proposal A): batches do not run power-cycle or mods
             # steps, so a plan with them gets its start runs here. With build, a fresh emulator
@@ -6097,7 +6105,7 @@ class Daemon:
                                   '(tools.analog_emu needs a build with the power-off save)' % UNITS[unit]['emu_exe'])
             if info['din'] and not self.emu_has_din(unit):
                 raise Refused(self.no_emu_din(unit))
-            snap = None if st else self.setup_snapshot(s, info, a)
+            snap = None if st or own else self.setup_snapshot(s, info, a)
             if a.get('build'):              # a fresh emulator: no /mods/active saved on it yet
                 s.mods_saved.pop((unit, 'emulator'), None)
                 try:                        # nor an owner store cleared on it
@@ -6107,7 +6115,7 @@ class Daemon:
             addr, started = self.emu_ready(s, unit, a.get('build'), snap and snap['live'], bool(cycles),
                                            bool(info['usb_audio']))
             if a.get('build'):
-                (self.emulators.get((s.sid, unit)) or {})['from_start'] = st
+                (self.emulators.get((s.sid, unit)) or {})['from_start'] = st or own
             if snap and snap.get('digi'):           # digiemu says at its start whether it had it stored
                 snap['have'] = bool((self.emulators.get((s.sid, unit)) or {}).get('resumed'))
             booted = (self.emulators.get((s.sid, unit)) or {}).get('sha')
@@ -6133,13 +6141,13 @@ class Daemon:
             if guards_projects(unit):
                 cmd = self.guard_projects(info, (lambda: self.emu_port(s, unit)) if staged else addr, cmd, os.path.join(
                     s.folder(unit), 'projects-%s' % time.strftime('%H%M%S')))
-            if st and a.get('build') and unit_starts(unit).get(st):
+            if (st or own) and a.get('build') and unit_starts(unit).get(st or own):
                 # the start first, on this fresh emulator (outside the project guard: building a
                 # start writes projects, as a gate batch's start does before its run)
-                cmd = [self.start_stage(s, unit, st, job)] + (
+                cmd = [self.start_stage(s, unit, st or own, job)] + (
                     list(cmd) if cmd and (isinstance(cmd[0], (list, tuple)) or callable(cmd[0])) else [cmd])
-            if st:
-                began = 'built-in start %s' % st if unit_starts(unit).get(st) else 'a fresh emulator'
+            if st or own:
+                began = 'built-in start %s' % (st or own) if unit_starts(unit).get(st or own) else 'a fresh emulator'
         record = not info['emulator'] or info['settings'].get('record-refs', 'no') != 'yes'
         record = record and not a.get('record_refs')
         tainted = [h['what'] for h in before if h['taints']] if tgt == 'emulator' else []
@@ -6225,12 +6233,15 @@ class Daemon:
                                      'the emulator ran steps outside any gated plan'))
                 # as a start run, it went as expected: the job passes when the start run is recorded
                 job.state = 'pass' if ok_st else 'fail'
-            elif ok and record and (self.emulators.get((s.sid, unit)) or {}).get('from_start'):
+            elif ok and record and own and began != 'built-in start %s' % own:
+                job.lines.append('not recorded as the emulator pass: built-in start %s is not set up on this PC'
+                                 % own)
+            elif ok and record and not own and (self.emulators.get((s.sid, unit)) or {}).get('from_start'):
                 fs = self.emulators[(s.sid, unit)]['from_start']
                 job.lines.append('not recorded as the emulator pass: this emulator was built from start %s; '
                                  'give start = %s to record this plan\'s run from it, or build for a plain pass'
                                  % (fs, fs))
-            elif ok and record and info.get('home'):
+            elif ok and record and info.get('home') and not own:
                 job.lines.append('not recorded as the emulator pass: the plan starts from built-in start %s '
                                  '(start = %s), which a gate batch builds; run it with batch gate true'
                                  % (info['home'], info['home']))
@@ -7015,10 +7026,10 @@ class Daemon:
                 want, have = starts_needed(v['info']), unit_starts(u_)
                 if v['info']['stages']:
                     name = v['info']['name']
-                    if home:
-                        raise Refused('%s has power-cycle, replug-usb or mods steps and start = %s: its own pass needs a gate '
-                                      'batch, and batches do not run those yet' % (name, home))
-                    before = set()           # the sections wholly before the first power cycle or mods step
+                    if home:             # its own pass: run_plan builds the start, then runs its parts
+                        notes.append('%s: its own pass from start %s comes from run_plan target emulator with build '
+                                     '(it builds the start on a fresh emulator first)' % (name, home))
+                    before = set()          # the sections wholly before the first power cycle or mods step
                     for n, ls in v['info']['steps']:
                         if any(is_stage_step(l) for l in ls):
                             break
