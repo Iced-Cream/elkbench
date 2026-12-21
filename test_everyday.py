@@ -60,5 +60,82 @@ class GoRequestWording(unittest.TestCase):
         self.assertIn('linked file', joined(read('launcher.py')))
 
 
+class Base(unittest.TestCase):
+    """test_elkbench's InProcess set-up, without its tests."""
+    setUp = tb.InProcess.setUp
+    tearDown = tb.InProcess.tearDown
+    fake_power_off_emulator = tb.InProcess.fake_power_off_emulator
+
+    def claim(self, unit='rytm', via_tool=False):
+        if via_tool:
+            return self.d.t_claim(self.s, {'unit': unit, 'purpose': 'elkbench test'})
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', unit, '--for', 'elkbench test'],
+                       env=self.s.env(), capture_output=True)
+
+
+class EmulatorTool(Base):
+    BUILD = os.path.join(tb.TMP, 'os', 'test-build.syx')
+
+    def test_stop_with_nothing_running_succeeds(self):
+        self.fake_power_off_emulator('rytm')
+        out = self.d.t_emulator(self.s, {'action': 'stop', 'unit': 'rytm'})
+        self.assertEqual(out[0], 'ok: no rytm emulator of yours was running; nothing to stop')
+        self.d.t_emulator(self.s, {'action': 'start', 'unit': 'rytm', 'build': self.BUILD})
+        self.assertEqual(self.d.t_emulator(self.s, {'action': 'stop', 'unit': 'rytm'}),
+                         ['ok: stopped your rytm emulator'])
+        out = self.d.t_emulator(self.s, {'action': 'stop', 'unit': 'rytm'})     # twice: still fine
+        self.assertTrue(out[0].startswith('ok: no rytm emulator'), out)
+
+    def test_replace_stops_your_own_first(self):
+        self.fake_power_off_emulator('rytm')
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        start = lambda **k: self.d.t_emulator(self.s, dict(k, action='start', unit='rytm', build=self.BUILD))
+        start()
+        first = self.d.emulators[(self.s.sid, 'rytm')]
+        with self.assertRaisesRegex(daemon.Refused, 'already runs a rytm emulator .* replace true'):
+            start()                                           # without replace: refused, as before
+        self.assertIsNone(first['proc'].poll())
+        out = start(replace=True)
+        self.assertTrue(out[0].startswith('ok: rytm emulator running headless'), out)   # emu_ready reads [0]
+        self.assertTrue(any(l.startswith('replaced: your rytm emulator on %s' % first['address']) for l in out), out)
+        self.assertIsNotNone(first['proc'].poll())            # the old one is gone
+        second = self.d.emulators[(self.s.sid, 'rytm')]
+        self.assertIsNot(second, first)
+        self.assertIsNone(second['proc'].poll())
+
+    def test_replace_refused_while_a_run_uses_it(self):
+        self.fake_power_off_emulator('rytm')
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        self.d.t_emulator(self.s, {'action': 'start', 'unit': 'rytm', 'build': self.BUILD})
+        e = self.d.emulators[(self.s.sid, 'rytm')]
+        job = daemon.Job(self.s, 'plan', 'rytm', 'emulator', 'plan x')
+        self.d.jobs[job.id] = job
+        try:
+            with self.assertRaisesRegex(daemon.Refused, 'replace: a run of yours goes on'):
+                self.d.t_emulator(self.s, {'action': 'start', 'unit': 'rytm', 'build': self.BUILD, 'replace': True})
+            self.assertIsNone(e['proc'].poll())               # left running
+        finally:
+            job.state = 'pass'
+        port = self.d.busy_port('rytm@%s' % e['address'], 'emulator', 'steps')
+        try:
+            with self.assertRaisesRegex(daemon.Refused, 'replace: a call of yours is using'):
+                self.d.t_emulator(self.s, {'action': 'start', 'unit': 'rytm', 'build': self.BUILD, 'replace': True})
+        finally:
+            port.release()
+
+    def test_replace_never_touches_another_sessions_emulator(self):
+        self.fake_power_off_emulator('rytm')
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        other = daemon.Session('test-other-session', os.getpid(), tb.TMP)
+        self.d.t_emulator(other, {'action': 'start', 'unit': 'rytm', 'build': self.BUILD})
+        theirs = self.d.emulators[(other.sid, 'rytm')]
+        out = self.d.t_emulator(self.s, {'action': 'start', 'unit': 'rytm', 'build': self.BUILD, 'replace': True})
+        self.assertFalse(any(l.startswith('replaced') for l in out), out)   # none of ours ran: nothing replaced
+        self.assertIsNone(theirs['proc'].poll())
+        self.assertEqual(self.d.t_emulator(self.s, {'action': 'stop', 'unit': 'rytm'}),
+                         ['ok: stopped your rytm emulator'])
+        self.assertIsNone(theirs['proc'].poll())
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

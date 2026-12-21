@@ -4565,14 +4565,22 @@ class Daemon:
         mine = self.emulators.get((s.sid, a['unit']))
         if act == 'stop':
             if not mine or mine['proc'].poll() is not None:
-                raise Refused('this session has no %s emulator running' % a['unit'])
+                # stopped already, or never started: what stop is for is true (36 calls were refused so)
+                return ['ok: no %s emulator of yours was running; nothing to stop' % a['unit']]
             self.stop_emulator(mine)
             return ['ok: stopped your %s emulator' % a['unit']]
         if act != 'start':
             raise Refused("action is 'start', 'stop' or 'status'")
+        replaced = []
         if mine and mine['proc'].poll() is None:
-            raise Refused('this session already runs a %s emulator on %s; stop it first'
-                          % (a['unit'], mine['address']))
+            if not truth(a.get('replace') or False, 'replace'):
+                raise Refused('this session already runs a %s emulator on %s; stop it first, or start with '
+                              'replace true' % (a['unit'], mine['address']))
+            # only this session's own emulator of the unit: never one of another session or started by hand
+            self.emu_in_use(s, a['unit'], 'replace')
+            self.stop_emulator(mine)
+            replaced = ['replaced: your %s emulator on %s (%s) was stopped first' % (
+                a['unit'], mine['address'], mine['build'])]
         minutes = min(max(int(a.get('minutes') or 60), 1), 240)
         timing = emu_timing(a['unit'], a, a.get('_plan'))
         # power_off: started with --power-off, so that a later plan with power-cycle steps runs on
@@ -4586,7 +4594,7 @@ class Daemon:
         if u.get('emulator') == 'digiemu':           # snapshot: a setup snapshot's key
             if power_off and not self.digiemu_has_power_off():
                 raise Refused('power_off needs a digiemu whose tools/usbrun.py has --power-off')
-            return self.digiemu_start(s, a['unit'], a.get('build'), minutes, snapshot, power_off)
+            return self.digiemu_start(s, a['unit'], a.get('build'), minutes, snapshot, power_off) + replaced
         exe =os.path.join(need(ANALOG_EMU, 'analog_emu', 'the analog-emu emulators'), u['emu_exe'])
         work =os.path.join(STATE, 'emulators', '%s-%s' % (a['unit'], s.sid[:8]))
         os.makedirs(work, exist_ok=True)
@@ -4681,7 +4689,20 @@ class Daemon:
                 ['%s; CPU gate %s' % (timing_label(timing), 'on (run_plan)' if timing['gate'] else 'off')]
                 if timing else []) + (
                 [] if keep else ['its first boot shows two prompts (missing calibration): answer NO twice, '
-                                 'as the plans do'])
+                                 'as the plans do']) + replaced
+
+    def emu_in_use(self, s, unit, what):
+        """Refused while a run of this session goes on on its `unit` emulator (a plan, flash or steps call
+        holding its port): `what` (replace) would cut it short."""
+        going = [j for j in self.running() if j.sess is s and j.unit == unit and j.target == 'emulator']
+        if going:
+            raise Refused('%s: a run of yours goes on on this %s emulator (%s); let it end first' % (
+                what, unit, ', '.join('%s %s' % (j.id, j.desc) for j in going)))
+        e = self.emulators.get((s.sid, unit)) or {}
+        lk = self.port_lock('%s@%s' % (unit, e.get('address')), 'emulator')
+        if lk.locked():
+            raise Refused('%s: a call of yours is using this %s emulator (%s); try again when it ends' % (
+                what, unit, lk.holder or 'a short call'))
 
     def stop_emulator(self, e):
         if e.get('wsl_tag'):              # stop it inside WSL first, so it cleans up its work folder
@@ -8667,8 +8688,12 @@ TOOLS = [
      S(unit=UNIT(), message_id={'type': 'string', 'description': 'the id or link of their "finished" reply'})),
     ('emulator', 'Start, stop or list the emulators (analog-emu for the Rytm / A4, digiemu for the '
                  'Digitone / Digitakt), always headless with their USB MIDI ports, on a fresh card copy; they end by '
-                 'themselves. Start one before any target emulator call; one per unit.',
+                 'themselves. Start one before any target emulator call; one per unit. stop succeeds when '
+                 'none of yours runs.',
      S(action={'type': 'string', 'enum': ['start', 'stop', 'status'], 'req': True},
+       replace={'type': 'boolean', 'description': 'start: stop your own emulator of this unit first if one runs '
+                                                  '(refused while a run of yours uses it); without it, start '
+                                                  'refuses while one runs'},
        unit={'type': 'string', 'enum': emulated_units()},
        build={'type': 'string', 'description': 'the OS .syx to boot (start); leave out with keep_flash'},
        minutes={'type': 'integer', 'description': 'how long it runs, 1-240 (default 60)'},
