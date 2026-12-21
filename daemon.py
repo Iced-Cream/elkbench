@@ -6657,7 +6657,8 @@ class Daemon:
         tainted = [h['what'] for h in before if h['taints']] if tgt == 'emulator' else []
         # a failure is typed from the job log and, for a plan's flash, the flasher log in its run folder
         job.failure_ctx = {'kind': None, 'flash_log': None,
-                           'expected_os': flash_expected_os(info['flash']) if info['flash'] else None}
+                           'expected_os': (info['settings'].get('flash-os') or flash_expected_os(info['flash']))
+                           if info['flash'] else None}
         fresh_card = tgt == 'emulator' and bool((self.emulators.get((s.sid, unit)) or {}).get('card_clean'))
 
         def done(job, rc, out):
@@ -6668,8 +6669,8 @@ class Daemon:
             run_dir = run_dirs[-1] if run_dirs else None
             summs = [read_json(os.path.join(d, 'summary.json'), {}) for d in run_dirs]
             summ = summs[-1] if summs else {}
-            # the part that ran the plan's flash: its run folder holds the flasher's log
-            fpart = next((i for i, x in enumerate(summs)
+            # the (last) part that ran the plan's flash: its run folder holds the flasher's log
+            fpart = next((i for i, x in reversed(list(enumerate(summs)))
                           if any(st.get('step') == 'flash' for st in x.get('steps') or [])), None)
             if fpart is not None:
                 job.failure_ctx['flash_log'] = lambda: read_from(os.path.join(run_dirs[fpart], 'elkflash.log'))

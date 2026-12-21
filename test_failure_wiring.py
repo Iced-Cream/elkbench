@@ -215,6 +215,8 @@ class Flash(Base):
         self.assertEqual(other.os_left['rytm'], left)
         # typed with the flasher's log from the run folder
         self.assertEqual((job.failure['type'], job.failure['flash_outcome']), ('flash', 'nothing committed'))
+        # the plan's expected OS: flash-os when it gives one, else the image's own (as testplan does)
+        self.assertEqual(job.failure_ctx['expected_os'], daemon.flash_expected_os(img))
 
     def test_a_flash_that_never_started_leaves_the_record(self):
         _, left = self.hardware_plan_flash(
@@ -308,6 +310,23 @@ class Code(unittest.TestCase):
     def test_testplan_finds_failtypes(self):
         env = daemon.Session('test-session-fw4', os.getpid(), tb.TMP).env()
         self.assertTrue(os.path.isfile(env['ELKBENCH_FAILTYPES']))
+
+    @tb.needs_runner
+    def test_testplan_types_with_the_real_failtypes(self):
+        """analoghealth's testplan, run with a session's environment, writes this failtypes' record."""
+        env = daemon.Session('test-session-fw5', os.getpid(), tb.TMP).env()
+        script = ('import json, os, sys\nsys.path.insert(0, %r)\nimport testplan\n'
+                  'p = os.path.join(%r, "fw-real.txt")\n'
+                  'open(p, "w").write("name = fw\\nunit = rytm\\nemulator = yes\\n\\n[check]\\nsay hi\\n")\n'
+                  'P = testplan.Plan(p, quiet=True)\nP.stdout = open(os.devnull, "w")\n'
+                  'P.results = [("check", "FAIL", "AssertionError: screen differs from x.bin")]\n'
+                  'P.finish(0, None)\n'
+                  'print(json.dumps(json.load(open(os.path.join(P.run_dir, "summary.json")))["failure"]))\n'
+                  % (os.path.join(tb.ANALOGHEALTH, 'tools'), tb.TMP))
+        r = subprocess.run([sys.executable, '-c', script], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual((rec['type'], rec['section'], rec['actor']), ('screen differs', 'check', 'thread'))
 
 
 if __name__ == '__main__':
