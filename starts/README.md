@@ -20,6 +20,9 @@ test slots 121-128. A setup with other rules keeps its own copies.
 | `testslot` | a new test project `~T START` in slot 121, loaded and active, an unsaved change on BD's SRC page, the LFO page open |
 | `occupied` | slots 121-128 holding new test projects `~T OCC1`-`~T OCC8`, the card's own project still active |
 | `testslot-cleared` | `testslot`, then slot 121 cleared through the data store, as a run's backup and clear leaves a unit: `~T START` still the working project, 121 empty with the active-project marker on it |
+| `boot-prompts` | a fresh card with the boot prompts answered NO (base of starts that put data on the card: a data step or a key sent while a prompt is up can time out or leave the firmware not answering) |
+| `sc053-baseline` | slot 121 holding `~T SRCKNOB`, a project saved by Sidecar 0.5.3 (six Sidecar machines, P1..P8 in 0.5.3's layout, A01 p-locks on BD and SD), put through the data store from `fixtures/sc053-baseline-121.bin`; the card's own project stays active. For Sidecar client builds that adopt 0.5.3 projects; plans say `start = sc053-baseline` |
+| `sc053-baseline-v2` | slot 122 holding `~T SRCKNOB`, a project saved by Sidecar 0.5.3, put with a name into the empty slot (the card's own project stays active, so LOAD FROM 122 asks SAVE BEFORE LOADING, then PROCEED); `data = put PATH FILE "~T NAME"` takes an optional slot name |
 
 ## Analog Four MKII (OS 1.56 with analoghealth)
 
