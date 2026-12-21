@@ -2,7 +2,7 @@
 # A card that holds a project saved by Sidecar 0.5.3 in slot 122, ~T SRCKNOB (six tracks on PLAITS 44, JUNO 41,
 # DAISYSP 51, 6-OP FM 40, MD 42, WAVETABLE 46 with P1..P8 in 0.5.3's layout, A01 p-locks on BD and SD, kit
 # ~T 118 saved), put through the data store into the EMPTY slot 122 with a name from
-# fixtures/sc053-baseline-121.bin (the project of Projects\Sidecar\work\src-knob-order-gate, `data get` after
+# fixtures/sc053-baseline-121.bin (a `data get` taken after
 # plan A on SC053K). Two facts decide the shape (2026-12-21):
 # - a put into a slot that already holds an item does not make LOAD FROM read the put project (it loads as a
 #   new project, KIT 1), so the slot must be empty: the base is boot-prompts, not testslot;

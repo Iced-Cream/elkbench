@@ -48,6 +48,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import batch
+import headroom
 import plancheck
 import modsteps
 import ownerclear
@@ -86,6 +87,147 @@ POWER_OFF_WAIT = 60                             # s analog-emu has to save and e
 POWER_OFF_MARK = 'power off: working state saved'    # its log line after a power-off save
 # in the binary of an analog-emu that has --power-off (the line above is put together at run time)
 POWER_OFF_BUILD_MARK = b'power off: no --card, nothing kept'
+# Emulator timing: analog-emu's DTEMU_TIMING (unit = sampled unit timing, exact = every block costed)
+# and, on the Rytm, the Sidecar Pi's always-on Overbridge stream (rytm --usb-overbridge): the unit's
+# CPU readings are all taken behind it, and core 0.10/0.11's memcpy/memset wrappers only cost what
+# they cost on the unit with it on. Runs with timing on take analoghealth stats after boot settles
+# and fail at cpu_fail % or more, pass with a risk warning above cpu_warn % ([emulator] in config.toml).
+TIMING_MODES = ('off', 'unit', 'exact')
+TIMING_OPTS = ('timing', 'stream', 'cpu_gate', 'cpu_warn', 'cpu_fail')
+TIMING_DEFAULTS = dict(cpu_warn=90.0, cpu_fail=95.0, cpu_settle=90, cpu_readings=4, cpu_gap=5.0, cpu_quiet=10.0,
+                       stream_at=9.0)
+STREAM_MARK = 'usb overbridge: USB CONFIG = OVERBRIDGE'   # analog-emu's line at the switch
+STREAM_WAIT = 60                                # s of emulated time it may take after stream_at
+TIMING_BUILD_MARK = b'DTEMU_TIMING'             # in the binary of an analog-emu with unit timing
+STATS_LINE = re.compile(r'second (\d+): CPU ([\d.]+) %, DSP ([\d.]+) %')
+
+
+def truth(v, what):
+    """A yes/no option from a call (bool), a plan setting or config.toml (yes, no, true, false, on, off)."""
+    if isinstance(v, bool):
+        return v
+    t = str(v).strip().lower()
+    if t in ('yes', 'true', 'on', '1'):
+        return True
+    if t in ('no', 'false', 'off', '0'):
+        return False
+    raise Refused('%s is yes or no, not %r' % (what, v))
+
+
+def emu_timing(unit, a, plan=None, conf=None):
+    """The timing an emulator start runs with: the call's `timing` / `stream` / `cpu_gate` /
+    `cpu_warn` / `cpu_fail`, else the plan's settings (timing =, stream =, cpu-gate =), else
+    config.toml's [emulator] table. -> None when none of them names a timing: the emulator starts
+    as it always did (DTEMU_TIMING left as the daemon's own environment has it). Else dict(mode,
+    stream, gate, warn, fail, settle, readings, gap, stream_at). `off` runs without DTEMU_TIMING
+    even when the daemon's environment sets it. The stream defaults on with timing on the Rytm
+    (the unit's readings are taken behind the Sidecar's stream) and is the Rytm's only."""
+    conf = EMU_CONF if conf is None else conf
+    plan = plan or {}
+
+    def pick(key, plan_key=None):
+        """-> (value, named): named when the call or the plan gave it (config.toml's values are
+        defaults: one that does not fit this unit or mode is left aside, never refused)."""
+        if a.get(key) is not None:
+            return a[key], True
+        if plan.get(plan_key or key) is not None:
+            return plan[plan_key or key], True
+        return conf.get(key), False
+    mode, named = pick('timing')
+    if (UNITS.get(unit) or {}).get('emulator') in ('digiemu', 'fwcheck'):
+        if named:
+            raise Refused('timing is analog-emu\'s (Rytm, A4): the %s\'s emulator has none' % unit)
+        return None                         # config.toml's timing is for the analog-emu units
+    if mode is None:
+        named = [k for k in ('stream', 'cpu_gate', 'cpu_warn', 'cpu_fail') if a.get(k) is not None]
+        named += [k for k in ('stream', 'cpu-gate') if plan.get(k) is not None]
+        if named:
+            raise Refused('%s goes with timing (unit or exact): name timing too' % ', '.join(named))
+        return None
+    mode = str(mode).strip().lower()
+    if mode not in TIMING_MODES:
+        raise Refused('timing is %s, not %r' % (', '.join(TIMING_MODES), mode))
+    stream, named = pick('stream')
+    stream = truth(stream, 'stream') if stream is not None else True
+    if named and stream and mode == 'off':
+        raise Refused('stream = yes needs timing unit or exact: the stream is there for unit-like CPU readings')
+    if named and stream and unit != 'rytm':
+        raise Refused('the Overbridge stream (the Sidecar Pi\'s, rytm --usb-overbridge) is the Rytm\'s only: '
+                      'stream = no for the %s' % unit)
+    stream = stream and unit == 'rytm' and mode != 'off'
+    gate, named = pick('cpu_gate', 'cpu-gate')
+    gate = truth(gate, 'cpu_gate') if gate is not None else True
+    if named and gate and mode == 'off':
+        raise Refused('the CPU gate reads unit-like CPU: it needs timing unit or exact')
+    gate = gate and mode != 'off'
+
+    def num(k, f):
+        v = pick(k)[0]
+        return f(TIMING_DEFAULTS[k] if v is None else v)
+    try:
+        warn, fail = num('cpu_warn', float), num('cpu_fail', float)
+        settle, readings, gap = num('cpu_settle', int), num('cpu_readings', int), num('cpu_gap', float)
+        stream_at, quiet = num('stream_at', float), num('cpu_quiet', float)
+    except (TypeError, ValueError) as e:
+        raise Refused('a CPU gate number does not read: %s' % e)
+    if not 0 < warn < fail <= 100:
+        raise Refused('cpu_warn (%g) must be under cpu_fail (%g), both 0-100 %%' % (warn, fail))
+    if readings < 1 or settle < 0 or gap < 0 or stream_at < 0 or quiet < 0:
+        raise Refused('cpu_readings at least 1; cpu_settle, cpu_gap, cpu_quiet and stream_at not negative')
+    return dict(mode=mode, stream=stream, gate=gate, warn=warn, fail=fail, settle=settle,
+                readings=readings, gap=gap, quiet=quiet, stream_at=stream_at)
+
+
+def timing_env(t, environ):
+    """The environment an emulator with timing t starts in: None (inherit) without a timing."""
+    if t is None:
+        return None
+    env = dict(environ)
+    if t['mode'] == 'off':
+        env.pop('DTEMU_TIMING', None)
+    else:
+        env['DTEMU_TIMING'] = t['mode']
+    return env
+
+
+def timing_args(t):
+    """analog-emu arguments for timing t: the Sidecar's Overbridge stream from stream_at s on."""
+    return ['--usb-overbridge', '%g' % t['stream_at']] if t and t['stream'] else []
+
+
+def timing_same(t, u):
+    """Whether two timings start the same emulator (mode and stream; the gate's numbers aside)."""
+    pick = lambda x: (x['mode'], x['stream'], x['stream_at']) if x else None
+    return pick(t) == pick(u)
+
+
+def timing_label(t):
+    if t is None:
+        return 'timing not set (the daemon\'s environment)'
+    return 'timing %s, %s' % (t['mode'], 'Overbridge stream on (the Sidecar\'s, from %g s)' % t['stream_at']
+                              if t['stream'] else 'no Overbridge stream')
+
+
+def stats_readings(text, settle=0):
+    """analoghealth `stats` lines in text -> [(second, cpu, dsp)] at or after second `settle`."""
+    return [(int(m.group(1)), float(m.group(2)), float(m.group(3))) for m in STATS_LINE.finditer(text)
+            if int(m.group(1)) >= settle]
+
+
+def cpu_verdict(readings, warn, fail):
+    """The CPU gate on readings [(second, cpu, dsp)]: its highest CPU against the thresholds.
+    -> (verdict, line): verdict 'pass', 'risk' (above warn, under fail: passes with a warning),
+    'fail' (fail or more) or 'not read' (no readings: fails, never passes)."""
+    if not readings:
+        return 'not read', ('cpu gate: FAIL, not read: no analoghealth stats after boot settled '
+                            '(a build without analoghealth cannot be gated; cpu_gate = no runs it without)')
+    top = max(r[1] for r in readings)
+    verdict = 'fail' if top >= fail else 'risk' if top > warn else 'pass'
+    head = {'pass': 'PASS', 'risk': 'PASS with a margin risk', 'fail': 'FAIL'}[verdict]
+    return verdict, 'cpu gate: %s, CPU max %.1f %% (fails at %g %% or more, risk above %g %%); readings: %s' % (
+        head, top, fail, warn, ', '.join('s%d %.1f/%.1f' % r for r in readings))
+
+
 DIGIEMU_OFF_WAIT = 60                            # s digiemu has for its power-off save
 DIGIEMU_UP_WAIT = 300                            # s its boot on that card may take (cold boot, intro, settle)
 GATE_PLANS_MAX = 16                             # plans one gate batch may take
@@ -100,6 +242,15 @@ STATUS_WAIT, STATUS_WAIT_MAX = 300, 600     # s that status run_id waits for a r
 # s a flash job may take before elkbench kills it (and its elklock run): a backstop for a tool
 # stuck in a MIDI call. A unit flashes in 22-70 s, digiemu's reboot wait is 400 s.
 FLASH_JOB_LIMIT = {'hardware': 600, 'emulator': 900}
+# A unit that stalled on its restart after a flash commit: elkflash exits 5 (it stayed on USB
+# 45 s after the commit, and every MIDI call to it blocks; stock A4 1.56 can do this, 2 of ~30
+# flashes it ran). The new OS is written. elklock marks the unit and refuses everything but
+# elkflash usb-cycle; the flash's stall branch asks for a power cycle by hand, watches the unit
+# leave USB and come back, and reads it back. Nothing is reflashed.
+STALL_EXIT = 5
+STALL_SEEN_WAIT = 90        # s after the person's "done" for usb-cycle to see the unit back on USB
+STALL_WATCH_LIMIT = 4 * 3600  # s usb-cycle watches at most (the person may be away)
+STALL_STATS_GAP = 30        # s between the two stats reads of an analoghealth build (TSG 3c)
 # Programs that open MIDI ports beside elkbench's tools (WQL LIKE patterns on the process image
 # name); config.toml `midi_clients` replaces them. On 2026-11-05 a flash through the Sidecar Pi
 # with Transfer open (and the Overbridge Engine running) left Windows MIDI stuck: every later
@@ -916,10 +1067,13 @@ def load_config(path=CONFIG):
         obtr=os.path.join(HERE, 'obtr.py'), audio_python=t.get('audio_python') or [sys.executable],
         approval_fallback=c.get('approval_fallback') or 'popup',
         batch_slots=int(c.get('batch_max_emulators') or batch.SLOTS_DEFAULT),
+        headroom=headroom.Limits.from_config(c),
+        headroom_wait=float((c.get('emulator_headroom') or {}).get('start_wait_secs', 120)),
         write_policy=(policy or '(ANALOGHEALTH_POLICY is empty)') if c.get('require_write_policy') else None,
         starts=c.get('starts') or os.path.join(HERE, 'starts'),
         keep_awake=c.get('keep_awake', True) is not False,
         midi_clients=tuple(c['midi_clients']) if 'midi_clients' in c else MIDI_CLIENTS,
+        emulator=dict(c.get('emulator') or {}),
         units=units)
 
 
@@ -937,6 +1091,11 @@ USB_AUDIO_HAND = ('on the computer the %s is cabled to by USB (USB CONFIG is USB
                   'and close the player; touch nothing on the unit')
 POWER_CYCLE_HAND = ('power cycle the %s%s by hand: switch it off, wait 10 s, switch it on, and let it '
                     'boot to its start screen; nothing is sent to it meanwhile')
+# what the person does at a flash's stall branch: unit, then the file flashed
+STALL_HAND = ('the %s stalled on its restart after flashing %s: the new OS is written, and nothing can read '
+              'it over MIDI now. First read its screen by eye and say in the thread what it shows (expected: '
+              'SUCCESS! REBOOTING) and the time. Then power cycle it by hand: switch it off, wait 10 s, switch '
+              'it on, and let it boot to its start screen. Nothing is reflashed')
 FALLBACK = CFG['approval_fallback']       # when the client cannot show the prompt: popup, thread or both
 if FALLBACK not in ('popup', 'thread', 'both'):
     raise SystemExit('config.toml: approval_fallback must be popup, thread or both, not %r' % FALLBACK)
@@ -949,6 +1108,7 @@ DIGIHEALTH = CFG['digihealth']            # a digihealth tree with tools/digirun
 SAMPLEGATE = CFG['samplegate']            # samplegate.py: the Rytm's +Drive sample store (drive_items)
 MODSGATE = CFG['modsgate']                # modsgate.py: the Drive Loader's /mods (Rytm, A4; drive_items)
 MODSGATE_ELEKLOADER = CFG['modsgate_elekloader']   # the elekloader tree modsgate runs (ELEKLOADER)
+EMU_CONF = CFG['emulator']                # [emulator]: timing, stream, the CPU gate's numbers
 ANALOG_EMU = CFG['analog_emu']            # folder with analog-emu's rytm.exe and a4.exe
 DIGIEMU = CFG['digiemu']                  # a digiemu checkout (emu.fwcheck)
 DIGIEMU_PY = CFG['digiemu_python']        # its Python; ['wsl', '~/venv/bin/python'] runs it in WSL
@@ -960,6 +1120,8 @@ WRITE_POLICY = CFG['write_policy']      # must exist before hardware calls, or N
 MIDI_CLIENT_NAMES = CFG['midi_clients']
 STARTS = CFG['starts']                    # <folder>/<unit>/<start>.txt: the built-in emulator starts
 batch.set_slots(CFG['batch_slots'])      # emulators all batches on this PC may run at once
+HEADROOM = CFG['headroom']               # headroom.Limits, or None: no CPU/RAM check before starts
+batch.HEADROOM = HEADROOM                # each batch run waits for it too
 
 sys.path[:0] = [os.path.dirname(ELKLOCK)] + ([os.path.join(ANALOGHEALTH, 'tools')] if ANALOGHEALTH else [])
 import elklock    # noqa: E402
@@ -1341,6 +1503,13 @@ DRAIN = 30                  # s to wait for a killed command's output; a process
                             # killed keeps the pipe, and its output is then given up
 
 
+def stall_refusal(unit):
+    """Why nothing may drive a unit elklock marks as stalled on its restart."""
+    return ('%s. Its MIDI port must stay closed: no shot, steps, data, plan, flash or restore. Run '
+            'stall_cycle (%s reads its screen and power cycles it by hand; elkbench watches it leave USB '
+            'and reads it back)' % (elklock.stall_line(unit), PERSON))
+
+
 def run_limited(cmd, cwd, env, limit):
     """-> (rc, output, killed): cmd run to its end, or killed with every process it started
     (an elklock run and the tool under it) after `limit` s."""
@@ -1427,6 +1596,7 @@ class Job:
         self.limit = None                 # s before the job's commands are killed, or None
         self.midisrv = None               # the midisrv line logged when it started (hardware)
         self.fail = []                    # a failed run's failing part and first FAIL/refused line (fail_lines)
+        self.stall = None                 # a flash's stall branch: {'dir', 'lines', 'cycled', ...}
 
     def fail_shown(self):
         """The fail lines its summary does not hold already (a cap on the kept lines can cut them)."""
@@ -1561,6 +1731,8 @@ class Daemon:
                 raise Refused('%s is listening to the %s (%s): nothing may drive it until they say in '
                               'the thread that they have finished; then listen_done'
                               % (PERSON, u, h['listening'].get('what', '')))
+            if elklock.stalled(u):
+                raise Refused(stall_refusal(u))
 
     def emulator_procs(self, unit):
         """PIDs of this unit's emulator processes, ours or started by hand (a window)."""
@@ -1600,11 +1772,12 @@ class Daemon:
         raise Refused('this session has no %s emulator: give build (the OS .syx to boot), or start '
                       'one with the emulator tool (emulators started by hand are not used)' % unit)
 
-    def emu_ready(self, s, unit, build, snapshot=None, power_off=False, usb_audio=False):
+    def emu_ready(self, s, unit, build, snapshot=None, power_off=False, usb_audio=False, timing=None):
         """-> (address, lines): with `build`, a fresh emulator of this session boots it first
         (any it runs is stopped), saving the separate emulator calls; else the running one.
         power_off: it starts with --power-off, for a plan's power-cycle steps. usb_audio: with
-        --usb-audio-idle, for a plan's usb-audio play steps."""
+        --usb-audio-idle, for a plan's usb-audio play steps. timing: the call's timing options
+        (TIMING_OPTS) and the plan's settings, as {'call': {...}, 'plan': {...}}."""
         if not build:
             if power_off and not (self.emulators.get((s.sid, unit)) or {}).get('power_off'):
                 raise Refused('this plan has power-cycle steps: give build, so that its emulator starts '
@@ -1616,10 +1789,12 @@ class Daemon:
         mine = self.emulators.get((s.sid, unit))
         if mine and mine['proc'].poll() is None:
             self.stop_emulator(mine)
-        lines = self.t_emulator(s, {'action': 'start', 'unit': unit, 'build': build}, snapshot, power_off, usb_audio)
+        lines = self.t_emulator(s, dict((timing or {}).get('call') or {}, action='start', unit=unit, build=build,
+                                        _plan=(timing or {}).get('plan')), snapshot, power_off, usb_audio)
         addr = self.emu_port(s, unit)
         if UNITS[unit].get('emulator') != 'digiemu':   # digiemu_start waits for its OS itself
-            self.wait_for_os(addr)
+            exact = ((self.emulators.get((s.sid, unit)) or {}).get('timing') or {}).get('mode') == 'exact'
+            self.wait_for_os(addr, 90 if exact else 30)     # exact runs at about 0.6x real time
         return addr, lines[:1]
 
     def wait_for_os(self, addr, tries=30):
@@ -1692,7 +1867,7 @@ class Daemon:
         log_path = os.path.join(e['work'], 'emulator-boot%d.log' % n)
         with open(log_path, 'w', encoding='utf-8') as log:
             proc = subprocess.Popen(cmd, cwd=e['work'], stdout=log, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.PIPE, **NOWIN)
+                                    stdin=subprocess.PIPE, env=e.get('env'), **NOWIN)
         addr = 'tcp:127.0.0.1:%d' % ports['--usb-midi-tcp']
         e.update(proc=proc, cmd=cmd, log=log_path, snapshot=None, boots=n, address=addr,
                  din='tcp:127.0.0.1:%d' % ports['--din-midi-tcp'] if '--din-midi-tcp' in ports else None)
@@ -1706,6 +1881,9 @@ class Daemon:
                 break
         if proc.poll() is not None or 'usb midi tcp: listening' not in text:
             return 1, 'fail: power-cycle: the cold boot did not open its USB MIDI port (%s)\n' % log_path
+        why = self.wait_for_stream(proc, log_path, e.get('timing'))
+        if why:
+            return 1, 'fail: power-cycle: %s\n' % why
         if not self.wait_for_os(addr):
             return 1, 'fail: power-cycle: the OS did not answer after the cold boot (%s)\n' % log_path
         return 0, 'ok power-cycle: switched off (%s), cold boot on its card: up again at %s (%s)\n' % (
@@ -3035,6 +3213,9 @@ class Daemon:
             if h.get('listening'):
                 raise Refused('%s is still listening to the %s (%s): release only after they say they '
                               'have finished (listen_done)' % (PERSON, u, h['listening'].get('what', '')))
+            if elklock.stalled(u):
+                raise Refused('the claim is kept: ' + stall_refusal(u) + '. %s decides what happens after '
+                              'a stall (TSG 3a)' % PERSON)
         if any(j.sess is s and j.unit in mine and j.state == 'running' and j.target == 'hardware'
                for j in self.running()):
             raise Refused('a hardware run of yours is still going; release when it ends (status)')
@@ -3814,6 +3995,13 @@ class Daemon:
                                 % (os.path.basename(img), f['unit'], d))
         if not items:
             raise Refused('nothing to approve: give plans, flashes or recall_restores')
+        if a.get('flashes') or any(i['flash'] for i in infos):
+            text.append('IF A FLASH STALLS ON ITS RESTART (the unit is still on USB %d s after the commit and never '
+                        'left: stock A4 1.56 can, when it is the OS being replaced): the stall branch, no reflash. No '
+                        'MIDI port is opened on it; you read its screen and power cycle it by hand, and say done in '
+                        'the thread; elkbench watches it leave USB and come back (elkflash usb-cycle), then reads it '
+                        'back (it answers and on which OS, a shot, stats twice %d s apart on an analoghealth build). '
+                        'Kernel-PnP events and midisrv go to the evidence folder.' % (45, STALL_STATS_GAP))
         for u in sorted({i['unit'] for i in infos} | {f.get('unit') for f in a.get('flashes') or []}
                         | {f.get('unit') for f in a.get('recall_restores') or []}):
             if clears_at_release(u):
@@ -4294,9 +4482,15 @@ class Daemon:
             raise Refused('this session already runs a %s emulator on %s; stop it first'
                           % (a['unit'], mine['address']))
         minutes = min(max(int(a.get('minutes') or 60), 1), 240)
+        timing = emu_timing(a['unit'], a, a.get('_plan'))
         # power_off: started with --power-off, so that a later plan with power-cycle steps runs on
         # it as it is (after the plans that set up its state) instead of on a fresh boot
         power_off = power_off or bool(a.get('power_off'))
+        if HEADROOM:                                 # room on the PC for one more emulator
+            ok, r = headroom.acquire(HEADROOM, CFG['headroom_wait'])
+            if not ok:
+                raise Refused('no room on this PC for another emulator after %.0f s: %s (%s)'
+                              % (CFG['headroom_wait'], r['why'], HEADROOM.text()))
         if u.get('emulator') == 'digiemu':           # snapshot: a setup snapshot's key
             if power_off and not self.digiemu_has_power_off():
                 raise Refused('power_off needs a digiemu whose tools/usbrun.py has --power-off')
@@ -4339,7 +4533,9 @@ class Daemon:
         cmd = [exe] + ([build] if build else []) + [
             '--flash', flash, '--no-audio', '--headless', '--no-midi',
             '--usb-midi-tcp', '127.0.0.1:%d' % tcp, '--after', str(minutes * 60)] + self.emu_usb_args(a['unit']) + \
-            self.emu_usb_audio_args(a['unit'], usb_audio, bool(a.get('usb_audio')))
+            self.emu_usb_audio_args(a['unit'], usb_audio, bool(a.get('usb_audio'))) + \
+            self.emu_timing_args(a['unit'], timing)
+        env = timing_env(timing, os.environ)
         din = None
         if self.emu_has_din(a['unit']):              # and its DIN MIDI, for send/capture ... din
             with socket.socket() as probe:
@@ -4357,7 +4553,7 @@ class Daemon:
         if usb_audio and not (snapshot or power_off):   # `usb-audio play SECS` on stdin
             cmd += ['--stdin-commands']
         proc = subprocess.Popen(cmd, cwd=work, stdout=log, stderr=subprocess.STDOUT,
-                                stdin=subprocess.PIPE if snapshot or power_off or usb_audio else None, **NOWIN)
+                                stdin=subprocess.PIPE if snapshot or power_off or usb_audio else None, env=env, **NOWIN)
         # what ran on this card before: nothing on a fresh copy; the old list on a card kept
         history = list((mine or {}).get('history') or []) if keep and not a.get('fresh_card') else []
         if keep:
@@ -4368,6 +4564,7 @@ class Daemon:
                                                  din='tcp:127.0.0.1:%d' % din if din else None,
                                                  cmd=cmd, work=work, power_off=power_off, boots=1,
                                                  usb_audio=bool(usb_audio),
+                                                 timing=timing, env=env,
                                                  boot_os=build, card_clean=bool(card_clean and not keep))
         for _ in range(30):                           # until it listens (an older build never does)
             time.sleep(0.2)
@@ -4380,11 +4577,17 @@ class Daemon:
             proc.terminate()
             raise Refused('the emulator did not open its USB MIDI port (needs an analog-emu with '
                           '--usb-midi-tcp): see %s' % log_path)
+        why = self.wait_for_stream(proc, log_path, timing)
+        if why:
+            self.stop_emulator(self.emulators[(s.sid, a['unit'])])
+            raise Refused(why)
         return ['ok: %s emulator running headless on %s%s, USB MIDI at tcp:127.0.0.1:%d%s (%s), ends by itself '
                 'after %d min' % (a['unit'], label, ' (from its flash)' if keep else '', tcp,
                                   ', DIN MIDI at tcp:127.0.0.1:%d' % din if din else '',
                                   ('its card as left' if keep and not a.get('fresh_card') else 'card copy')
                                   if os.path.exists(card) else 'blank card', minutes)] + (
+                ['%s; CPU gate %s' % (timing_label(timing), 'on (run_plan)' if timing['gate'] else 'off')]
+                if timing else []) + (
                 [] if keep else ['its first boot shows two prompts (missing calibration): answer NO twice, '
                                  'as the plans do'])
 
@@ -4554,6 +4757,8 @@ class Daemon:
             return None
         if not self.emu_has_snapshots(info['unit']):
             return None
+        if a.get('_timing'):            # set up under this run's own timing and stream, never resumed
+            return None
         key = self.snapshot_key(info, os.path.abspath(a['build']))
         if digi:
             # digiemu keeps the pair (machine, +Drive) in its own home, where WSL sees it: `live`
@@ -4682,6 +4887,51 @@ class Daemon:
             except OSError:
                 self.emu_help_text[stamp] = False
         return self.emu_help_text[stamp]
+
+    def wait_for_stream(self, proc, log_path, timing, seen=0):
+        """With the stream on: wait until analog-emu has switched USB CONFIG to OVERBRIDGE (its log
+        line after `seen` characters) and the host has enumerated again, so that nothing elkbench
+        sends meets the host's 0.2 s away (with --usb-midi-real the replies go through it). -> None,
+        or why not (the emulator ended, or the OS's USB layout was not OS 1.74's)."""
+        if not (timing and timing['stream']):
+            return None
+        slow = 3 if timing['mode'] == 'exact' else 1
+        deadline = time.time() + (timing['stream_at'] + STREAM_WAIT) * slow + 30
+        while time.time() < deadline:
+            with open(log_path, encoding='utf-8', errors='replace') as fh:
+                text = fh.read()[seen:]
+            if STREAM_MARK in text:
+                time.sleep(2)                 # the host's 0.2 s away and its enumeration, with room
+                return None
+            if 'usb overbridge: not OS 1.74' in text or 'usb overbridge: only on the Rytm' in text:
+                return 'the Overbridge stream did not start: %s (%s)' % (
+                    [l for l in text.splitlines() if l.startswith('usb overbridge:')][-1], log_path)
+            if proc.poll() is not None:
+                return 'the emulator ended before the Overbridge stream started (%s)' % log_path
+            time.sleep(0.5)
+        return 'no Overbridge stream within %d s (%s)' % ((timing['stream_at'] + STREAM_WAIT) * slow + 30, log_path)
+
+    def emu_timing_args(self, unit, timing):
+        """analog-emu arguments for `timing` (emu_timing), refused when this analog-emu cannot run
+        it: unit/exact need a build with DTEMU_TIMING, the stream one with --usb-overbridge."""
+        if not timing:
+            return []
+        exe = os.path.join(ANALOG_EMU or '', UNITS[unit].get('emu_exe') or '')
+        if timing['mode'] != 'off':
+            stamp = ('timing', exe, os.path.getmtime(exe) if os.path.isfile(exe) else None)
+            if stamp not in self.emu_help_text:
+                try:
+                    with open(exe, 'rb') as fh:
+                        self.emu_help_text[stamp] = TIMING_BUILD_MARK in fh.read()
+                except OSError:
+                    self.emu_help_text[stamp] = False
+            if not self.emu_help_text[stamp]:
+                raise Refused('timing %s needs an analog-emu with unit timing (DTEMU_TIMING); %s has none'
+                              % (timing['mode'], exe))
+        if timing['stream'] and '--usb-overbridge' not in self.emu_help(unit):
+            raise Refused('the Overbridge stream needs an analog-emu with --usb-overbridge (branch ob-stream-flag); '
+                          '%s has none: build one, or stream = no' % exe)
+        return timing_args(timing)
 
     def emu_usb_args(self, unit):
         """['--usb-midi-real'] when config.toml sets units.<unit>.emu_usb_midi_real (Rytm, A4):
@@ -6259,7 +6509,13 @@ class Daemon:
                                   '(tools.analog_emu needs a build with the power-off save)' % UNITS[unit]['emu_exe'])
             if info['din'] and not self.emu_has_din(unit):
                 raise Refused(self.no_emu_din(unit))
-            snap = None if st or own else self.setup_snapshot(s, info, a)
+            timing = emu_timing(unit, a, info['settings'])
+            if not a.get('build'):          # the running emulator: it must have started with this timing
+                e = self.emulators.get((s.sid, unit)) or {}
+                if e and not timing_same(timing, e.get('timing')):
+                    raise Refused('this run asks for %s, and the session\'s emulator runs with %s: give build'
+                                  % (timing_label(timing), timing_label(e.get('timing'))))
+            snap = None if st or own else self.setup_snapshot(s, info, dict(a, _timing=timing and timing['mode'] != 'off'))
             if a.get('build'):              # a fresh emulator: no /mods/active saved on it yet
                 s.mods_saved.pop((unit, 'emulator'), None)
                 try:                        # nor an owner store cleared on it
@@ -6267,7 +6523,10 @@ class Daemon:
                 except OSError:
                     pass
             addr, started = self.emu_ready(s, unit, a.get('build'), snap and snap['live'], bool(cycles),
-                                           bool(info['usb_audio']))
+                                           bool(info['usb_audio']),
+                                           {'call': {k: a[k] for k in TIMING_OPTS if a.get(k) is not None},
+                                            'plan': info['settings']})
+            timing = (self.emulators.get((s.sid, unit)) or {}).get('timing') if a.get('build') else timing
             if a.get('build'):
                 (self.emulators.get((s.sid, unit)) or {})['from_start'] = st or own
             if snap and snap.get('digi'):           # digiemu says at its start whether it had it stored
@@ -6302,6 +6561,9 @@ class Daemon:
                     list(cmd) if cmd and (isinstance(cmd[0], (list, tuple)) or callable(cmd[0])) else [cmd])
             if st or own:
                 began = 'built-in start %s' % (st or own) if unit_starts(unit).get(st or own) else 'a fresh emulator'
+            if timing and timing['gate']:
+                stages = list(cmd) if cmd and (isinstance(cmd[0], (list, tuple)) or callable(cmd[0])) else [cmd]
+                cmd = stages + [self.cpu_gate_stage(s, unit, info, timing, job)]
         record = not info['emulator'] or info['settings'].get('record-refs', 'no') != 'yes'
         record = record and not a.get('record_refs')
         tainted = [h['what'] for h in before if h['taints']] if tgt == 'emulator' else []
@@ -6351,6 +6613,16 @@ class Daemon:
                 job.lines += ['USB replugged by hand (then pinged): ' + r for r in info['replugs']]
                 job.lines += ['USB audio played by hand: ' + r for r in info['usb_audio']]
             if tgt == 'emulator':
+                e_t = (self.emulators.get((s.sid, unit)) or {}).get('timing')
+                if e_t:
+                    job.lines.append(timing_label(e_t) + ('' if e_t['gate'] else '; CPU gate off'))
+                gate = getattr(job, 'cpu_gate', None)
+                if gate:
+                    for l in (gate.get('info'), gate['line']):
+                        if l and l not in job.lines:
+                            job.lines.append(l)
+                    ok = ok and gate['verdict'] in ('pass', 'risk')
+                    job.state = 'pass' if ok else 'fail'
                 job.lines += ['not tested here (skipped in the emulator): ' + h for h in hand_steps(info['steps'])]
                 job.lines += ['short here (%g s in the emulator, in full on the unit): %s' % (AUDIO_WAIT_EMULATOR, w)
                               for w in info['audio_waits']]
@@ -6443,6 +6715,84 @@ class Daemon:
 
         return started + self.start(job, cmd, ANALOGHEALTH, done, port)
 
+    def cpu_gate_stage(self, s, unit, info, timing, job):
+        """The CPU gate after an emulator run with timing on, as a stage (rc, out) -> (rc, out) that
+        runs once the plan has passed: after cpu_quiet s with nothing sent, cpu_readings analoghealth
+        stats of its own, cpu_gap s apart, from second cpu_settle on, on the emulator as the plan left
+        it (waiting for the boot to settle when the plan ended earlier). Only those are judged; the
+        plan's own readings from cpu_settle on are listed. Fails at cpu_fail % or more, when nothing
+        could be read, and (stream on) when the OS running now never switched to the stream; passes
+        with a risk line above cpu_warn %."""
+        def gate(rc, out):
+            ends_on = info['flash'] or info.get('os_file')
+            if ends_on and os.path.isfile(ends_on) and any(
+                    os.path.exists(p) and sha256(p) == sha256(ends_on)
+                    for p in UNITS[unit].get('stock', []) + UNITS[unit].get('no_stats', [])):
+                line = ('cpu gate: not taken, the plan leaves the emulator on %s (stock / no_stats: no analoghealth)'
+                        % os.path.basename(ends_on))
+                job.cpu_gate = dict(verdict='pass', readings=[], line=line)
+                return 0, line + '\n'
+            # the plan's own stats are shown, not judged: they may be taken under load (notes
+            # playing) or, in a flash plan, on the OS before the flash
+            plan_r = []
+            for d in re.findall(r': (?:PASS|FAIL) \(.* - (.+)$', out, re.M):
+                try:
+                    with open(os.path.join(d.strip(), 'log.txt'), encoding='utf-8', errors='replace') as fh:
+                        plan_r += stats_readings(fh.read(), timing['settle'])
+                except OSError:
+                    pass
+            info_line = ('cpu gate: the plan\'s own readings (not judged): %s' % ', '.join(
+                's%d %.1f/%.1f' % r for r in plan_r)) if plan_r else None
+            if timing['stream']:
+                # the stream must be on in the OS that runs now: after an upgrade's reboot (a
+                # flash in the plan) analog-emu switches again; without that the CPU reads ~14 low
+                e = self.emulators.get((s.sid, unit)) or {}
+                try:
+                    with open(e.get('log') or '', encoding='utf-8', errors='replace') as fh:
+                        text = fh.read()
+                except OSError:
+                    text = ''
+                if STREAM_MARK not in text[text.rfind('reset: booting'):] if 'reset: booting' in text \
+                        else STREAM_MARK not in text:
+                    line = ('cpu gate: FAIL, not read: no Overbridge stream in the OS the emulator runs now '
+                            '(no "%s" line after its last boot in %s)' % (STREAM_MARK, e.get('log')))
+                    job.cpu_gate = dict(verdict='not read', readings=[], line=line)
+                    return 1, '\n'.join(filter(None, [info_line, line])) + '\n'
+            own, misses, said = [], 0, []
+            slow = 3 if timing['mode'] == 'exact' else 1
+            # nothing sent for cpu_quiet s first: the run's last steps and elkbench's saved-project
+            # check after it load the CPU (a project listing read 100 % at the next stats in C11N's
+            # end-to-end run), and the gate is about the idle margin
+            time.sleep(timing['quiet'] * slow)
+            deadline = time.time() + (timing['settle'] + timing['readings'] * (timing['gap'] + 5) + 120) * slow
+            while len(own) < timing['readings'] and time.time() < deadline and misses < 3:
+                try:
+                    r = subprocess.run([sys.executable, RUNNER, '--port', self.emu_port(s, unit), 'do', 'stats'],
+                                       cwd=ANALOGHEALTH, env=s.env(), capture_output=True, text=True,
+                                       encoding='utf-8', errors='replace', timeout=60, **NOWIN)
+                    got = stats_readings(r.stdout)
+                except (subprocess.TimeoutExpired, Refused) as e:
+                    got, r = [], None
+                    said.append(str(e))
+                if not got:
+                    misses += 1
+                    said.append(((r.stdout + r.stderr).strip().splitlines() or ['no output'])[-1] if r else '')
+                    time.sleep(2)
+                    continue
+                misses = 0
+                if got[-1][0] < timing['settle']:
+                    time.sleep(min(timing['settle'] - got[-1][0], 30))
+                    continue
+                own.append(got[-1])
+                time.sleep(timing['gap'])
+            verdict, line = cpu_verdict(own, timing['warn'], timing['fail'])
+            if verdict == 'not read' and said:
+                line += '; stats said: %s' % said[-1][:200]
+            job.cpu_gate = dict(verdict=verdict, readings=own, plan_readings=plan_r, line=line, info=info_line)
+            return (0 if verdict in ('pass', 'risk') else 1), '\n'.join(filter(None, [info_line, line])) + '\n'
+        gate.__name__ = 'cpu-gate'
+        return gate
+
     def t_flash(self, s, a):
         tgt = self.target(a.get('target'))
         u = self.unit(a.get('unit'))
@@ -6450,7 +6800,7 @@ class Daemon:
         if not os.path.isfile(img) or not img.lower().endswith('.syx'):
             raise Refused('no OS .syx file %s' % img)
         d = sha256(img)
-        over, ran_before, clean = None, [], False
+        over, ran_before, clean, stall = None, [], False, False
         folder = s.folder(a['unit'])
         stamp = time.strftime('%H%M%S')
         # --verbose: every request and reply goes to the log too (--quiet sends all output there)
@@ -6474,6 +6824,7 @@ class Daemon:
                 self.give_back(a.get('approval'), item)
                 raise
             cmd = [sys.executable, ELKLOCK, 'run', a['unit'], '--'] + base + ['--port', u['port']] + tail
+            stall = True
         elif (u.get('emulator') in ('digiemu', 'fwcheck') and not a.get('build')
               and not self.emu_running(s, a['unit'])):
             return self.digiemu_check(s, a['unit'], img, d, folder)
@@ -6495,6 +6846,8 @@ class Daemon:
         job = Job(s, 'flash', a['unit'], tgt, 'flash ' + os.path.basename(img))
         job.limit = FLASH_JOB_LIMIT.get(tgt)
         flog = os.path.join(folder, 'elkflash.log')
+        if tgt == 'hardware' and stall:
+            cmd = [self.flash_stage(s, a['unit'], job, cmd, img, folder, flog)]
         quiet = flash_start_line(job, port)
         self.log_line({'session': s.sid, 'job': job.id, 'flash_starts': quiet})
         os.makedirs(folder, exist_ok=True)
@@ -6518,14 +6871,30 @@ class Daemon:
                 rc, os_note = flash_os_check(said + lines, img)
             job.state = 'pass' if rc == 0 else 'fail'
             job.lines = [quiet] + ([job.midisrv] if job.midisrv else []) + \
-                [l for l in said if not any(l in x for x in lines[-3:])] + lines[-3:] + ['log: %s' % flog] +                 ([os_note] if os_note else [])
-            if tgt == 'hardware':
+                [l for l in said if not any(l in x for x in lines[-3:])] + lines[-3:] + ['log: %s' % flog] + \
+                ([os_note] if os_note else [])
+            if job.stall:
+                st = job.stall
+                job.lines = [quiet] + ([job.midisrv] if job.midisrv else []) + [l for l in said if l] + [
+                    'STALL BRANCH: the %s stalled on its restart (on USB %s s after the commit, never left); '
+                    'nothing was reflashed' % (a['unit'], st.get('after', '45'))] + \
+                    ['  ' + l for l in st['lines']] + ['evidence: %s' % st['dir'], 'log: %s' % flog,
+                                                        'record the stall in the KB hardware-tests row']
+            if tgt == 'hardware' and job.stall and not job.stall.get('cycled'):
+                # still stalled: the OS on it is the new one, but nothing can be read or sent
+                s.os_left[a['unit']] = ('%s written, STALLED on its restart (power cycle by hand, then '
+                                        'stall_cycle)' % os.path.basename(img), False)
+                s.flashed_at[a['unit']] = next(s.steps)
+                s.done.setdefault(a['unit'], []).append('flash %s STALLED' % os.path.basename(img))
+            elif tgt == 'hardware':
                 if rc == 0:
                     s.os_left[a['unit']] = (os.path.basename(img), self.is_stock(a['unit'], d), d)
                 else:
                     s.os_left[a['unit']] = ('unknown after a failed flash of %s' % os.path.basename(img), False)
                 s.flashed_at[a['unit']] = next(s.steps)
-                s.done.setdefault(a['unit'], []).append('flash %s %s' % (os.path.basename(img), job.state.upper()))
+                s.done.setdefault(a['unit'], []).append('flash %s %s%s' % (
+                    os.path.basename(img), job.state.upper(),
+                    ' after a stall (power cycled by hand, read back)' if job.stall else ''))
             elif rc == 0 and over:
                 self.record_pass(flash_key(a['unit'], d, over), {'image': img, 'unit': a['unit'], 'over': over,
                                                                  'after': ran_before})
@@ -6552,6 +6921,182 @@ class Daemon:
                     job.lines.append('emulator log: %s' % kept)
 
         return (started if tgt == 'emulator' else []) + self.start(job, cmd, ELKFLASH, done, port)
+
+    def flash_stage(self, s, unit, job, cmd, img, folder, flog):
+        """The hardware flash as one stage: elkflash under the claim, killed after the job's limit;
+        on its stall exit (5) the stall branch follows in the same run."""
+        def flash(rc, out):
+            env = dict(s.env(), ANALOGRUN_LISTEN_FILE=job.listen_file)
+            rc, more, killed = run_limited(cmd, ELKFLASH, env, job.limit)
+            if killed:
+                rc = rc or -9
+                more += ('\nelkbench: killed after %d s with the processes it started: it did not end '
+                         '(a call stuck in Windows MIDI does this)\n' % job.limit)
+            if rc != STALL_EXIT:
+                return rc, more
+            job.stall = {'image': os.path.basename(img), 'lines': []}
+            rc2, said = self.stall_branch(s, unit, job, folder, img, flog)
+            return rc2, more + said
+        flash.__name__ = 'elkflash upgrade (stall branch on exit %d)' % STALL_EXIT
+        return flash
+
+    def stall_branch(self, s, unit, job, folder, img=None, flog=None):
+        """A unit stalled on its restart (elkflash exit 5; elklock has marked it): no reflash, no
+        port opened until it has been power cycled. Evidence is kept; the person reads its screen and
+        power cycles it by hand (a power-cycle listen, so status and listen_done work as at a plan's
+        power-cycle step) while elkflash usb-cycle watches its USB node; a seen power cycle clears
+        elklock's mark; then the readback: elkflash wait (it answers, and its OS), a shot, and for an
+        analoghealth build stats twice STALL_STATS_GAP s apart. -> (rc, output). job.stall gets the
+        lines, the evidence folder and whether the power cycle was seen (cycled)."""
+        st = job.stall if job.stall is not None else {}
+        job.stall = st
+        st.setdefault('lines', [])
+        say = st['lines'].append
+        ev = os.path.join(folder, 'stall-%s' % time.strftime('%H%M%S'))
+        os.makedirs(ev, exist_ok=True)
+        st['dir'] = ev
+        # 4. evidence: elkflash's own record (its Plug and Play events, the Kernel-PnP log since before
+        # the upload, midisrv), the MIDI processes now, and what the person is asked to read
+        if flog and os.path.isfile(flog):
+            shutil.copyfile(flog, os.path.join(ev, 'elkflash.log'))
+        srv, others, error = midi_processes()
+        write_json(os.path.join(ev, 'midi-processes.json'), {'midisrv': srv, 'clients': others, 'error': error,
+                                                             'last_midisrv_pids': self.last_midisrv,
+                                                             'time': stamp()})
+        what = STALL_HAND % (unit, st.get('image') or 'its OS')
+        with open(os.path.join(ev, 'README.txt'), 'w', encoding='utf-8') as fh:
+            fh.write('Stall of the %s at %s.\n\nAsked of %s: %s.\n\nelkflash.log: the flash, its Plug and '
+                     'Play events and the Kernel-PnP log; midi-processes.json: midisrv and MIDI clients; '
+                     'usb-cycle.log: the power cycle as Plug and Play saw it; readback.log: after it.\n'
+                     % (unit, stamp(), PERSON, what))
+        say('evidence kept: elkflash log with the Kernel-PnP events, midisrv %s' % (
+            ', '.join('pid %s' % r.get('pid') for r in srv) or error or 'not running'))
+        # 3. the power cycle by hand, watched on USB; no MIDI port is opened meanwhile
+        stop = os.path.join(ev, 'usb-cycle.stop')
+        wlog = os.path.join(ev, 'usb-cycle.log')
+        watch = [sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, '-m', 'elkflash', 'usb-cycle',
+                 '--port', UNITS[unit]['port'], '--timeout-total', str(STALL_WATCH_LIMIT), '--stop-file', stop]
+        with open(wlog, 'w', encoding='utf-8') as fh:
+            w = subprocess.Popen(watch, cwd=ELKFLASH, env=s.env(), stdout=fh, stderr=subprocess.STDOUT,
+                                 **NOWIN)
+        write_json(job.listen_file, {'what': what, 'since': time.time(), 'power_cycle': True})
+        while os.path.exists(job.listen_file) and w.poll() is None:
+            time.sleep(0.5)
+        if w.poll() is not None and os.path.exists(job.listen_file) and w.returncode == 0:
+            # seen before the person said so: keep waiting for their word all the same
+            while os.path.exists(job.listen_file):
+                time.sleep(0.5)
+        if not os.path.exists(job.listen_file):
+            deadline = time.time() + STALL_SEEN_WAIT
+            while w.poll() is None and time.time() < deadline:
+                time.sleep(0.5)
+        if w.poll() is None:
+            open(stop, 'w').close()
+            try:
+                w.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+        with open(wlog, encoding='utf-8', errors='replace') as fh:
+            wsaid = [l.strip() for l in fh.read().splitlines() if l.strip()]
+        if os.path.exists(job.listen_file):
+            # usb-cycle ended without seeing it (or failed) while the person had not said done yet:
+            # the run stops waiting, and the claim is no longer held for their listening
+            try:
+                os.remove(job.listen_file)
+            except FileNotFoundError:
+                pass
+            time.sleep(1)                       # watch_listen may be marking it right now
+            if job.listening:
+                subprocess.run([sys.executable, ELKLOCK, 'heard', unit, '--by',
+                                'elkbench: the stall branch ended, usb-cycle did not see the power cycle'],
+                               env=s.env(), capture_output=True, timeout=30, **NOWIN)
+            job.listening = None
+        if w.returncode != 0 or elklock.stalled(unit):
+            say('power cycle NOT seen on USB (usb-cycle exit %s: %s): the %s stays marked stalled, nothing '
+                'was opened or reflashed' % (w.returncode, wsaid[-1] if wsaid else 'no output', unit))
+            say('next: %s power cycles it by hand, then stall_cycle (or %s runs `elklock unstall %s` after a '
+                'power cycle nobody watched)' % (PERSON, PERSON, unit))
+            st['cycled'] = False
+            return STALL_EXIT, '\n'.join(wsaid) + '\n'
+        st['cycled'] = True
+        say('power cycled by hand: %s' % next((l for l in reversed(wsaid) if l.startswith('power-cycled')),
+                                               wsaid[-1] if wsaid else ''))
+        # readback: it answers, on which OS; its screen; stats twice on an analoghealth build
+        rlog = os.path.join(ev, 'readback.log')
+        ok, out = self.stall_readback(s, unit, img, ev, rlog)
+        for l in out:
+            say(l)
+        return (0 if ok else 1), ''
+
+    def stall_readback(self, s, unit, img, ev, rlog):
+        """After the power cycle of a stalled unit: -> (ok, lines)."""
+        lines = []
+        env = s.env()
+        r = subprocess.run([sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, '-m', 'elkflash', 'wait',
+                            '--port', UNITS[unit]['port'], '--timeout-total', '90'],
+                           cwd=ELKFLASH, env=env, capture_output=True, text=True, timeout=300, **NOWIN)
+        with open(rlog, 'a', encoding='utf-8') as fh:
+            fh.write('$ elkflash wait\n%s%s\n' % (r.stdout, r.stderr))
+        said = [l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]
+        if r.returncode:
+            return False, lines + ['readback FAILED: it does not answer after the power cycle (%s)'
+                                   % (said[-1] if said else 'exit %d' % r.returncode)]
+        lines.append('readback: ' + next((l for l in said if l.startswith('back after')), said[-1]))
+        runner_kind = UNITS[unit].get('runner')
+        if runner_kind is True and RUNNER:
+            digest = sha256(img) if img and os.path.isfile(img) else None
+            no_stats = digest is None or any(os.path.exists(p) and sha256(p) == digest
+                                             for p in UNITS[unit].get('stock', []) + UNITS[unit].get('no_stats', []))
+            steps = 'shot stall-readback.png' + ('' if no_stats else '; stats; wait %d; stats' % STALL_STATS_GAP)
+            cmd = [sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, RUNNER] + port_args(unit) + \
+                ['--quiet', '--log', rlog, 'do', steps, '--out', ev]
+            r = subprocess.run(cmd, cwd=ANALOGHEALTH, env=env, capture_output=True, text=True,
+                               timeout=STALL_STATS_GAP + 180, **NOWIN)
+            said = [l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]
+            if r.returncode:
+                return False, lines + ['readback FAILED at its steps (%s): %s' % (
+                    steps, said[-1] if said else 'exit %d' % r.returncode)]
+            lines.append('readback: %s (%s)' % (steps, os.path.join(ev, 'stall-readback.png')))
+            with open(rlog, encoding='utf-8', errors='replace') as fh:
+                stats = [l.strip() for l in fh.read().splitlines() if 'cpu' in l.lower()]
+            lines += ['  ' + l for l in stats[-2:]]
+        else:
+            lines.append('readback: no screen or stats on the %s (no analogrun): the answer above only' % unit)
+        return True, lines
+
+    def t_stall_cycle(self, s, a):
+        """A unit elklock marks as stalled: the stall branch alone (the person power cycles it by
+        hand while elkbench watches it on USB, then the readback), e.g. after a stall branch that
+        did not see the power cycle."""
+        u = a.get('unit')
+        self.unit(u)
+        h = elklock.holder(u)
+        if not elklock.mine(h, session=s.sid):
+            raise Refused('claim %s first (claim tool): %s' % (u, elklock.describe(u, h)))
+        if not elklock.stalled(u):
+            raise Refused('the %s is not marked as stalled: nothing to do' % u)
+        if any(j.unit == u and j.target == 'hardware' for j in self.running()):
+            raise Refused('a hardware run on the %s is still going' % u)
+        img = os.path.abspath(a['image']) if a.get('image') else None
+        port = self.busy_port(u, 'hardware', 'stall_cycle')
+        job = Job(s, 'flash', u, 'hardware', 'stall cycle')
+        job.stall = {'image': os.path.basename(img) if img else None, 'lines': []}
+        folder = s.folder(u)
+
+        def branch(rc, out):
+            return self.stall_branch(s, u, job, folder, img)
+        branch.__name__ = 'stall branch: power cycle by hand, watched on USB, then readback'
+
+        def done(job, rc, out):
+            job.state = 'pass' if rc == 0 else 'fail'
+            job.lines = ['STALL BRANCH on the %s' % u] + ['  ' + l for l in job.stall['lines']] + \
+                ['evidence: %s' % job.stall.get('dir')]
+            if job.stall.get('cycled'):
+                left = s.os_left.get(u)
+                if left and 'STALLED' in left[0] and img:
+                    s.os_left[u] = (os.path.basename(img), self.is_stock(u, sha256(img)), sha256(img))
+                s.done.setdefault(u, []).append('stall cycle %s' % job.state.upper())
+        return self.start(job, [branch], ELKFLASH, done, port)
 
     def digiemu_check(self, s, unit, img, digest, folder):
         """The Digitone's emulator gate: digiemu's own firmware check (emu.fwcheck: the
@@ -7083,6 +7628,8 @@ class Daemon:
         each of several hardware plans once, side by side, each on a fresh emulator (resuming its
         setup snapshot where it has snapshot-after), and a run that passes is recorded like
         run_plan's. Plans whose pass still stands are left out (unless force)."""
+        if any(a.get(k) is not None for k in TIMING_OPTS):
+            raise Refused('batch runs have no timing option or CPU gate yet: run_plan with timing (one plan at a time)')
         if a.get('stop'):
             j = self.jobs.get(a['stop'])
             if not j or not j.batch or j.sess is not s:
@@ -7870,6 +8417,16 @@ RESTORES = lambda: {'type': 'array', 'items': {'type': 'object', 'properties': {
     'unit': {'type': 'string'}, 'image': {'type': 'string', 'description': 'an image that exists now'},
     'take': {'type': 'string', 'description': 'instead of image: the name a recall_take under this go '
                                               'writes (the session run folder\'s {take}.bin)'}}}}
+TIMING = lambda: dict(
+    timing={'type': 'string', 'enum': ['off', 'unit', 'exact'],
+            'description': 'emulator: analog-emu DTEMU_TIMING for a fresh emulator (default: the plan\'s timing =, '
+                           'else config.toml [emulator] timing, else not set). unit/exact on the Rytm also run the '
+                           'Sidecar\'s Overbridge stream and the CPU gate'},
+    stream={'type': 'boolean', 'description': 'with timing: the Sidecar\'s Overbridge stream (Rytm; default on)'},
+    cpu_gate={'type': 'boolean', 'description': 'with timing: analoghealth stats after boot settles; fail at '
+                                                'cpu_fail %, risk above cpu_warn % (default on)'},
+    cpu_warn={'type': 'number', 'description': 'CPU % above which a run passes with a margin risk (default 90)'},
+    cpu_fail={'type': 'number', 'description': 'CPU % at or above which a run fails (default 95)'})
 EMU_BUILD = lambda: {'type': 'string', 'description': 'emulator only: boot a fresh emulator of this OS '
                                                      '.syx first (replaces yours), instead of an emulator call'}
 TOOLS = [
@@ -7954,6 +8511,14 @@ TOOLS = [
                'time out and nothing may drive the unit (no keys, MIDI, screenshots, flash, restore or '
                'release). Put the unit in the state to hear first; a plan uses its own listen step.' % PERSON,
      S(unit=UNIT(), what={'type': 'string', 'req': True, 'description': 'what to listen for, as you tell them'})),
+    ('stall_cycle', 'A unit elklock marks as STALLED on its restart after a flash (elkflash exit 5): %s reads '
+                    'its screen and power cycles it by hand (the run waits as at a power-cycle step: listen_done '
+                    'on their "done"), elkflash usb-cycle watches it leave USB and come back (that clears the '
+                    'mark), then the readback (ping and OS, shot, stats twice on analoghealth builds). A flash '
+                    'that stalls runs this by itself; call it when that branch did not see the power cycle. '
+                    'Nothing is reflashed.' % PERSON,
+     S(unit=UNIT(), image={'type': 'string', 'description': 'the OS file the stalled flash wrote (for the '
+                                                           'stats choice and the OS left)'})),
     ('listen_done', 'End a listening test (yours, or a plan waiting at a listen or power-cycle step) only when '
                     '%s has said in the thread that they have finished (or that the power cycle is done): pass '
                     'the id of that reply. Without one, the client asks them.' % PERSON,
@@ -7974,7 +8539,8 @@ TOOLS = [
        usb_audio={'type': 'boolean', 'description': 'Rytm: start it with analog-emu --usb-audio: USB CONFIG becomes '
                                                     'USB AUDIO/MIDI at 9 s and its class-compliant host enumerates '
                                                     'and plays (ad-hoc checks; a plan switches USB CONFIG with keys '
-                                                    'and plays with usb-audio play SECS steps)'})),
+                                                    'and plays with usb-audio play SECS steps)'},
+       **TIMING())),
     ('run_plan', 'Run a test plan (analogrun run, format 1) in the background; returns a run_id. target '
                  'emulator records the pass a hardware run needs; hardware needs the claim and an approval token. '
                  'A plan\'s power-cycle steps power the emulator off (its OS saves to the card) and cold-boot it; '
@@ -7989,7 +8555,8 @@ TOOLS = [
                                                'start START (or fresh), for a plan whose start runs a gate batch '
                                                'cannot run (power-cycle or mods steps). With build, a fresh emulator '
                                                'builds the start first; without, the plan runs on the emulator a '
-                                               'start run of the same start left (M1, the base over itself, M2)'})),
+                                               'start run of the same start left (M1, the base over itself, M2)'},
+       **TIMING())),
     ('flash', 'Flash an OS .syx with elkflash (--no-confirm --wait) in the background; returns a run_id. '
               'Hardware: claim, a passing emulator flash of the same file over the same OS, and an approval token.',
      S(unit=UNIT(), image={'type': 'string', 'req': True}, target=TARGET(), approval={'type': 'string'},

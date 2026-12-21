@@ -41,6 +41,8 @@ test slots 121-128. A setup with other rules keeps its own copies.
 | `testslot` | a new test project `~T START` (CREATE NEW, then SAVE PROJECT AS into 121), active, an unsaved change from knob A, track 1's TRIG page open |
 | `occupied` | slots 121-128 holding `~T OCC1`-`~T OCC8` (SAVE PROJECT AS copies of the card's project); the last copy, in 128, is the active project |
 | `testslot-cleared` | `testslot`, then slot 121 cleared through the data store, as every release with `clear_at_release` leaves a unit: `~T START` still the working project, 121 empty with the active-project marker on it |
+| `boot-prompts` | a fresh card with the first-boot prompts (missing calibration, no factory samples) answered NO; the base for starts that put data |
+| `sc053-baseline-v2` | slot 122 holding `~T SRCKNOB`, a project saved by Sidecar 0.5.3, put with a name into the empty slot (base boot-prompts; the fixture file is kept out of git); `data = put PATH FILE "~T NAME"` takes an optional slot name |
 
 Every Digitone hardware plan starts from empty test slots: the Digitone templates say
 `start = testslot-cleared`, so a gate batch runs each one's own run from that start, and the
