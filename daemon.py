@@ -6880,7 +6880,8 @@ class Daemon:
                     'STALL BRANCH: the %s stalled on its restart (on USB %s s after the commit, never left); '
                     'nothing was reflashed' % (a['unit'], st.get('after', '45'))] + \
                     ['  ' + l for l in st['lines']] + ['evidence: %s' % st['dir'], 'log: %s' % flog,
-                                                        'record the stall in the KB hardware-tests row']
+                                                        'record the stall in the KB hardware-tests row'] + \
+                    ([os_note] if os_note else [])
             if tgt == 'hardware' and job.stall and not job.stall.get('cycled'):
                 # still stalled: the OS on it is the new one, but nothing can be read or sent
                 s.os_left[a['unit']] = ('%s written, STALLED on its restart (power cycle by hand, then '
