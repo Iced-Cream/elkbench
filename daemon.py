@@ -1195,6 +1195,9 @@ class Session:
         self.mods_dots = set()            # (unit, target) where a /mods listing showed a dot file (.armed): only
                                           # a DL_TEST_ARMED 0.1 route lists them, so only then is not=.NAME shown
         self.flashed_at = {}              # unit -> step no of this session's last hardware flash
+        self.telos_ev = {}                # unit -> hardware TELOS evidence for release (note_telos): {'writes':
+                                          # {name: step no}, 'seen': {name: (step no, gone?, how)}, 'list':
+                                          # (step no, {names}, how) of the last whole TELOS list}
         self.din_claims = {}              # DIN interface device (din-NAME) -> the unit it was claimed for
         self.din_pending = []             # hardware runs' DIN probes not read yet: {unit, devs, result}
         self.din_kept = set()             # interfaces a probe found a unit on (kept until its release)
@@ -3047,6 +3050,16 @@ class Daemon:
         for u in mine:
             if (u, 'hardware') not in s.mods_saved:
                 continue
+            if self.left_stock(s, u):
+                # stock has no TELOS and no /mods route to write it back by (decided 2026-12-21)
+                line = ('/mods/active NOT written back: it was saved before the run\'s first write, and stock %s '
+                        'has no TELOS or /mods route to set it back by' % s.os_left[u][0])
+                if not (a.get('accept_stock_cleared') or a.get('accept_drive_left')):
+                    raise Refused('%s: %s, so the claim is kept. Flash a loader build and release there, or check '
+                                  'by hand and pass accept_stock_cleared, the note saying how you know' % (u, line))
+                restored[u] = line + ' (accepted)'
+                s.mods_saved.pop((u, 'hardware'), None)
+                continue
             log = []
             try:
                 self.check_connected(u, 'hardware')
@@ -3087,21 +3100,63 @@ class Daemon:
             # is proved gone by that record (stock cannot list /mods); without one, release still lists
             proved, lines = self.mods_gone_proof(s, u, paths)
             left = [p for p in paths if p not in proved]
+            # a TELOS put (the manifest's top files) that this session's later TELOS list, READ or DELETE
+            # showed gone, with no write to it after, is gone: nothing to delete (decided 2026-12-21)
+            seen = [(f, self.telos_gone(s, u, f[len('/mods/'):])) for f in files]
+            shown = [f for f, how in seen if how]
+            lines += ['%s gone: %s of this session showed it gone after its last put' % (f, how)
+                      for f, how in seen if how]
+            files_left = [f for f in files if f not in shown]
+            unproven = []
+            if self.left_stock(s, u):
+                # stock has no TELOS and no /mods route: what no evidence shows gone is judged, not asked
+                unproven = [p for p in left if p.startswith('/mods/')] + files_left
+                left = [p for p in left if p not in unproven]
+                files_left = []
+                why = dict(self.telos_unproven(s, u))
+                lines += ['%s NOT shown gone: %s, and stock %s cannot delete or list it' % (
+                    p, why.get(p) or 'no evidence of this session', s.os_left[u][0]) for p in unproven]
             ok, more = self.remove_drive_items(s, u, left) if left else (True, [])
             lines += more
-            if files:
-                k, more = self.remove_manifest_files(s, u, files)
-                ok, lines, paths = ok and k, lines + more, paths + files
+            if files_left:
+                k, more = self.remove_manifest_files(s, u, files_left)
+                ok, lines = ok and k, lines + more
+            paths = paths + files
             if not ok and not a.get('accept_drive_left'):
                 raise Refused('%s: the run\'s +Drive items are not all removed, so the claim is kept: %s. Fix '
                               'it and release again, or say why in the note and pass accept_drive_left'
                               % (u, '; '.join(lines)))
-            drive[u] = (ok, paths, lines, proved)
+            if unproven and not (a.get('accept_stock_cleared') or a.get('accept_drive_left')):
+                raise Refused('%s: stock %s is on the unit (no TELOS, no /mods route), and this session has no '
+                              'evidence that the run\'s items are gone, so the claim is kept: %s. Each would stay on the +Drive for the '
+                              'next loader OS. Flash a loader build and release there, or check by hand and pass '
+                              'accept_stock_cleared, the note saying how you know' % (
+                                  u, s.os_left[u][0], '; '.join(l for l in lines if 'NOT shown gone' in l)))
+            how = (['ls'] if len(proved) + len(shown) + len(unproven) < len(paths) else []) + \
+                (['mods-remove listed gone before the stock flash'] if proved else []) + \
+                (['TELOS read-back in the run'] if shown else [])
+            drive[u] = (ok and not unproven, paths, lines, how)
         # telos store-send: a .store.new this session sent and no restart put in place is dropped (DELETE of
         # the pending file, never the live .store)
         dropped = {}
         for u in mine:
             if (u, 'hardware') not in s.store_sent:
+                continue
+            how = self.telos_gone(s, u, '.store.new')
+            if how:                  # read back gone after the last write to it: nothing to drop
+                s.store_sent.discard((u, 'hardware'))
+                dropped[u] = 'no .store.new pending: %s after this session\'s last write to it' % how
+                continue
+            if self.left_stock(s, u):
+                line = ('.store.new NOT shown gone: stock %s has no TELOS to DELETE or READ it, and no READ '
+                        '.store.new NOT_FOUND or DELETE of this session came after its last store-send or .store '
+                        'put' % s.os_left[u][0])
+                if not a.get('accept_stock_cleared'):
+                    raise Refused('%s: %s, so the claim is kept: the next loader boot would put it in place. Flash '
+                                  'a loader build and release there, or check by hand and pass accept_stock_cleared, '
+                                  'the note saying how you know' % (u, line))
+                s.store_sent.discard((u, 'hardware'))
+                dropped[u] = line + ' (accept_stock_cleared)'
                 continue
             log = []
             try:
@@ -3165,10 +3220,9 @@ class Daemon:
                 out.append('%s: %s' % (u, owner[u]))
                 note_u += '; ' + owner[u]
             if u in drive:
-                ok, paths, lines, proved = drive[u]
+                ok, paths, lines, how = drive[u]
                 out += ['%s: %s' % (u, l) for l in lines]
-                how = '; '.join((['ls'] if len(proved) < len(paths) else []) +
-                                (['mods-remove listed gone before the stock flash'] if proved else []))
+                how = '; '.join(how) or 'nothing left to remove'
                 note_u += '; +Drive %s %s' % (', '.join(paths), 'removed (%s)' % how if ok else
                                               'NOT ALL REMOVED: ' + '; '.join(lines))
                 self.drive_removed(s, u)
@@ -3206,6 +3260,7 @@ class Daemon:
             s.os_left.pop(u, None)
             s.flashed_at.pop(u, None)
             s.mods_gone.pop(u, None)
+            s.telos_ev.pop(u, None)
         return out
 
     def mods_gone_proof(self, s, u, paths):
@@ -3706,7 +3761,10 @@ class Daemon:
                 ('\n  TELOS PUT names: on a loader answering TELOS protocol 2 (no /mods route) each is recorded in the '
                  'claim\'s /mods manifest before the upload, /mods/active is saved by READ before the first put or set, '
                  'and AT RELEASE the run\'s ~T entries are set back by TELOS SET, active read back, and each name '
-                 'deleted by TELOS DELETE and shown gone in the TELOS list' if any(
+                 'deleted by TELOS DELETE and shown gone in the TELOS list (protocol 2 and 3: modsgate asks INFO at '
+                 'each put). A name, or a pending .store.new, that a later TELOS list, READ or DELETE of the run '
+                 'showed gone, with no write to it after, needs no DELETE. A FLASH ONTO STOCK is refused while one is '
+                 'not shown gone (stock has no TELOS), and on stock release judges them by that evidence' if any(
                      modsteps.op_of(l) == 'telos' and modsteps.words(l)[1:2] in (['put'], ['set'])
                      for l in info['mods_steps']) else '') +
                 ('\n  /mods/.armed: planted by mods-plant-armed (a DL_TEST_ARMED loader build only); the next boot '
@@ -5054,7 +5112,104 @@ class Daemon:
         r = run_tree(cmd, timeout, cwd=os.path.dirname(os.path.abspath(gate)), env=env)
         log.append('$ modsgate %s -> exit %d\n%s%s' % (' '.join(os.path.basename(x) if os.path.isabs(x) else x
                                                                for x in args), r.returncode, r.stdout, r.stderr))
+        if tgt == 'hardware' and args and args[0] == 'telos':
+            self.note_telos(s, unit, list(args), r.returncode, r.stdout or '')
         return r.returncode, r.stdout + (r.stderr.splitlines()[-1] + '\n' if r.timed_out else '')
+
+    def note_telos(self, s, unit, args, rc, out):
+        """Every hardware TELOS call (a plan's telos steps, owner-mods clear and put-back, release) leaves
+        evidence for release (decided 2026-12-21, after T735's release on stock): INFO's protocol goes to
+        unit-state (run start's INFO too, so the go's owner gate sees it); a put, an abort or a store-send
+        is a write to its name (a put --as .store, and every store-send, OK or not, to .store.new); a
+        DELETE answered OK or NOT_FOUND, a READ answered OK or NOT_FOUND, and a whole TELOS list (OK, not
+        --short, under MODS_LIST_TRUST entries) say whether a name is there. Emulator calls are never
+        evidence."""
+        op = args[1] if len(args) > 1 else ''
+        ev = s.telos_ev.setdefault(unit, {'writes': {}, 'seen': {}, 'list': None})
+        n, at = next(s.steps), time.strftime('%H:%M:%S')
+        res = next((l.strip().split() for l in reversed(out.splitlines())
+                    if l.startswith('TELOS %s ' % op.upper())), [])
+        word = res[2] if len(res) > 2 and not rc else None
+        if op == 'info':
+            m = re.search(r'^TELOS INFO OK\b.*\bprotocol=(\d+)', out, re.M)
+            if not rc and m:          # what the go of an owner-mods plan checks (owner_clear_gate)
+                write_json(os.path.join(STATE, 'unit-state', unit + '-telos.json'),
+                           {'protocol': int(m.group(1)), 'time': time.time()})
+        elif op in ('put', 'abort') and len(args) > 2:
+            rest = args[2:]
+            name = rest[rest.index('--as') + 1] if '--as' in rest[:-1] else os.path.basename(rest[0])
+            ev['writes']['.store.new' if name == '.store' else name] = n
+        elif op == 'store-send':
+            ev['writes']['.store.new'] = n
+        elif op == 'format':          # FORMAT (OK or not) may have changed any name
+            for k in list(ev['seen']) + (sorted(ev['list'][1]) if ev['list'] else []):
+                ev['writes'][k] = n
+            ev['list'] = None
+        elif op in ('delete', 'read') and len(args) > 2 and word in ('OK', 'NOT_FOUND'):
+            ev['seen'][args[2]] = (n, op == 'delete' or word == 'NOT_FOUND',
+                                   'TELOS %s %s at %s' % (op.upper(), word, at))
+        elif op == 'list' and '--short' not in args and word == 'OK':
+            ents = telos_rows(out)
+            if len(ents) < MODS_LIST_TRUST:
+                ev['list'] = (n, set(ents), 'a whole TELOS list (%d entr%s) at %s' % (len(ents), 'y' if len(ents) == 1 else 'ies', at))
+
+    def telos_gone(self, s, unit, name):
+        """-> how this session's hardware TELOS evidence shows `name` gone (a ~T name, or .store.new), or
+        None: the latest DELETE, READ or whole list that speaks of it, if it came after the last write to
+        it, and says gone. A later write voids it; no evidence is no proof."""
+        ev = s.telos_ev.get(unit) or {}
+        w = (ev.get('writes') or {}).get(name, 0)
+        cands = [c for c in [(ev.get('seen') or {}).get(name)] if c]
+        if ev.get('list') and not name.startswith('.'):
+            cands.append((ev['list'][0], name not in ev['list'][1], ev['list'][2]))
+        cands = [c for c in cands if c[0] > w]
+        if not cands:
+            return None
+        n, gone, how = max(cands)
+        return how if gone else None
+
+    def left_stock(self, s, unit):
+        """-> True when this session's last hardware flash of `unit` left stock on it: no TELOS, no /mods
+        route. (A TELOS INFO NOREPLY alone is not stock: a loader before TELOS answers so too.)"""
+        left = s.os_left.get(unit)
+        return bool(left and left[1] and s.flashed_at.get(unit) is not None)
+
+    def telos_unproven(self, s, unit):
+        """The run's TELOS and /mods items on `unit` a stock OS could not remove or show gone, with no
+        evidence of this session that they are: [(item, why)]. The claim manifest's top files (TELOS puts)
+        by telos_gone; a pending .store.new after an OK store-send by telos_gone; the /mods folders a go
+        named or the manifest holds by a hardware mods-remove that listed them gone (s.mods_gone)."""
+        out = []
+        if (unit, 'hardware') in s.mods_saved:
+            out.append(('/mods/active', 'saved before the run\'s first write and not written back yet '
+                                        '(mods-active restore, or an owner-mods put-back)'))
+        folders, files = claim_mods_items(unit)
+        for f in files:
+            if not self.telos_gone(s, unit, f[len('/mods/'):]):
+                out.append((f, 'no TELOS LIST, READ or DELETE of this session after its last put shows it gone'))
+        if (unit, 'hardware') in s.store_sent and not self.telos_gone(s, unit, '.store.new'):
+            out.append(('.store.new', 'no READ .store.new NOT_FOUND or DELETE of this session after its last '
+                                      'store-send or .store put'))
+        gone = s.mods_gone.get(unit) or {}
+        for p in self.drive_to_remove(s, unit) + [p for p in folders if p not in self.drive_to_remove(s, unit)]:
+            if p.startswith('/mods/') and not any(p == g or p.startswith(g + '/') for g in gone):
+                out.append((p, 'no mods-remove of this session listed it gone'))
+        return out
+
+    def check_telos_before_stock(self, s, unit, sha, what, accept):
+        """A hardware flash onto stock while the run's TELOS or /mods items are not shown gone is
+        refused (decided 2026-12-21): stock has no TELOS and no /mods route, so release could not remove
+        or list them after it. accept_stock_cleared flashes anyway; release then judges the same items
+        and needs accept_stock_cleared again."""
+        if accept or not self.is_stock(unit, sha):
+            return
+        left = self.telos_unproven(s, unit)
+        if left:
+            raise Refused('%s refused: it puts stock on the %s, which has no TELOS and no /mods route, and the '
+                          'run\'s items are not shown gone yet: %s. Remove them or show them gone first on this '
+                          'loader (telos delete NAME, a whole telos list, telos read .store.new expect=NOT_FOUND, '
+                          'mods-remove), or pass accept_stock_cleared to flash anyway (release then needs it too, '
+                          'the note saying why)' % (what, unit, '; '.join('%s: %s' % x for x in left)))
 
     def mods_in_use(self, s, unit, tgt, log, folder, step):
         """-> the /mods paths of a mods-put step's files that the loader holds in use (drive-loader-ar2
@@ -5158,10 +5313,7 @@ class Daemon:
         or a port that failed), so the route path as before."""
         rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'info', timeout=60)
         m = re.search(r'^TELOS INFO OK\b.*\bprotocol=(\d+)', out or '', re.M)
-        if not rc and m:
-            if tgt == 'hardware':         # what the go of an owner-mods plan checks (owner_clear_gate)
-                write_json(os.path.join(STATE, 'unit-state', unit + '-telos.json'),
-                           {'protocol': int(m.group(1)), 'time': time.time()})
+        if not rc and m:                  # (modsgate's note_telos keeps the hardware answer in unit-state)
             return int(m.group(1))
         if re.search(r'^TELOS INFO NOREPLY\b', out or '', re.M) or (not rc and 'TELOS INFO' not in (out or '')):
             return 0                         # no TELOS answer: a loader before TELOS, or stock
@@ -6066,6 +6218,8 @@ class Daemon:
                               'target emulator first')
             if info['flash']:
                 self.check_owner_not_cleared(unit, 'plan %s (it flashes)' % info['name'])
+                self.check_telos_before_stock(s, unit, info['flash_sha'], 'plan %s (it flashes)' % info['name'],
+                                              a.get('accept_stock_cleared'))
             if info.get('owner_clear'):     # go scope: the clear stage checks the store against the pass
                 info['owner_role'] = ep.get('owner_start') or 'cleared'
                 info['go'] = a.get('approval')
@@ -6306,6 +6460,8 @@ class Daemon:
         if tgt == 'hardware':
             self.check_hardware(s, [a['unit']])
             self.check_owner_not_cleared(a['unit'], 'flash %s' % os.path.basename(img))
+            self.check_telos_before_stock(s, a['unit'], d, 'flash %s' % os.path.basename(img),
+                                          a.get('accept_stock_cleared'))
             if not self.flash_pass(a['unit'], d, self.os_on_unit(s, a['unit'], a.get('over'))):
                 raise Refused('this file has not flashed over the OS on the unit and booted in the %s emulator: '
                               'flash target emulator first, on an emulator booted on that OS' % a['unit'])
@@ -7735,7 +7891,12 @@ TOOLS = [
        accept_slots_left={'type': 'boolean', 'description': 'release although the test slots could not be '
                                                              'emptied (say why in note)'},
        accept_drive_left={'type': 'boolean', 'description': 'release although the run\'s +Drive items could '
-                                                             'not all be removed (say why in note)'})),
+                                                             'not all be removed (say why in note)'},
+       accept_stock_cleared={'type': 'boolean', 'description': 'on stock (no TELOS, no /mods route): release '
+                                                                'although no evidence of this session shows a run '
+                                                                'TELOS put, /mods folder or pending .store.new gone; '
+                                                                'it waives the proof, it does not clear the +Drive '
+                                                                '(say in note how you know)'})),
     ('status', 'This session\'s claims and runs, or one run (run_id): waits until that run ends '
                '(up to wait_s) and gives its verdict. Call it again if it still answers running.',
      S(run_id={'type': 'string'},
@@ -7820,6 +7981,9 @@ TOOLS = [
                  'on the unit the run waits at each until the person has done it by hand (status says so).',
      S(plan={'type': 'string', 'req': True, 'description': 'the hardware plan file (an emulator twin is made for you)'},
        target=TARGET(), approval={'type': 'string'}, build=EMU_BUILD(),
+       accept_stock_cleared={'type': 'boolean', 'description': 'hardware: flash stock although the run\'s TELOS '
+                                                                'or /mods items are not shown gone (release then '
+                                                                'needs accept_stock_cleared too)'},
        record_refs={'type': 'boolean', 'description': 'emulator only: save the reference screens'},
        start={'type': 'string', 'description': 'emulator only: record this run as the plan\'s run from built-in '
                                                'start START (or fresh), for a plan whose start runs a gate batch '
@@ -7829,7 +7993,10 @@ TOOLS = [
     ('flash', 'Flash an OS .syx with elkflash (--no-confirm --wait) in the background; returns a run_id. '
               'Hardware: claim, a passing emulator flash of the same file over the same OS, and an approval token.',
      S(unit=UNIT(), image={'type': 'string', 'req': True}, target=TARGET(), approval={'type': 'string'},
-       over=OVER(), build=EMU_BUILD())),
+       over=OVER(), build=EMU_BUILD(),
+       accept_stock_cleared={'type': 'boolean', 'description': 'hardware: flash stock although the run\'s TELOS '
+                                                                'or /mods items are not shown gone (release then '
+                                                                'needs accept_stock_cleared too)'})),
     ('batch', 'Emulator only (Rytm, A4; Digitone, Digitakt at most 3 at a time): run a plan or a flash many times across variants, each run on a '
               'fresh emulator of its own, a few at a time, round by round in shuffled order; returns a '
               'run_id. status gives progress, then a line per variant (pass count, 95% range), Fisher p '

@@ -132,6 +132,12 @@ if op == 'telos':
         n = os.path.basename(rest[1])
         ents[n] = {'on': int('--on' in rest), 'data': open(rest[1], 'rb').read().hex()}
         print('TELOS PUT OK %s' % n)
+    elif sub == 'store-send':                # protocol 3: kept as .store.new for the next boot
+        T.setdefault('files', {})['.store.new'] = open(rest[1], 'rb').read().decode('latin-1')
+        print('TELOS STORE-SEND OK .store')
+    elif sub == 'restart':                   # the boot puts a pending .store.new in place
+        T.setdefault('files', {}).pop('.store.new', None)
+        print('TELOS RESTART OK')
     json.dump(T, open(tp, 'w'))
     sys.exit(0)
 if op == 'ls':
@@ -3647,17 +3653,268 @@ class InProcess(unittest.TestCase):
         self.assertNotIn('rytm', self.s.mods_gone)
 
     def test_release_on_stock_without_record_refuses(self):
-        """A removal before an earlier flash, not the last one, proves nothing: release lists /mods,
-        which stock cannot, and keeps the claim."""
+        """A removal before an earlier flash, not the last one, proves nothing: on stock, which cannot
+        list /mods, release asks nothing of the unit, names the folder not shown gone and keeps the
+        claim; accept_stock_cleared is the owner's choice it names."""
         res, ran, _note = self.release_after_mods_remove(flash_after=False)
-        self.assertIn(('ls',), ran)
+        self.assertEqual(ran, [])
         self.assertIn('claim is kept', res)
+        self.assertIn('/mods/~T BASE NOT shown gone', res)
+        self.assertIn('accept_stock_cleared', res)
         self.assertTrue(daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid))
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
 
     def test_release_mods_put_after_remove_voids_record(self):
         res, ran, _note = self.release_after_mods_remove(put_again=True)
-        self.assertIn(('ls',), ran)
+        self.assertEqual(ran, [])
+        self.assertIn('/mods/~T BASE NOT shown gone', res)
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
+
+    def telos_run_then_stock(self, tgt='hardware', put_after=False, read_store=True, stock=True, accept=False):
+        """T735 (2026-12-21) as it ran: the stored pre-go INFO says protocol 2, run start's INFO answers 3;
+        two ~T puts (the write policy records them in the claim manifest), the Mod Shop view replaces them
+        (not through modsgate), the successors deleted, a whole TELOS list with neither, a store-send, a
+        restart, READ .store.new NOT_FOUND; then the flash onto stock and release, where nothing answers
+        TELOS. tgt: whose calls those were (an emulator pass is no evidence). -> (pre-flash refusal or
+        None, release result or Refused text, the modsgate calls release made, the handoff note)"""
+        d = tempfile.mkdtemp(dir=TMP)
+        tp = os.path.join(d, 'telos.json')
+        with open(tp, 'w') as fh:
+            json.dump(dict(protocol=3, entries={}, files={}), fh)
+        a_, b_ = '~T comp-preview-1.0.elemod', '~T velocity-humanise-1.1.elemod'
+        for n in (a_, b_, 'store-a'):
+            with open(os.path.join(d, n), 'wb') as fh:
+                fh.write(b'mod')
+        saved_env = os.environ.get('FAKE_TELOS')
+        os.environ['FAKE_TELOS'] = tp
+        os.environ['FAKE_MODS'] = os.path.join(d, 'mods.json')    # the route's stand-in: never used here
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump({}, fh)
+        info_p = os.path.join(daemon.STATE, 'unit-state', 'rytm-telos.json')
+        daemon.write_json(info_p, {'protocol': 2, 'time': 0})       # the last hardware INFO before the go
+        self.addCleanup(lambda: os.path.exists(info_p) and os.remove(info_p))
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],
+                       env=self.s.env(), capture_output=True)
+        nonce = daemon.elklock.holder('rytm')['nonce']
+        mpath = os.path.join(daemon.elklock.DIR, 'manifests', '%s.json' % nonce)
+        os.makedirs(os.path.dirname(mpath), exist_ok=True)
+        with open(mpath, 'w', encoding='utf-8') as fh:     # modsgate's put records these (INFO 3 >= 2)
+            json.dump({'claim': nonce, 'files': {a_: {'put': 't'}, b_: {'put': 't'}}, 'folders': {}}, fh)
+        real_cmd, real_gate = self.d.mods_cmd, daemon.MODSGATE
+        self.d.mods_cmd = lambda s, unit, t, *args: real_cmd(s, unit, 'emulator', *args)  # the stand-in
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
+        daemon.MODSGATE = os.path.join(TMP, 'fake-modsgate.py')
+        call = lambda *a: self.d.modsgate(self.s, 'rytm', tgt, [], *a)       # noqa: E731
+
+        def shop_replaces():
+            with open(tp) as fh:
+                T = json.load(fh)
+            for old, new in ((a_, '~T comp-preview-1.1.elemod'), (b_, '~T velocity-humanise-1.2.elemod')):
+                T['entries'][new] = T['entries'].pop(old)
+            with open(tp, 'w') as fh:
+                json.dump(T, fh)
+        try:
+            call('telos', 'info')
+            if tgt == 'hardware':
+                self.assertEqual(daemon.read_json(info_p, {})['protocol'], 3)   # run start's INFO is kept
+            call('telos', 'put', os.path.join(d, b_), '--on')
+            call('telos', 'put', os.path.join(d, a_))
+            shop_replaces()
+            call('telos', 'delete', '~T comp-preview-1.1.elemod')
+            call('telos', 'delete', '~T velocity-humanise-1.2.elemod')
+            call('telos', 'list', '--short')                    # a short list is no proof
+            call('telos', 'list')
+            call('telos', 'store-send', os.path.join(d, 'store-a'))
+            self.s.store_sent.add(('rytm', 'hardware')) if tgt == 'hardware' else None
+            call('telos', 'restart')
+            if read_store:
+                call('telos', 'read', '.store.new', '--out', os.path.join(d, 'pending.bin'))
+            if put_after:
+                call('telos', 'put', os.path.join(d, a_))
+        finally:
+            self.d.mods_cmd, daemon.MODSGATE = real_cmd, real_gate
+            del self.d.emu_port
+            if saved_env is None:
+                os.environ.pop('FAKE_TELOS', None)
+            else:
+                os.environ['FAKE_TELOS'] = saved_env
+        if tgt != 'hardware':                    # the session's hardware store-send, for release
+            self.s.store_sent.add(('rytm', 'hardware'))
+        os_file = 'stock.syx' if stock else 'test-build.syx'
+        sha = daemon.sha256(os.path.join(TMP, 'os', os_file))
+        try:
+            self.d.check_telos_before_stock(self.s, 'rytm', sha, 'plan F2 (it flashes)', False)
+            pre = None
+        except daemon.Refused as e:
+            pre = str(e)
+        self.s.os_left['rytm'] = (os_file, stock, sha)
+        self.s.flashed_at['rytm'] = next(self.s.steps)
+        ran = []
+
+        def fake(cmd, **kw):                    # stock: no TELOS, no /mods route
+            args = tuple(cmd[cmd.index(daemon.MODSGATE) + 3:])
+            ran.append(args)
+            if args[:1] == ('telos',):
+                return subprocess.CompletedProcess(cmd, 2, 'TELOS %s NOREPLY no reply (seq 1) within 30 s\n'
+                                                   % args[1].upper(), '')
+            return subprocess.CompletedProcess(cmd, 2, 'REFUSED: the unit refused command 0x5c: Error: Could not '
+                                                       'resolve path\n', '')
+        saved = daemon.MODSGATE, daemon.subprocess.run, daemon.clears_at_release
+        daemon.MODSGATE = os.path.join(TMP, 'modsgate.py')
+        with open(daemon.MODSGATE, 'w') as fh:
+            fh.write('# stand-in\n')
+        daemon.clears_at_release = lambda u: False
+        self.d.check_connected = lambda unit, target: None
+        real_run = daemon.subprocess.run
+        daemon.subprocess.run = lambda cmd, **kw: (fake(cmd, **kw) if daemon.MODSGATE in cmd
+                                                   else real_run(cmd, **kw))
+        try:
+            try:
+                res = self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x', 'accept_stock_cleared': accept})
+            except daemon.Refused as e:
+                res = str(e)
+        finally:
+            daemon.MODSGATE, daemon.subprocess.run, daemon.clears_at_release = saved
+            del self.d.check_connected
+        try:
+            note = json.loads(read(os.path.join(daemon.elklock.DIR, 'rytm.handoff.json')))['note']
+        except (OSError, ValueError):
+            note = ''
+        if daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid):
+            self.addCleanup(subprocess.run, [sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test',
+                                             '--no-snapshot'], env=self.s.env(), capture_output=True)
+        self.s.store_sent.discard(('rytm', 'hardware'))
+        self.s.telos_ev.pop('rytm', None)
+        self.s.os_left.pop('rytm', None)
+        self.s.flashed_at.pop('rytm', None)
+        return pre, res, ran, note
+
+    def test_release_after_stock_credits_telos_read_back(self):
+        """The T735 sequence: the stock flash is allowed (every item was shown gone on the loader), and
+        release asks nothing of stock, credits the whole TELOS list and READ .store.new NOT_FOUND, and
+        releases with no flag."""
+        pre, res, ran, note = self.telos_run_then_stock()
+        self.assertIsNone(pre)
+        self.assertEqual(ran, [])
+        self.assertTrue(res[0].startswith('ok: released rytm'), res)
+        self.assertTrue(any('/mods/~T comp-preview-1.0.elemod gone: a whole TELOS list (' in l
+                            for l in res), res)
+        self.assertTrue(any('no .store.new pending: TELOS READ NOT_FOUND' in l for l in res), res)
+        self.assertIn('removed (TELOS read-back in the run)', note)
+        self.assertFalse(daemon.elklock.holder('rytm'))
+
+    def test_release_after_stock_put_after_evidence_refuses(self):
+        """A put after the last list voids that list for the name: the stock flash is refused, and on
+        stock release names it NOT shown gone and keeps the claim; accept_stock_cleared releases, the
+        note naming what was not shown gone."""
+        pre, res, ran, _note = self.telos_run_then_stock(put_after=True)
+        self.assertIn('puts stock on the rytm', pre)
+        self.assertIn('/mods/~T comp-preview-1.0.elemod: no TELOS LIST, READ or DELETE', pre)
+        self.assertNotIn('velocity-humanise', pre)
+        self.assertEqual(ran, [])
+        self.assertIsInstance(res, str)
         self.assertIn('claim is kept', res)
+        self.assertIn('/mods/~T comp-preview-1.0.elemod NOT shown gone', res)
+        self.assertIn('accept_stock_cleared', res)
+        self.assertTrue(daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid))
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
+        pre, res, ran, note = self.telos_run_then_stock(put_after=True, accept=True)
+        self.assertEqual(ran, [])
+        self.assertTrue(res[0].startswith('ok: released rytm'), res)
+        self.assertIn('NOT ALL REMOVED', note)
+        self.assertIn('~T comp-preview-1.0.elemod NOT shown gone', note)
+
+    def test_release_after_stock_store_new_unread_refuses(self):
+        """No READ .store.new after the store-send: on stock release cannot DELETE it, so it says so and
+        keeps the claim, with accept_stock_cleared named (no waiting 30 s on a NOREPLY)."""
+        pre, res, ran, _note = self.telos_run_then_stock(read_store=False)
+        self.assertIn('.store.new: no READ .store.new NOT_FOUND', pre)
+        self.assertEqual(ran, [])
+        self.assertIn('.store.new NOT shown gone', res)
+        self.assertIn('accept_stock_cleared', res)
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
+        _pre, res, ran, note = self.telos_run_then_stock(read_store=False, accept=True)
+        self.assertTrue(res[0].startswith('ok: released rytm'), res)
+        self.assertIn('.store.new NOT shown gone', note)
+
+    def test_release_after_stock_emulator_calls_are_no_evidence(self):
+        """The same calls on the emulator prove nothing about the unit."""
+        pre, res, ran, _note = self.telos_run_then_stock(tgt='emulator')
+        self.assertIn('puts stock on the rytm', pre)
+        self.assertEqual(ran, [])
+        self.assertIn('NOT shown gone', res)
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
+
+    def test_stock_flash_gate_on_hardware_flash(self):
+        """t_flash onto stock with a TELOS put not shown gone and /mods/active saved by a real telos put
+        step (never written back) is refused, naming both; accept_stock_cleared gets past the gate to
+        the next check. Release on stock then names /mods/active too."""
+        d = tempfile.mkdtemp(dir=TMP)
+        tp = os.path.join(d, 'telos.json')
+        with open(tp, 'w') as fh:
+            json.dump(dict(protocol=3, entries={}, files={}), fh)
+        with open(os.path.join(d, '~T x-0.1.elemod'), 'wb') as fh:
+            fh.write(b'mod')
+        env = dict(FAKE_TELOS=tp, FAKE_MODS=os.path.join(d, 'mods.json'))
+        with open(env['FAKE_MODS'], 'w') as fh:
+            json.dump({}, fh)
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],
+                       env=self.s.env(), capture_output=True)
+        self.addCleanup(subprocess.run, [sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test',
+                                         '--no-snapshot'], env=self.s.env(), capture_output=True)
+        nonce = daemon.elklock.holder('rytm')['nonce']
+        mpath = os.path.join(daemon.elklock.DIR, 'manifests', '%s.json' % nonce)
+        os.makedirs(os.path.dirname(mpath), exist_ok=True)
+        with open(mpath, 'w', encoding='utf-8') as fh:
+            json.dump({'claim': nonce, 'files': {'~T x-0.1.elemod': {'put': 't'}}, 'folders': {}}, fh)
+        real_cmd, real_gate = self.d.mods_cmd, daemon.MODSGATE
+        self.d.mods_cmd = lambda s, unit, t, *args: real_cmd(s, unit, 'emulator', *args)
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
+        daemon.MODSGATE = os.path.join(TMP, 'fake-modsgate.py')
+        try:
+            rc, out = self.d.mods_stage(self.s, 'rytm', 'hardware', 'telos put "~T x-0.1.elemod"', d)(0, '')
+            self.assertEqual(rc, 0, out)
+            self.assertIn(('rytm', 'hardware'), self.s.mods_saved)
+        finally:
+            self.d.mods_cmd, daemon.MODSGATE = real_cmd, real_gate
+            del self.d.emu_port
+            for k, v in saved_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        img = self.saved['stock'][0]
+        with self.assertRaises(daemon.Refused) as e:
+            self.d.t_flash(self.s, {'unit': 'rytm', 'image': img, 'target': 'hardware'})
+        self.assertIn('puts stock on the rytm', str(e.exception))
+        self.assertIn('/mods/~T x-0.1.elemod: no TELOS LIST', str(e.exception))
+        self.assertIn('/mods/active: saved before', str(e.exception))
+        with self.assertRaisesRegex(daemon.Refused, 'give over'):      # past the gate
+            self.d.t_flash(self.s, {'unit': 'rytm', 'image': img, 'target': 'hardware',
+                                    'accept_stock_cleared': True})
+        sha = daemon.sha256(img)
+        self.s.os_left['rytm'] = (os.path.basename(img), True, sha)
+        self.s.flashed_at['rytm'] = next(self.s.steps)
+        saved_clear = daemon.clears_at_release
+        daemon.clears_at_release = lambda u: False
+        try:
+            with self.assertRaisesRegex(daemon.Refused, '/mods/active NOT written back.*stock'):
+                self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+        finally:
+            daemon.clears_at_release = saved_clear
+            for k in ('os_left', 'flashed_at', 'mods_saved', 'telos_ev'):
+                getattr(self.s, k).clear()
+
+    def test_release_on_loader_credits_telos_read_back(self):
+        """Left on a loader build, the items the run showed gone need no DELETE either."""
+        pre, res, ran, _note = self.telos_run_then_stock(stock=False)
+        self.assertIsNone(pre)                   # not a stock flash: no gate
+        self.assertEqual(ran, [])
+        self.assertTrue(res[0].startswith('ok: released rytm'), res)
 
     def test_release_on_loader_os_still_lists(self):
         """Left on the rest OS (a loader build), release lists /mods itself as before."""

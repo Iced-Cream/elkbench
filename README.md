@@ -305,6 +305,22 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   and `telos backup-restore-t`; syntax in modsteps.py. A plan with any of them needs an earlier
   `telos info protocol=3`; each asks INFO first and fails below 3. Each adds its own words to its
   line of the go request.
+- **TELOS evidence, and stock after the run** (decided 2026-12-21, after T735): modsgate asks INFO at
+  each `telos put` and records the name in the claim's manifest on protocol 2 and 3 alike. Every
+  hardware TELOS call through modsgate (plan steps, owner-mods clear and put-back) is evidence:
+  INFO's protocol is kept as the unit's last hardware INFO (run start's too); a put, abort or
+  store-send is a write to its name (`put --as .store` and every store-send, OK or not, to
+  `.store.new`); DELETE or READ answered OK/NOT_FOUND and a whole TELOS list (OK, not `--short`,
+  under 254 entries) say whether a name is there. Release credits a manifest name or a pending
+  `.store.new` that the latest such call after its last write showed gone, and does not DELETE it
+  (on a loader too). Emulator calls are never evidence. A hardware flash onto stock (`run_plan` of
+  a plan that flashes, or `flash`) is refused while a manifest name, a `.store.new` after an OK
+  store-send, a /mods folder with no mods-remove record, or a saved `/mods/active` not yet written
+  back is not shown gone or put back: stock has no TELOS and
+  no /mods route. On stock, release asks the unit nothing about them: it judges each by that
+  evidence, names what is not shown gone, and keeps the claim. `accept_stock_cleared` (on `run_plan`,
+  `flash` and `release`) is the owner's choice to go on: it waives the proof, it does not clear the
+  +Drive, and the note and test-log row name what was not shown gone.
 - **`owner-mods = clear-for-run`** (a hardware plan's setting, Rytm and A4 on a protocol-3 loader;
   ownerclear.py): the run starts from an empty owner store. The go is refused unless the unit's last
   INFO on hardware and the emulator pass both said protocol 3 or later, and no earlier clear is still

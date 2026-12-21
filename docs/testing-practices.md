@@ -345,6 +345,12 @@ policy, `examples/write-policy/policy.py` (tests beside it).
   to show them gone, and keeps the claim if it can't (`accept_drive_left` releases anyway, with
   the reason in the note). Other `~T` items on the root are named in the release output and left
   alone: no go of this session covered them.
+- **TELOS items before the stock flash** (decided 2026-12-21): stock has no TELOS and no /mods
+  route, so a run's `~T` TELOS puts, a pending `.store.new` and its /mods folders must be removed
+  or shown gone on the loader before the last flash. A whole `telos list`, `telos read NAME` or
+  `telos read .store.new` answering NOT_FOUND, or `telos delete`, after the last write to the
+  name counts; elkbench refuses the stock flash otherwise, and release on stock judges by the same
+  evidence. `accept_stock_cleared` goes on anyway, by the owner's choice: it waives the proof only.
 - **The active project:** the unit doesn't say which project is active, so by convention a test
   project names its kit 1 `~T ...`, and the policy checks the active kit 1 before any kit or
   sound dump is sent. On the Digitone and Digitakt the marker is pattern A01's name instead
