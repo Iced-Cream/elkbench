@@ -449,5 +449,43 @@ class BootState(unittest.TestCase):
         self.assertFalse(any('boot state' in f for f in plancheck.check(parse(GOOD))['flags']))
 
 
+class ModsSetSave(unittest.TestCase):
+    """A slot saved under one mod set, loaded after a TELOS restart changed it (KB Rytm T734)."""
+    SAVE = 'save-project 121 "~T NEW" GLOBAL,YES'
+    MODS = ['telos put "~T a.elemod" on', 'telos restart', 'expect-mods 1 loaded a']
+    LOAD = ['keys GLOBAL,YES', 'expect-screen proceed-with-loading 2 rows=21-44']
+
+    def flags(self, steps):
+        return plancheck.mods_set_save_flags(steps)
+
+    def test_saved_before_the_restart_then_a_load(self):
+        f = self.flags([('save', [self.SAVE]), ('mods', self.MODS), ('load', self.LOAD)])
+        self.assertEqual(len(f), 1, f)
+        self.assertIn('slot 121 was saved in [save]', f[0])
+        self.assertIn('LOAD PROJECT MODS AND RESTART', f[0])
+        self.assertIn('[load] loads a project after [mods]', f[0])
+        self.assertTrue(any('slot 121' in x for x in plancheck.check(
+            parse(GOOD) + [('save', [self.SAVE]), ('mods', self.MODS), ('load', self.LOAD)])['flags']))
+
+    def test_saved_again_after_the_restart(self):
+        self.assertEqual(self.flags([('save', [self.SAVE]), ('mods', self.MODS), ('resave', [self.SAVE]),
+                                     ('load', self.LOAD)]), [])
+
+    def test_no_load_after_the_restart(self):
+        self.assertEqual(self.flags([('save', [self.SAVE]), ('mods', self.MODS), ('look', ['shot x.png'])]), [])
+
+    def test_a_restart_that_changes_nothing(self):
+        self.assertEqual(self.flags([('save', [self.SAVE]), ('again', ['telos restart']), ('load', self.LOAD)]), [])
+
+    def test_saved_after_the_change_then_a_cleanup(self):
+        cleanup = ['telos set "~T a.elemod" off', 'telos restart']
+        self.assertEqual(self.flags([('mods', self.MODS), ('save', [self.SAVE]), ('load', self.LOAD),
+                                     ('cleanup', cleanup)]), [])
+
+    def test_once_per_slot(self):
+        f = self.flags([('save', [self.SAVE]), ('mods', self.MODS), ('load', self.LOAD), ('load2', self.LOAD)])
+        self.assertEqual(len(f), 1, f)
+
+
 if __name__ == '__main__':
     unittest.main()

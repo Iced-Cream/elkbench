@@ -203,6 +203,51 @@ def drive_put_rules(steps):
     return errors
 
 
+# Drive Loader steps that change which mods the next boot links (/mods/active), and the restarts after them
+SET_CHANGES = ('put', 'set', 'delete', 'format', 'store-send', 'link', 'unlink')
+LOADS = ('proceed-with-load', 'save-before-load')
+
+
+def mods_set_save_flags(steps):
+    """-> flags for a project saved under one mod set and loaded after a TELOS restart changed the
+    set. Once /mods/.store exists (every unit after its first +Drive link: only FORMAT removes it)
+    the Drive Loader records each save's mod list per slot, and LOAD FROM a slot whose list is not
+    the running one asks LOAD PROJECT MODS AND RESTART? Y/N. A fresh emulator card has no .store,
+    so it records nothing and never asks (KB Rytm T734, 2026-12-21). A plan cannot be seen to name
+    the slot a LOAD FROM reads (raw keys), so this flags each slot saved (save-project N) before a
+    set-changing restart, not saved again after it, when a project load (an expect-screen named
+    proceed-with-load* or save-before-load*) follows that restart."""
+    flags, gen, changed, saved, restart_at = [], 0, False, {}, None
+    for name, lines in steps:
+        if on_fail(name):
+            continue
+        for l in lines:
+            w = words(l)
+            if not w:
+                continue
+            op = w[0].lower()
+            sub = w[1].lower() if len(w) > 1 else ''
+            if op == 'telos' and sub in SET_CHANGES:
+                changed = True
+            elif op == 'mods-active':
+                changed = True
+            elif op == 'telos' and sub == 'restart':
+                if changed:
+                    gen, changed, restart_at = gen + 1, False, name
+            elif op == 'save-project' and len(w) > 1:
+                saved[w[1]] = (gen, name)
+            elif op == 'expect-screen' and len(w) > 1 and any(k in w[1].lower() for k in LOADS) and gen:
+                for slot, (g, where) in sorted(saved.items()):
+                    if g < gen:
+                        flags.append('[%s] loads a project after [%s] changed the mods by a TELOS restart, and slot '
+                                     '%s was saved in [%s] under the set before: on a used +Drive (the unit, the '
+                                     'used-drive emulator card) LOAD FROM %s asks LOAD PROJECT MODS AND RESTART? '
+                                     'Y/N. Save %s again after the restart' % (name, restart_at, slot, where, slot,
+                                                                              slot))
+                        saved[slot] = (gen, where)       # once per slot and set
+    return flags
+
+
 def read_loop_rules(steps):
     """-> errors for `telos-read-loop NAME [every=MS]` (TELOS READ of a Drive Loader file in the
     background, analogrun's telosread.py, protocol-2 loaders): each is followed by its
@@ -351,6 +396,7 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
     e, f = noreply_rules(steps, unit)
     errors += e
     flags += f
+    flags += mods_set_save_flags(steps)
     if emulator:
         return dict(errors=errors, flags=flags, proves=proves, contrasts=contrasts)
     left = boot_state(steps)

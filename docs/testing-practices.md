@@ -152,6 +152,14 @@ close those gaps.
   apart). The first section, the start check, names at least one where the unit has built-in
   starts. A readback plan that only passes after another plan names `fresh` (a default project
   has no kept value), and its own pass comes from `run_plan` after that plan.
+- **The card's +Drive is a used one.** A unit that has linked a Drive Loader mod once keeps
+  `/mods/.store` until FORMAT, and from then on the loader records each project save's mod list
+  per slot: LOAD FROM a slot saved under another set asks LOAD PROJECT MODS AND RESTART? Y/N. A
+  card as shipped has no `.store` and never asks, so plans passed the emulator and stopped on the
+  unit (KB Rytm T734, decided 2026-12-21). The Rytm's `emu_card` is therefore a used +Drive card:
+  one ~T mod linked once, switched off and deleted (`.store` there, nothing on, library empty).
+  A plan that changes the mod set by a TELOS restart saves its test project again afterwards
+  before loading it; it never answers the prompt NO.
 - **A pass shows what ran before it.** A pass on the session's emulator records the plans and
   calls that ran on it since it booted, and the go request lists them. A pass that ran after an
   ungated write (an emulator-only plan that saves or sends, or a `steps` or `data` write) is
@@ -163,7 +171,8 @@ the emulator has snapshots), and records each run that went as the plan says. `a
 and `approval_text` refuse a plan with a start run missing, and the go request lists every
 start run with its outcome. The plan checker refuses a contrast that names no start the unit
 has, a start named in two sections, and, where the unit has built-in starts, a start check
-with no contrast; it flags `set-and-kept` and `works` sections that no contrast stops.
+with no contrast; it flags `set-and-kept` and `works` sections that no contrast stops, and a
+slot saved before a set-changing TELOS restart and not saved again before a project load.
 
 ## 2. One go per run
 
