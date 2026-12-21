@@ -70,6 +70,9 @@ class Types(unittest.TestCase):
                         "DataError: /projects/121 still empty 15 s after the keys: check the unit"),
                    ft.SILENT, ft.ELKBENCH, ft.YES)
 
+    def test_silent_command_timeout(self):
+        self.check("TimeoutExpired: Command '['run', 'ls']' timed out after 60 seconds\n", ft.SILENT, ft.ELKBENCH)
+
     def test_silent_restart(self):
         self.check("fail telos restart: /mods not listed again within 90 s\n", ft.SILENT, ft.ELKBENCH)
 
@@ -136,6 +139,15 @@ class Midi(unittest.TestCase):
         text = ("winmidi: SysEx send try 1 failed (midiOutLongMsg 1), nothing sent\n"
                 + plan("check", "OSError: midiOutLongMsg failed: 64"))
         self.assertEqual(ft.classify(text).sent, ft.NOT_KNOWN)
+
+    def test_nothing_sent_is_for_the_failing_call_only(self):
+        # Keys went out earlier in the section: "no" covers only the failed send.
+        text = ("winmidi: SysEx send try 1 failed (midiOutLongMsg 1), nothing sent\n"
+                + plan("cleanup: DELETE project 121", "OSError: midiOutLongMsg failed: 1 (midiOutLongMsg 1)"))
+        r = ft.classify(text)
+        self.assertEqual(r.sent, ft.NO)
+        self.assertTrue(r.in_start_setup_cleanup)
+        self.assertIn("failing call", ft.__doc__)
 
     def test_service_stuck(self):
         r = ft.classify("error: Windows MIDI did not return from midiOutClose in 10 s: the MIDI service "
@@ -213,7 +225,7 @@ class Flash(unittest.TestCase):
         text = plan("flash", "Command '['python', '-m', 'elkflash', 'upgrade', 'x.syx']' timed out after "
                     "900 seconds", ok=())
         self.check(text, ft.NOT_KNOWN, ft.NOT_KNOWN, ft.OWNER)
-        self.check(text, ft.NOT_CONFIRMED, ft.YES, ft.ELKBENCH, flash_log=log)
+        self.check(text, ft.NOT_KNOWN, ft.YES, ft.OWNER, flash_log=log)
 
     def test_midi_error_inside_flash_is_flash(self):
         r = ft.classify(FLASH_CMD + "error: Windows MIDI did not return from midiOutClose in 10 s: the MIDI "
