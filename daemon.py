@@ -670,13 +670,14 @@ def start_data(text, here, start):
         op = w[0].lower()
         if op == 'clear' and len(w) == 2 and w[1].startswith('/'):
             out.append(('clear', w[1], None))
-        elif op == 'put' and len(w) == 3 and w[1].startswith('/'):
+        elif op == 'put' and len(w) in (3, 4) and w[1].startswith('/'):
             f = os.path.normpath(w[2] if os.path.isabs(w[2]) else os.path.join(here, w[2]))
             if not os.path.isfile(f):
                 raise Refused('start %s: data put %s: no file %s' % (start, w[1], f))
-            out.append(('put', w[1], f))
+            # an optional fourth word names the slot: the write policy wants a `~T ` name on an empty slot
+            out.append(('put', w[1], f, w[3]) if len(w) == 4 else ('put', w[1], f))
         else:
-            raise Refused('start %s: data step %r is `clear PATH` or `put PATH FILE` (PATH a data '
+            raise Refused('start %s: data step %r is `clear PATH` or `put PATH FILE [NAME]` (PATH a data '
                           'store path starting with \'/\')' % (start, part.strip()))
     return out
 
@@ -5990,19 +5991,21 @@ class Daemon:
             with open(path, 'rb') as fh:
                 text = fh.read()
             parts.append([name, hashlib.sha256(text).hexdigest(),
-                          [[op, where, sha256(f) if f else None] for op, where, f in data]])
+                          [[st[0], st[1], sha256(st[2]) if st[2] else None] + list(st[3:]) for st in data]])
         start = parts[0][1] if len(parts) == 1 and not parts[0][2] else parts   # one plain start: as before
         return hashlib.sha256(json.dumps({
             'unit': unit, 'emulator': sha256(exe) if os.path.isfile(exe) else None, 'build': sha256(build),
             'card': sha256(card) if card and os.path.isfile(card) else None,
             'start': start}, sort_keys=True).encode()).hexdigest()
 
-    def start_data_step(self, s, addr, op, path, src, work):
+    def start_data_step(self, s, addr, op, path, src, work, name=None):
         """One data store step of a start on the emulator at addr, through analogrun's `data`
         (the local write policy is asked, as for the data tool). -> (ok, output)."""
         script = runner()
         slug = re.sub(r'[^\w-]+', '_', path.strip('/'))[:40] or 'root'
         args = [op, path, src if op == 'put' else os.path.join(work, 'data-clear-%s-before.bin' % slug), '--yes']
+        if name:
+            args += ['--name', name]
         r = subprocess.run([sys.executable, script, '--port', addr, 'data'] + args,
                            cwd=os.path.dirname(os.path.dirname(script)), env=s.env(), capture_output=True,
                            text=True, encoding='utf-8', errors='replace', timeout=300, **NOWIN)
@@ -6018,8 +6021,8 @@ class Daemon:
             for name, path, data in chain:
                 sub = work if len(chain) == 1 else os.path.join(work, name)
                 os.makedirs(sub, exist_ok=True)
-                for op, where, src in data:
-                    ok, text = self.start_data_step(s, addr, op, where, src, sub)
+                for op, where, src, *nm in data:
+                    ok, text = self.start_data_step(s, addr, op, where, src, sub, nm[0] if nm else None)
                     log.append(text)
                     if not ok:
                         last = [l for l in text.splitlines() if l.strip()][-1:] or ['failed']

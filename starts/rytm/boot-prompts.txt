@@ -1,0 +1,24 @@
+# elkbench built-in start for the Analog Rytm MKII (OS 1.74 with a remote-key path), emulator only.
+# A fresh emulator with its boot prompts answered and nothing else changed. Starts that put data on the card
+# build on it (`base = boot-prompts`): a data store step sent while the prompts are up can time out, and a
+# key sent while a prompt is up can leave the firmware not answering analoghealth until the emulator restarts.
+format = 1
+unit = rytm
+emulator = yes
+name = start boot-prompts
+out = runs
+note = fresh card, the two boot prompts (MISSING CAL: SYNTH, NO FACTORY SAMPLES) answered NO, home screen
+
+[start]
+wait 3
+tap NO
+wait 0.5
+tap NO
+wait 0.5
+tap NO
+wait 1.5
+shot start-home.png
+
+[end state]
+say proves evidence: the home title row (kit, BPM)
+shot end-home.png
