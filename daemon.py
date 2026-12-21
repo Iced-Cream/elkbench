@@ -53,6 +53,7 @@ import plancheck
 import modsteps
 import ownerclear
 import emuruntime
+import failtypes
 
 WINDOWS = os.name == 'nt'
 if WINDOWS:
@@ -60,6 +61,7 @@ if WINDOWS:
 
 VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
+FAILTYPES = os.path.join(HERE, 'failtypes.py')   # testplan types a failed plan with it (summary.json)
 # Windows: %LOCALAPPDATA%\elkbench holds both; Linux: XDG state and config folders
 STATE = os.environ.get('ELKBENCH_DIR') or os.path.join(
     os.environ.get('LOCALAPPDATA') if WINDOWS else
@@ -1374,7 +1376,7 @@ class Session:
     def env(self):
         # Both names, so tools that read Claude Code's (and scripts written for it) still see them
         e = dict(os.environ, ELKBENCH_SESSION_ID=self.sid, CLAUDE_CODE_SESSION_ID=self.sid,
-                 PYTHONIOENCODING='utf-8')
+                 PYTHONIOENCODING='utf-8', ELKBENCH_FAILTYPES=FAILTYPES)
         for k in ('ELKBENCH_CLIENT_PID', 'CLAUDE_PID'):     # not the daemon's own
             e.pop(k, None)
         if self.pid:
@@ -1597,6 +1599,11 @@ class Job:
         self.midisrv = None               # the midisrv line logged when it started (hardware)
         self.fail = []                    # a failed run's failing part and first FAIL/refused line (fail_lines)
         self.stall = None                 # a flash's stall branch: {'dir', 'lines', 'cycled', ...}
+        # what sort_failure needs to type a failure of this job ({'kind', 'expected_os', 'flash_log'}),
+        # set only by the jobs it types (plans and flashes); None: not typed
+        self.failure_ctx = None
+        self.failure = None               # a failed run's type (failtypes.FailureType as a dict)
+        self.failure_line = None          # ... as the one line its result shows
 
     def fail_shown(self):
         """The fail lines its summary does not hold already (a cap on the kept lines can cut them)."""
@@ -1607,7 +1614,8 @@ class Job:
         head = '%s: %s %s (%s, %s) %.0f s' % (self.state, self.id, self.desc, self.unit, self.target, took)
         if self.batch and self.state == 'running':
             return [head, self.batch.progress()]
-        return [head] + self.fail_shown() + self.lines
+        typed = [self.failure_line] if self.state == 'fail' and self.failure_line else []
+        return [head] + typed + self.fail_shown() + self.lines
 
 
 FAIL_REASON = re.compile(r'(fail|FAIL|refused|REFUSED)\b')
@@ -1628,6 +1636,66 @@ def fail_lines(out, most=600):
     if why:
         res.append('fail line: ' + cut(why))
     return res
+
+
+def failure_line(rec):
+    """A failure type (failtypes.FailureType as a dict) as the one line a result shows."""
+    if rec.get('error'):
+        return 'failure: not typed (%s)' % rec['error']
+    kind = rec['type'] + (' (%s)' % rec['flash_outcome'] if rec.get('flash_outcome') else '')
+    return 'failure: %s; sent: %s; first to act: %s' % (kind, rec['sent'], rec['actor'])
+
+
+def failure_of(text, kind=None, expected_os=None, flash_log=None, error=None):
+    """The failure type of a failed run -> (record, line).
+
+    text: everything the job printed, as its jobs/<run>.log holds it (the command line first);
+    error: the daemon's own error, when the run ended on one; flash_log: the flasher's log of this
+    flash only; expected_os: the OS the flash should bring. Never raises: an error in the typing
+    becomes a record {'error': ...}, and the run's result stays as it is."""
+    try:
+        whole = (text or '') + ('\n' + error if error else '')
+        rec = failtypes.classify(whole, kind=kind, expected_os=expected_os, flash_log=flash_log).as_dict()
+    except Exception as e:                # noqa: BLE001 - typing must never fail or hide a run's result
+        rec = {'error': '%s: %s' % (type(e).__name__, e)}
+    try:
+        return rec, failure_line(rec)
+    except Exception as e:                # noqa: BLE001
+        rec = {'error': '%s: %s' % (type(e).__name__, e)}
+        return rec, failure_line(rec)
+
+
+def plan_flash_booked(summ, run_dir):
+    """How a hardware plan's flash leaves the OS on record, from the summary of the part that ran it:
+    'ok', 'stalled' (not power cycled), 'failed' (the flasher ran and the flash step failed), or None
+    (the flash never started: a claim or emulator-run refusal leaves the record as it was)."""
+    step = next((st for st in summ.get('steps') or [] if st.get('step') == 'flash'), None)
+    if not step:
+        return None
+    if summ.get('stall') and not summ['stall'].get('cycled'):
+        return 'stalled'
+    if step.get('result') == 'ok' and summ.get('flash_sha256'):
+        return 'ok'
+    if step.get('result') != 'FAIL':
+        return None
+    # testplan records whether it started the flasher; an older one does not, but then its log is there
+    ran = summ['flash_ran'] if 'flash_ran' in summ else bool(run_dir) and os.path.isfile(
+        os.path.join(run_dir, 'elkflash.log'))
+    return 'failed' if ran else None
+
+
+def read_from(path, at=0):
+    """A text file from byte `at` on, or '' when it cannot be read."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            fh.seek(at)
+            return fh.read()
+    except (OSError, TypeError, ValueError):
+        return ''
+
+
+# The tool call running in this handler thread: what t_steps typed of its failure, for the call log.
+CALL = threading.local()
 
 
 class Daemon:
@@ -3043,21 +3111,40 @@ class Daemon:
                 done(job, rc, out)
                 if job.state == 'fail':
                     job.fail = fail_lines(out)
+                    self.sort_failure(job)
             except Exception as e:                # noqa: BLE001 - becomes the job's verdict
                 job.state, job.lines = 'fail', ['%s: %s (log %s)' % (type(e).__name__, e, job.log)]
+                self.sort_failure(job, '%s: %s' % (type(e).__name__, e))
             finally:
                 job.ended = time.time()
                 self.last_use = time.time()
                 self.stop_runtime(job.sess.sid, job.unit)     # a run that failed before its runtime-wait
                 if port:
                     port.release()
-                self.log_line({'session': job.sess.sid, 'job': job.id, 'end': job.state,
-                               'lines': job.lines[:3]})
+                self.log_line(dict({'session': job.sess.sid, 'job': job.id, 'end': job.state,
+                                    'lines': job.lines[:3]},
+                                   **({'failure': job.failure} if job.state == 'fail' and job.failure else {})))
                 if job.target == 'hardware' and job.state == 'fail':
                     self.midi_check(job)          # did midisrv restart, or a client appear, meanwhile?
 
         threading.Thread(target=work, daemon=True).start()
         return warn + ['running: %s %s; status with run_id %s waits for its end' % (job.id, job.desc, job.id)]
+
+    def sort_failure(self, job, error=None):
+        """Type a failed plan or flash (failtypes) from its job log, the flasher's log of its flash and
+        the daemon's own error: job.failure and job.failure_line. Only for jobs that set failure_ctx; never
+        raises, and changes nothing else of the job."""
+        ctx = job.failure_ctx
+        if ctx is None:
+            return
+        try:
+            fl = ctx.get('flash_log')
+            fl = fl() if callable(fl) else fl
+            job.failure, job.failure_line = failure_of(read_from(job.log), ctx.get('kind'), ctx.get('expected_os'),
+                                                       fl or None, error)
+        except Exception as e:            # noqa: BLE001 - typing must never fail or hide a run's result
+            job.failure = {'error': '%s: %s' % (type(e).__name__, e)}
+            job.failure_line = failure_line(job.failure)
 
     def watch_listen(self, job):
         """While a hardware run goes on: when it stops at a `listen` step, mark the unit as
@@ -3152,7 +3239,8 @@ class Daemon:
         os.makedirs(os.path.join(STATE, 'jobs'), exist_ok=True)
         with self.lock:
             for j in self.jobs.values():
-                write_json(os.path.join(STATE, 'jobs', j.id + '.json'), {'summary': j.summary()})
+                write_json(os.path.join(STATE, 'jobs', j.id + '.json'),
+                           dict({'summary': j.summary()}, **({'failure': j.failure} if j.failure else {})))
 
     # ---- the tools ----------------------------------------------------------------------
 
@@ -6567,6 +6655,9 @@ class Daemon:
         record = not info['emulator'] or info['settings'].get('record-refs', 'no') != 'yes'
         record = record and not a.get('record_refs')
         tainted = [h['what'] for h in before if h['taints']] if tgt == 'emulator' else []
+        # a failure is typed from the job log and, for a plan's flash, the flasher log in its run folder
+        job.failure_ctx = {'kind': None, 'flash_log': None,
+                           'expected_os': flash_expected_os(info['flash']) if info['flash'] else None}
         fresh_card = tgt == 'emulator' and bool((self.emulators.get((s.sid, unit)) or {}).get('card_clean'))
 
         def done(job, rc, out):
@@ -6577,6 +6668,11 @@ class Daemon:
             run_dir = run_dirs[-1] if run_dirs else None
             summs = [read_json(os.path.join(d, 'summary.json'), {}) for d in run_dirs]
             summ = summs[-1] if summs else {}
+            # the part that ran the plan's flash: its run folder holds the flasher's log
+            fpart = next((i for i, x in enumerate(summs)
+                          if any(st.get('step') == 'flash' for st in x.get('steps') or [])), None)
+            if fpart is not None:
+                job.failure_ctx['flash_log'] = lambda: read_from(os.path.join(run_dirs[fpart], 'elkflash.log'))
             # a snapshot run's parts are those of the steps after the setup (setup_then_save adds
             # no verdict line on a pass): counted on the whole plan, a rest that starts with a
             # stage step has one part fewer and its pass would read as a fail
@@ -6637,10 +6733,10 @@ class Daemon:
                     e['sha'] = info['flash_sha']
             if tgt == 'hardware':
                 s.done.setdefault(unit, []).append('plan ' + verdict)
-                if summ.get('flash_sha256'):
-                    s.os_left[unit] = (os.path.basename(info['flash']),
-                                       self.is_stock(unit, summ['flash_sha256']), summ['flash_sha256'])
-                    s.flashed_at[unit] = next(s.steps)
+                how = plan_flash_booked(summs[fpart], run_dirs[fpart]) if info['flash'] and fpart is not None \
+                    else None
+                if how:                     # as the flash tool books it
+                    self.book_flash_os(s, unit, info['flash'], summs[fpart].get('flash_sha256'), how)
             else:
                 self.note_emu(s, unit, ('emulator plan ' if info['emulator'] else 'plan ') + info['name'],
                               info['emulator'] and info['writes'])
@@ -6854,6 +6950,9 @@ class Daemon:
         with open(flog, 'a', encoding='utf-8') as fh:
             fh.write(quiet + '\n')
         at = os.path.getsize(flog)                                      # elkflash appends to it
+        # a failure is typed from the job log and this flash's part of the shared flasher log
+        job.failure_ctx = {'kind': 'flash', 'expected_os': flash_expected_os(img),
+                           'flash_log': lambda: read_from(flog, at)}
 
         def done(job, rc, out):
             lines = [l.strip() for l in out.splitlines() if l.strip()]
@@ -6884,16 +6983,10 @@ class Daemon:
                     ([os_note] if os_note else [])
             if tgt == 'hardware' and job.stall and not job.stall.get('cycled'):
                 # still stalled: the OS on it is the new one, but nothing can be read or sent
-                s.os_left[a['unit']] = ('%s written, STALLED on its restart (power cycle by hand, then '
-                                        'stall_cycle)' % os.path.basename(img), False)
-                s.flashed_at[a['unit']] = next(s.steps)
+                self.book_flash_os(s, a['unit'], img, d, 'stalled')
                 s.done.setdefault(a['unit'], []).append('flash %s STALLED' % os.path.basename(img))
             elif tgt == 'hardware':
-                if rc == 0:
-                    s.os_left[a['unit']] = (os.path.basename(img), self.is_stock(a['unit'], d), d)
-                else:
-                    s.os_left[a['unit']] = ('unknown after a failed flash of %s' % os.path.basename(img), False)
-                s.flashed_at[a['unit']] = next(s.steps)
+                self.book_flash_os(s, a['unit'], img, d, 'ok' if rc == 0 else 'failed')
                 s.done.setdefault(a['unit'], []).append('flash %s %s%s' % (
                     os.path.basename(img), job.state.upper(),
                     ' after a stall (power cycled by hand, read back)' if job.stall else ''))
@@ -6923,6 +7016,20 @@ class Daemon:
                     job.lines.append('emulator log: %s' % kept)
 
         return (started if tgt == 'emulator' else []) + self.start(job, cmd, ELKFLASH, done, port)
+
+    def book_flash_os(self, s, unit, img, digest, how):
+        """The OS this session leaves on `unit` after a hardware flash of `img`, the same for the flash tool
+        and a plan's flash: how is 'ok' (the flashed OS, checked), 'failed' (unknown: the flasher ran and
+        failed) or 'stalled' (written, but stalled on its restart and not yet power cycled)."""
+        name = os.path.basename(img)
+        if how == 'ok':
+            s.os_left[unit] = (name, self.is_stock(unit, digest), digest)
+        elif how == 'stalled':
+            s.os_left[unit] = ('%s written, STALLED on its restart (power cycle by hand, then stall_cycle)'
+                               % name, False)
+        else:
+            s.os_left[unit] = ('unknown after a failed flash of %s' % name, False)
+        s.flashed_at[unit] = next(s.steps)
 
     def flash_stage(self, s, unit, job, cmd, img, folder, flog):
         """The hardware flash as one stage: elkflash under the claim, killed after the job's limit;
@@ -7155,6 +7262,7 @@ class Daemon:
         try:
             log = os.path.join(folder, 'steps.log')
             at = os.path.getsize(log) if os.path.exists(log) else 0
+            CALL.steps_log = (log, at)        # a failed steps call is typed from here on
             cmd = [sys.executable, RUNNER, '--port', where] + din + ['--quiet', '--log', log, 'do', steps,
                                                                      '--out', folder]
             if tgt == 'hardware':
@@ -7189,6 +7297,8 @@ class Daemon:
             port = self.busy_port('%s@%s' % (unit, where), tgt, 'steps')
         folder = s.folder(unit)
         try:
+            log = os.path.join(folder, 'steps.log')
+            CALL.steps_log = (log, os.path.getsize(log) if os.path.exists(log) else 0)
             cmd = [sys.executable, script, '--port', where] + din + ['do', steps, '--out', folder]
             if tgt == 'hardware':
                 cmd = [sys.executable, ELKLOCK, 'run'] + self.lock_devs(unit, din) + ['--'] + cmd
@@ -7244,11 +7354,36 @@ class Daemon:
             self.check_stats(a['unit'], digest, {shlex.split(p, comments=True)[0].lower()
                                                  for p in parts if shlex.split(p, comments=True)},
                              'the OS on this %s' % tgt)
-        ok, line, folder = self.device_do(s, a.get('unit'), tgt, '; '.join(parts))
+        # a failure is typed from this call's part of the runner's steps.log (device_do notes where it
+        # starts in CALL.steps_log) and its last line
+        CALL.steps_log = None
+        try:
+            ok, line, folder = self.device_do(s, a.get('unit'), tgt, '; '.join(parts))
+        except Refused:
+            raise
+        except Exception as e:            # the handler's fail line; the type goes with it
+            self.sort_steps_failure(getattr(CALL, 'steps_log', None), '%s: %s' % (type(e).__name__, e))
+            raise
         if tgt == 'emulator' and a.get('unit') in UNITS:
             ops = {shlex.split(p, comments=True)[0].lower() for p in parts if shlex.split(p, comments=True)}
             self.note_emu(s, a['unit'], 'steps (%s)' % ', '.join(sorted(ops)), ops & set(plancheck.WRITE_OPS))
+        if not ok:
+            typed = self.sort_steps_failure(getattr(CALL, 'steps_log', None), line)
+            return ['fail: %s' % line] + ([typed] if typed else []) + ['folder: %s' % folder]
         return ['%s: %s' % ('ok' if ok else 'fail', line), 'folder: %s' % folder]
+
+    def sort_steps_failure(self, where, line):
+        """Type a failed steps call from its part of steps.log (where: (path, offset), or None) and its
+        fail line: kept for the call log (CALL.failure) -> the line its result shows. Never raises."""
+        try:
+            # analogrun do ends on `failed: TYPE: message`: the message is the failure line
+            said = line[len('failed: '):] if line.startswith('failed: ') else line
+            rec, shown = failure_of(read_from(*where) if where else '', error=said)
+        except Exception as e:            # noqa: BLE001 - typing must never fail or hide a result
+            rec = {'error': '%s: %s' % (type(e).__name__, e)}
+            shown = failure_line(rec)
+        CALL.failure = {'record': rec, 'line': shown}
+        return shown
 
     def check_dumps(self, name, folder):
         """`send` only carries kit/sound/pattern dumps, never RPC traffic such as an OS upgrade."""
@@ -8683,7 +8818,7 @@ SECRET = None
 STARTED = time.time()                     # main() sets it again
 GATE = threading.Lock()                   # one hello at a time decides on a restart
 CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, emuruntime.__file__,
-                                       ownerclear.__file__, headroom.__file__,
+                                       ownerclear.__file__, headroom.__file__, failtypes.__file__,
                                        elklock.__file__)]
 
 
@@ -8717,6 +8852,7 @@ class Handler(socketserver.StreamRequestHandler):
                     continue
                 name, args = req.get('tool'), req.get('args') or {}
                 t0, err, extra = time.time(), False, {}
+                CALL.failure = None                     # set by a call that types its failure (steps)
                 try:
                     if req.get('method') == 'answer':          # the person's answer, via the launcher
                         name, args = '(approval answer)', {k: req.get(k) for k in ('request', 'accept', 'fallback')}
@@ -8738,8 +8874,13 @@ class Handler(socketserver.StreamRequestHandler):
                     lines, err = ['fail: timed out after %s s' % e.timeout], True
                 except Exception as e:            # noqa: BLE001 - one line back, detail in the call log
                     lines, err = ['fail: %s: %s' % (type(e).__name__, e)], True
-                D.log_line({'session': s.sid, 'tool': name, 'args': args, 'error': err,
-                            'ms': int(1000 * (time.time() - t0)), 'lines': lines[:3]})
+                typed = getattr(CALL, 'failure', None)
+                CALL.failure = None
+                if typed and err and typed['line'] not in lines:
+                    lines = lines + [typed['line']]     # a steps call that ended on an error
+                D.log_line(dict({'session': s.sid, 'tool': name, 'args': args, 'error': err,
+                                 'ms': int(1000 * (time.time() - t0)), 'lines': lines[:3]},
+                                **({'failure': typed['record']} if typed else {})))
                 self.reply(dict({'id': req.get('id'), 'text': '\n'.join(lines), 'error': err}, **extra))
         finally:
             with D.lock:
