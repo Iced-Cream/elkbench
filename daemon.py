@@ -6868,7 +6868,8 @@ class Daemon:
             os_note = None
             if rc == 0:
                 # the `back after N s: NAME, OS X` line is in the log, not in --quiet's one line of output
-                rc, os_note = flash_os_check(said + lines, img)
+                # after a stall branch the `back after` line is its readback's (in job.stall's lines)
+                rc, os_note = flash_os_check(said + lines + list((job.stall or {}).get('lines') or []), img)
             job.state = 'pass' if rc == 0 else 'fail'
             job.lines = [quiet] + ([job.midisrv] if job.midisrv else []) + \
                 [l for l in said if not any(l in x for x in lines[-3:])] + lines[-3:] + ['log: %s' % flog] + \
