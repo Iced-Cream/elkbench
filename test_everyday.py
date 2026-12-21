@@ -266,5 +266,192 @@ class ReadSteps(Base):
             self.steps('telos list', unit='digitone')
 
 
+class ClearSlots(Base):
+    """clear_slots: a go item that copies the test slots to the run folder and empties them."""
+
+    def setUp(self):
+        Base.setUp(self)
+        self.calls, self.result = [], (True, ['test slots 121-128 empty (data ls)'])
+        saved = daemon.UNITS['rytm'].get('clear_at_release')
+        daemon.UNITS['rytm']['clear_at_release'] = list(range(121, 129))
+        self.addCleanup(lambda: daemon.UNITS['rytm'].__setitem__('clear_at_release', saved or []))
+        self.d.check_connected = lambda unit, target: None
+
+        def empty(s, u, when='release'):
+            self.calls.append((u, when))
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+        self.d.empty_test_slots = empty
+
+    def go(self, *units):
+        items, text = self.d.go_request(self.s, {'clear_slots': list(units), 'recall_restores': [
+            {'unit': 'rytm', 'take': 'before'}]})
+        self.d.approvals['ap-clear'] = dict(session=self.s.sid, items=items, created=time.time(),
+                                            expires=time.time() + 600)
+        return text
+
+    def clear(self):
+        return self.d.t_clear_slots(self.s, {'unit': 'rytm', 'approval': 'ap-clear'})
+
+    def test_the_go_text_lists_it(self):
+        text = self.go('rytm')
+        self.assertRegex(text, 'CLEAR TEST SLOTS on rytm, once between the plans: project slots 121-128, whatever '
+                               'they hold, copied to the run folder and erased')
+        self.assertIn('2 times between the plans', self.go('rytm', 'rytm'))
+        with self.assertRaisesRegex(daemon.Refused, 'unknown unit'):
+            self.go('piano')
+        daemon.UNITS['rytm']['clear_at_release'] = []
+        with self.assertRaisesRegex(daemon.Refused, 'no clear_at_release slots'):
+            self.go('rytm')
+
+    def test_both_go_tools_take_it(self):
+        schema = {n: sc for n, _, sc in daemon.TOOLS}
+        for name in ('approval_text', 'approve_plan'):
+            self.assertIn('clear_slots', schema[name]['properties'])
+
+    def test_needs_the_claim_and_an_item(self):
+        self.go('rytm')
+        with self.assertRaisesRegex(daemon.Refused, 'claim rytm first'):
+            self.clear()
+        self.claim()
+        with self.assertRaises(daemon.Refused):
+            self.d.t_clear_slots(self.s, {'unit': 'rytm'})
+        self.assertEqual(self.calls, [])
+        out = self.clear()
+        self.assertTrue(out[0].startswith('ok: rytm test slots copied to the run folder and emptied'), out)
+        self.assertEqual(self.calls, [('rytm', 'between-plans')])
+        with self.assertRaises(daemon.Refused):        # one item, one clear
+            self.clear()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_slots_left_full_is_a_failure(self):
+        self.go('rytm')
+        self.claim()
+        self.result = (False, ['slot 122 still holds a project'])
+        out = self.clear()
+        self.assertTrue(out[0].startswith('fail: rytm test slots NOT empty'), out)
+
+    def test_refused_before_anything_was_sent_gives_the_item_back(self):
+        self.go('rytm')
+        self.claim()
+        self.result = daemon.Refused('the port is in use')
+        with self.assertRaisesRegex(daemon.Refused, 'port is in use'):
+            self.clear()
+        self.result = (True, [])
+        self.assertTrue(self.clear()[0].startswith('ok'))
+
+
+class Cancel(Base):
+    """cancel ends a hardware plan at a wait for the person, and only there."""
+
+    RUNNER = ('import json, os, sys, time; f = os.environ["ANALOGRUN_LISTEN_FILE"]; '
+              'json.dump(%r, open(f, "w")); '
+              '[time.sleep(0.05) for _ in iter(lambda: os.path.exists(f), False)]; open(%r, "w").close()')
+
+    def setUp(self):
+        Base.setUp(self)
+        self.claim()
+        self.went_on = os.path.join(tb.TMP, 'went-on-%s' % self.id().rsplit('.', 1)[-1])
+
+    def start(self, stages, kind='plan', wait=True):
+        job = daemon.Job(self.s, kind, 'rytm', 'hardware', 'plan cancel')
+
+        def done(job, rc, out):
+            job.state, job.lines = ('pass' if rc == 0 else 'fail'), [out.strip()]
+        stages = [st(job) if getattr(st, 'makes_stage', False) else st for st in stages]
+        daemon.Daemon.start(self.d, job, stages, tb.TMP, done)
+        self.addCleanup(self.stop, job)
+        end = time.time() + 20
+        while wait and time.time() < end and not (daemon.elklock.holder('rytm') or {}).get('listening'):
+            time.sleep(0.05)
+        return job
+
+    def stop(self, job):
+        if job.proc:
+            daemon.kill_tree(job.proc)
+        if os.path.exists(job.listen_file):
+            os.remove(job.listen_file)
+        end = time.time() + 10
+        while not job.ended and time.time() < end:
+            time.sleep(0.05)
+        if (daemon.elklock.holder('rytm') or {}).get('listening'):      # the scratch lock, for the next test
+            self.d.t_listen_done(self.s, {'unit': 'rytm', 'message_id': 'cmsg_end'})
+
+    def runner(self, flag):
+        return [sys.executable, '-c', self.RUNNER % (flag, self.went_on)]
+
+    def after(self):
+        return [sys.executable, '-c', 'open(%r, "w").close()' % self.went_on]
+
+    def assertCancelled(self, job, out):
+        self.assertTrue(out[0].startswith('ok: %s cancelled at its wait' % job.id), out)
+        self.assertEqual(job.state, 'cancelled')
+        self.assertIsNone(job.failure)
+        time.sleep(0.3)
+        self.assertFalse(os.path.exists(self.went_on), 'a later step ran')
+        self.assertTrue(daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid))
+
+    def test_at_a_listen_step(self):
+        job = self.start([self.runner({'what': 'the kick'}), self.after()])
+        out = self.d.t_cancel(self.s, {'run_id': job.id, 'note': 'wrong kit'})
+        self.assertCancelled(job, out)
+        self.assertIn('wrong kit', job.lines[0])
+        # the person may still be listening: nothing drives the unit until their word
+        with self.assertRaisesRegex(daemon.Refused, 'listening'):
+            self.d.check_hardware(self.s, ['rytm'])
+        with self.assertRaisesRegex(daemon.Refused, 'already cancelled'):
+            self.d.t_cancel(self.s, {'run_id': job.id})
+        out = self.d.t_listen_done(self.s, {'unit': 'rytm', 'message_id': 'cmsg_9'})
+        self.assertNotIn('the plan goes on', out[0])
+        self.d.check_hardware(self.s, ['rytm'])
+        self.assertFalse(os.path.exists(self.went_on))
+
+    def test_with_the_persons_message_the_unit_is_free_at_once(self):
+        job = self.start([self.runner({'what': 'the kick'}), self.after()])
+        with self.assertRaisesRegex(daemon.Refused, 'id or link'):
+            self.d.t_cancel(self.s, {'run_id': job.id, 'message_id': 'yes'})
+        self.assertEqual(job.state, 'running')
+        self.assertCancelled(job, self.d.t_cancel(self.s, {'run_id': job.id, 'message_id': 'cmsg_9'}))
+        self.d.check_hardware(self.s, ['rytm'])
+
+    def by_hand(self, make):
+        def st(job):
+            return make(job)
+        st.makes_stage = True
+        return st
+
+    def test_at_a_power_cycle_and_a_replug(self):
+        for make in (lambda job: self.d.power_cycle_stage(self.s, 'rytm', job, 'hardware', 1, 1),
+                     lambda job: self.d.replug_stage(self.s, 'rytm', job, 'hardware', 1, 1)):
+            job = self.start([self.by_hand(make), self.after()])
+            self.assertFalse(job.stall_wait)
+            self.assertCancelled(job, self.d.t_cancel(self.s, {'run_id': job.id, 'message_id': 'cmsg_9'}))
+
+    def test_never_at_a_stalled_flashs_power_cycle(self):
+        # testplan's stall branch writes the flag itself, without elkbench's own mark
+        job = self.start([self.runner({'what': 'read the screen', 'power_cycle': True})])
+        with self.assertRaisesRegex(daemon.Refused, 'stalled flash'):
+            self.d.t_cancel(self.s, {'run_id': job.id})
+        self.assertEqual(job.state, 'running')
+        self.assertTrue(os.path.exists(job.listen_file))
+
+    def test_never_while_it_sends(self):
+        busy = [sys.executable, '-c', 'import time; time.sleep(3)']
+        job = self.start([busy], wait=False)           # a step, or the plan's flash
+        with self.assertRaisesRegex(daemon.Refused, 'not waiting at'):
+            self.d.t_cancel(self.s, {'run_id': job.id})
+        flash = self.start([busy], kind='flash', wait=False)
+        with self.assertRaisesRegex(daemon.Refused, 'cancel ends a hardware plan'):
+            self.d.t_cancel(self.s, {'run_id': flash.id})
+        self.assertIsNone(job.cancelled)
+
+    def test_only_its_own_session(self):
+        job = self.start([self.runner({'what': 'the kick'})])
+        other = daemon.Session('another', os.getpid(), tb.TMP)
+        with self.assertRaisesRegex(daemon.Refused, 'no run'):
+            self.d.t_cancel(other, {'run_id': job.id})
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

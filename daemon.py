@@ -690,6 +690,19 @@ def mods_item(path):
     return '/'.join(below)
 
 
+def clear_items(a):
+    """approval_text / approve_plan `clear_slots` -> {unit: how many clears}: a unit named twice may have
+    its test slots emptied twice. Refused for a unit whose config names no test slots."""
+    out = {}
+    for u in a.get('clear_slots') or []:
+        if u not in UNITS:
+            raise Refused('clear_slots: unknown unit %r' % (u,))
+        if not clears_at_release(u):
+            raise Refused('clear_slots: the %s has no clear_at_release slots in config.toml' % u)
+        out[u] = out.get(u, 0) + 1
+    return out
+
+
 def drive_items(a):
     """approval_text / approve_plan `drive_items` -> {unit: [path, ...]}: the +Drive folders and
     files a run creates on each unit and its release removes (owner, 2026-11-07: no shared +Drive
@@ -1558,6 +1571,20 @@ def run_limited(cmd, cwd, env, limit):
         return (p.returncode if p.returncode is not None else -9), out or '', True
 
 
+def run_held(job, cmd, cwd, env):
+    """-> (rc, output): a hardware plan's command run to its end, with job.proc set meanwhile so that
+    cancel can end it, with every process it started, at a wait for the person."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, encoding='utf-8', errors='replace',
+                         **(NOWIN if WINDOWS else {'start_new_session': True}))
+    job.proc = p
+    try:
+        out, _ = p.communicate()
+    finally:
+        job.proc = None
+    return p.returncode, out or ''
+
+
 def run_tree(cmd, timeout, cwd=None, env=None):
     """subprocess.run(cmd, capture_output=True, text=True, timeout=timeout) for a tool run under
     `elklock run`, without its two holes: on timeout it kills only the direct child (elklock), and
@@ -1621,6 +1648,9 @@ class Job:
         self.power_cycle = False          # ... and whether it waits for a power cycle by hand
         self.replug = False               # ... or for a USB replug by hand
         self.usb_audio = False            # ... or for USB audio played by hand
+        self.stall_wait = False           # ... or, inside a plan's flash, for the stall branch's power cycle
+        self.cancelled = None             # why, once cancel ended it at such a wait
+        self.proc = None                  # the command a hardware plan runs now (cancel ends it), or None
         self.batch = None                 # a batch's batch.Batch: its progress while it runs
         self.limit = None                 # s before the job's commands are killed, or None
         self.midisrv = None               # the midisrv line logged when it started (hardware)
@@ -2600,9 +2630,8 @@ class Daemon:
         else:
             def play(rc, out):
                 what = USB_AUDIO_HAND % (unit, secs, ' (%d of %d)' % (n, of) if of > 1 else '')
-                write_json(job.listen_file, {'what': what, 'since': time.time(), 'usb_audio': True})
-                while os.path.exists(job.listen_file):
-                    time.sleep(0.5)
+                if self.wait_by_hand(job, {'what': what, 'usb_audio': True}):
+                    return 1, 'cancelled at the USB audio play by hand\n'
                 return 0, 'ok usb-audio play %g by hand: %s said it is done\n' % (secs, PERSON)
         play.__name__ = 'USB audio play %d (%g s%s)' % (n, secs, ', emulator: silence from its class-compliant host'
                                                        if tgt == 'emulator' else ', by hand, waits for the person')
@@ -3147,6 +3176,8 @@ class Daemon:
                                          'it did not end (a call stuck in Windows MIDI does this; before '
                                          'calling the unit dead, read the Sidecar Pi /log `midi from` '
                                          'around one request)\n' % job.limit)
+                        elif job.kind == 'plan' and job.target == 'hardware':
+                            rc, more = run_held(job, stage, cwd, env)
                         else:
                             p = subprocess.run(stage, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                                stderr=subprocess.STDOUT, text=True, encoding='utf-8',
@@ -3155,9 +3186,14 @@ class Daemon:
                         log.write(more)
                         log.flush()
                         out += more
+                        if job.cancelled:         # no later stage runs, whatever this one returned
+                            rc = rc or 1
                         if rc:
                             break
                 done(job, rc, out)
+                if job.cancelled:                 # not a failure of the unit or the plan: not typed
+                    job.state = 'cancelled'
+                    job.lines = ['cancelled at its wait (%s): no later step ran' % job.cancelled] + job.lines
                 if job.state == 'fail':
                     job.fail = fail_lines(out)
                     self.sort_failure(job)
@@ -3205,6 +3241,8 @@ class Daemon:
                 job.power_cycle = bool(flag.get('power_cycle'))
                 job.replug = bool(flag.get('replug_usb'))
                 job.usb_audio = bool(flag.get('usb_audio'))
+                # elkbench's own power-cycle stage says so; one without comes from testplan's stall branch
+                job.stall_wait = job.power_cycle and not flag.get('stage')
                 job.listening = what
                 subprocess.run([sys.executable, ELKLOCK, 'listen', job.unit, '--for', what],
                                env=job.sess.env(), capture_output=True, timeout=30, **NOWIN)
@@ -3872,8 +3910,31 @@ class Daemon:
             with open(os.path.join(folder, 'steps.log'), 'a', encoding='utf-8') as fh:
                 fh.write('\n'.join(log) + '\n')
 
-    def empty_test_slots(self, s, u):
-        """At release: back up and erase every project in the unit's `clear_at_release` slots
+    def t_clear_slots(self, s, a):
+        """Between two plans of a go: the unit's test slots copied to the run folder and emptied, as release
+        does it, under a clear_slots item of the go (one item, one clear). Needs the claim."""
+        u = a.get('unit')
+        self.unit(u)
+        if not clears_at_release(u):
+            raise Refused('the %s has no clear_at_release slots in config.toml: nothing says which are test slots' % u)
+        self.check_hardware(s, [u])
+        self.check_connected(u, 'hardware')
+        if any(j.sess is s and j.unit == u and j.target == 'hardware' for j in self.running()):
+            raise Refused('a hardware run of yours on the %s is still going: clear the slots after it ends' % u)
+        item = ('clear-slots', u)
+        self.use_approval(s, a.get('approval'), item, 'clear test slots on %s' % u)
+        try:
+            ok, lines = self.empty_test_slots(s, u, 'between-plans')
+        except Refused:                       # the port was in use: nothing was sent
+            self.give_back(a.get('approval'), item)
+            raise
+        s.done.setdefault(u, []).append('test slots %s %s' % (
+            slot_text(UNITS[u]['clear_at_release']), 'emptied' if ok else 'NOT ALL EMPTIED'))
+        return ['%s: %s test slots %s' % ('ok' if ok else 'fail', u, 'copied to the run folder and emptied' if ok
+                                          else 'NOT empty: stop here, the next plan expects them empty')] + lines
+
+    def empty_test_slots(self, s, u, when='release'):
+        """At release, and between plans (t_clear_slots): back up and erase every project in the unit's `clear_at_release` slots
         (analogrun `data clear`, which asks the local write policy and keeps the copy), then list
         the projects to show them empty. -> (ok, lines). On a digirun unit (Digitone, Digitakt)
         digirun lists and analogrun erases, as the data tool does there."""
@@ -3885,8 +3946,8 @@ class Daemon:
                                   'tools', 'digirun.py') if UNITS[u]['runner'] == 'digirun' else writer
         except Refused as e:
             return False, ['not emptied: %s' % e]
-        folder = os.path.join(s.folder(u), 'release-clear-%s' % time.strftime('%H%M%S'))
-        port = self.busy_port(u, 'hardware', 'release: empty the test slots')
+        folder = os.path.join(s.folder(u), '%s-clear-%s' % (when, time.strftime('%H%M%S')))
+        port = self.busy_port(u, 'hardware', '%s: empty the test slots' % when)
         try:
             def run(*args):
                 script = lister if args[0] == 'ls' else writer
@@ -4147,6 +4208,13 @@ class Daemon:
                                 % (os.path.basename(img), f['unit'], d))
         if not items:
             raise Refused('nothing to approve: give plans, flashes or recall_restores')
+        clears = clear_items(a)
+        for u, n in clears.items():
+            items += [dict(item=('clear-slots', u), used=False, label='clear test slots on %s' % u) for _ in range(n)]
+            text.append('CLEAR TEST SLOTS on %s, %s: project slots %s, whatever they hold, copied to the run '
+                        'folder and erased (data clear), then listed to show them empty'
+                        % (u, 'once between the plans' if n == 1 else '%d times between the plans' % n,
+                           slot_text(UNITS[u]['clear_at_release'])))
         if a.get('flashes') or any(i['flash'] for i in infos):
             text.append('IF A FLASH STALLS ON ITS RESTART (the unit is still on USB %d s after the commit and never '
                         'left: stock A4 1.56 can, when it is the OS being replaced): the stall branch, no reflash. No '
@@ -4155,7 +4223,7 @@ class Daemon:
                         'back (it answers and on which OS, a shot, stats twice %d s apart on an analoghealth build). '
                         'Kernel-PnP events and midisrv go to the evidence folder.' % (45, STALL_STATS_GAP))
         for u in sorted({i['unit'] for i in infos} | {f.get('unit') for f in a.get('flashes') or []}
-                        | {f.get('unit') for f in a.get('recall_restores') or []}):
+                        | {f.get('unit') for f in a.get('recall_restores') or []} | set(clears)):
             if clears_at_release(u):
                 text.append('AT RELEASE on %s, however the run ends: project slots %s, whatever they hold, '
                             'backed up to the run folder and erased (data clear), then listed to show them empty'
@@ -4570,14 +4638,16 @@ class Daemon:
             if ok:
                 subprocess.run([sys.executable, ELKLOCK, 'heard', u, '--by', how], env=s.env(),
                                capture_output=True, timeout=30, **NOWIN)
-                if plan_job:
-                    plan_job.listening = None
-                    try:
-                        os.remove(plan_job.listen_file)           # the plan's listen step goes on
-                    except FileNotFoundError:
-                        pass
+                with self.lock:                                   # or cancel, never both
+                    on = plan_job if plan_job and not plan_job.cancelled else None
+                    if on:
+                        on.listening = None
+                        try:
+                            os.remove(on.listen_file)             # the plan's listen step goes on
+                        except FileNotFoundError:
+                            pass
                 job.state, job.lines = 'approved', ['%s has finished listening (%s); %s' % (
-                    PERSON, how, 'the plan goes on: status with run_id %s' % plan_job.id if plan_job
+                    PERSON, how, 'the plan goes on: status with run_id %s' % on.id if on
                     else 'the unit is yours again')]
             else:
                 job.state, job.lines = 'refused', ['%s has not finished listening (%s): keep waiting, '
@@ -4599,6 +4669,73 @@ class Daemon:
             return {'elicit': {'request': job.id, 'message': job.body},
                     'lines': ['asking: %s, the client asks %s whether they have finished listening' % (job.id, PERSON)]}
         return self.popup(job)
+
+    def t_cancel(self, s, a):
+        """End this session's hardware plan while it waits for the person at a listen, power-cycle, USB
+        replug or USB audio step, without its next step. Only there: at such a wait nothing is being sent
+        (no flash, no step), and the runner let go of every key before it began to wait (analogrun's and
+        digirun's listen step; the stages elkbench runs itself have no runner at all). The claim stays.
+        The person may still be listening, or at the power switch: the unit stays held for them until
+        their word, message_id here or listen_done later."""
+        job = self.jobs.get(a.get('run_id'))
+        if not job or job.sess is not s:
+            raise Refused('no run %s of this session' % a.get('run_id'))
+        if job.kind != 'plan' or job.target != 'hardware':
+            raise Refused('cancel ends a hardware plan that waits for %s; %s is a %s run (%s)' % (
+                PERSON, job.id, job.kind, job.target))
+        mid = (a.get('message_id') or '').strip()
+        if mid and not reply_id(mid):
+            raise Refused('message_id must name %s\'s message in the thread (its id or link)' % PERSON)
+        u = job.unit
+        # watch_listen sets job.listening just before it marks the unit in elklock: wait for the mark, so
+        # that it cannot come after the end of the hold below
+        deadline = time.time() + 10
+        while job.state == 'running' and job.listening and time.time() < deadline \
+                and not (elklock.holder(u) or {}).get('listening'):
+            time.sleep(0.1)
+        with self.lock:
+            if job.cancelled:
+                raise Refused('%s is already cancelled' % job.id)
+            if job.state != 'running':
+                raise Refused('%s has ended (%s)' % (job.id, job.state))
+            if job.stall_wait or elklock.stalled(u):
+                raise Refused('%s waits for the power cycle of a stalled flash: that is not cancelled. %s power '
+                              'cycles the %s, then listen_done' % (job.id, PERSON, u))
+            if not job.listening or not os.path.exists(job.listen_file):
+                raise Refused('%s is not waiting at a listen, power-cycle, replug or USB audio step: cancel never '
+                              'cuts into a step or a flash; status says when it waits' % job.id)
+            what, proc = job.listening, job.proc
+            job.cancelled = 'at %s, %s' % (time.strftime('%H:%M:%S'), (a.get('note') or '').strip() or 'no reason given')
+        if proc:                              # a runner at its listen step: ended before the file goes, or
+            kill_tree(proc)                   # it would take that as the person's word and go on
+            try:
+                proc.wait(DRAIN)
+            except subprocess.TimeoutExpired:
+                with self.lock:               # the file stays: the runner still waits, and sends nothing
+                    job.cancelled = None
+                return ['fail: the runner of %s could not be ended; it still waits, and the %s stays held'
+                        % (job.id, u)]
+        try:
+            os.remove(job.listen_file)
+        except FileNotFoundError:
+            pass
+        end = time.time() + DRAIN
+        while not job.ended and time.time() < end:
+            time.sleep(0.1)
+        job.listening = None
+        self.log_line({'session': s.sid, 'cancel': job.id, 'unit': u, 'at': what, 'why': job.cancelled})
+        out = ['ok: %s cancelled at its wait (%s); no later step ran, no key is held, and the claim is kept'
+               % (job.id, what)]
+        if mid:
+            subprocess.run([sys.executable, ELKLOCK, 'heard', u, '--by', 'the thread (message %s)' % reply_id(mid)],
+                           env=s.env(), capture_output=True, timeout=30, **NOWIN)
+        if (elklock.holder(u) or {}).get('listening'):
+            out.append('the %s stays held for %s, who may still be listening or at the unit: when they say in the '
+                       'thread that they have finished, listen_done with that message\'s id; until then nothing may '
+                       'drive it' % (u, PERSON))
+        else:
+            out.append('the %s is yours again: look at its state before anything else' % u)
+        return out + ['the plan\'s later steps, its cleanup too, did not run; its go item is used']
 
     def t_emulator(self, s, a, snapshot=None, power_off=False, usb_audio=False):
         """Start, stop or list the emulators: always headless (no window) and each session its
@@ -6513,6 +6650,14 @@ class Daemon:
         build.__name__ = 'build start %s' % st
         return build
 
+    def wait_by_hand(self, job, flag):
+        """A stage's wait for something done by hand: until listen_done, or cancel, removes the listen
+        file. -> whether it was cancelled."""
+        write_json(job.listen_file, dict(flag, since=time.time(), stage=True))
+        while os.path.exists(job.listen_file):
+            time.sleep(0.5)
+        return bool(job.cancelled)
+
     def power_cycle_stage(self, s, unit, job, tgt, n, of):
         """A stage for the plan's power cycle n (of `of`)."""
         if tgt == 'emulator':
@@ -6521,9 +6666,8 @@ class Daemon:
         else:
             def cycle(rc, out):
                 what = POWER_CYCLE_HAND % (unit, ' (%d of %d)' % (n, of) if of > 1 else '')
-                write_json(job.listen_file, {'what': what, 'since': time.time(), 'power_cycle': True})
-                while os.path.exists(job.listen_file):
-                    time.sleep(0.5)
+                if self.wait_by_hand(job, {'what': what, 'power_cycle': True}):
+                    return 1, 'cancelled at the power cycle by hand\n'
                 return 0, 'ok power-cycle by hand: %s said it is done\n' % PERSON
         cycle.__name__ = 'power cycle %d%s' % (n, ' (emulator: power-off save, cold boot)' if tgt == 'emulator'
                                                else ' (by hand, waits for the person)')
@@ -6547,9 +6691,8 @@ class Daemon:
         else:
             def plug(rc, out):
                 what = REPLUG_HAND % (unit, ' (%d of %d)' % (n, of) if of > 1 else '')
-                write_json(job.listen_file, {'what': what, 'since': time.time(), 'replug_usb': True})
-                while os.path.exists(job.listen_file):
-                    time.sleep(0.5)
+                if self.wait_by_hand(job, {'what': what, 'replug_usb': True}):
+                    return 1, 'cancelled at the USB replug by hand\n'
                 ok, said = self.ping_after_replug(s, unit)
                 if not ok:
                     return 1, ('fail: replug-usb: %s said it is done, but the %s did not answer a ping within '
@@ -6765,7 +6908,7 @@ class Daemon:
             ran = info['steps'][info['setup']:] if snap else info['steps']
             parts = sum(1 for p in stage_parts(ran) if p) if staged else 1
             ok = rc == 0 and len(summs) >= parts and all(x.get('pass') for x in summs)
-            job.state = 'pass' if ok else 'fail'
+            job.state = 'cancelled' if job.cancelled else 'pass' if ok else 'fail'
             kept = [l for l in lines if not l.startswith(('claimed', 'already yours', 'last handoff',
                                                           'released', 'not yours', '  os:', 'os:'))]
             # Verdict line, then only what did not pass: a cap on all lines once cut off the
@@ -6808,7 +6951,8 @@ class Daemon:
                 job.lines += ['not tested here (skipped in the emulator): ' + h for h in hand_steps(info['steps'])]
                 job.lines += ['short here (%g s in the emulator, in full on the unit): %s' % (AUDIO_WAIT_EMULATOR, w)
                               for w in info['audio_waits']]
-            verdict = '%s %s (%s)' % (info['name'], 'PASS' if ok else 'FAIL', run_dir or job.log)
+            verdict = '%s %s (%s)' % (info['name'], 'CANCELLED' if job.cancelled else 'PASS' if ok else 'FAIL',
+                                      run_dir or job.log)
             if tgt == 'emulator' and any(x.get('flash_sha256') for x in summs):
                 e = self.emulators.get((s.sid, unit)) or {}      # it runs the plan's flash now
                 if e.get('flashed'):
@@ -6823,6 +6967,10 @@ class Daemon:
                     else None
                 if how:                     # as the flash tool books it
                     self.book_flash_os(s, unit, info['flash'], summs[fpart].get('flash_sha256'), how)
+                elif job.cancelled and info['flash']:
+                    # cancelled at a step after the flash, which the runner had checked (a failed one ends
+                    # the plan there); ended with it, the runner wrote no summary
+                    self.book_flash_os(s, unit, info['flash'], info['flash_sha'], 'ok')
             else:
                 self.note_emu(s, unit, ('emulator plan ' if info['emulator'] else 'plan ') + info['name'],
                               info['emulator'] and info['writes'])
@@ -8711,6 +8859,9 @@ RESTORES = lambda: {'type': 'array', 'items': {'type': 'object', 'properties': {
     'unit': {'type': 'string'}, 'image': {'type': 'string', 'description': 'an image that exists now'},
     'take': {'type': 'string', 'description': 'instead of image: the name a recall_take under this go '
                                               'writes (the session run folder\'s {take}.bin)'}}}}
+CLEAR_SLOTS = lambda: {'type': 'array', 'items': {'type': 'string'}, 'description':
+                       'units whose test slots (clear_at_release, 121-128) may be copied to the run folder and '
+                       'emptied between plans with clear_slots, one clear per entry (a unit may be named twice)'}
 TIMING = lambda: dict(
     timing={'type': 'string', 'enum': ['off', 'unit', 'exact'],
             'description': 'emulator: analog-emu DTEMU_TIMING for a fresh emulator (default: the plan\'s timing =, '
@@ -8759,7 +8910,7 @@ TOOLS = [
      S(plans={'type': 'array', 'items': {'type': 'string'}}, purpose={'type': 'string', 'req': True},
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
-       recall_restores=RESTORES(),
+       recall_restores=RESTORES(), clear_slots=CLEAR_SLOTS(),
        drive_items={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'path': {'type': 'string', 'description': '/~T NAME at the +Drive root, or a ~T folder or file below /mods'}}},
            'description': 'the +Drive ~T folders and files the run creates (Rytm); the release removes them'},
@@ -8774,7 +8925,7 @@ TOOLS = [
      S(plans={'type': 'array', 'items': {'type': 'string'}}, purpose={'type': 'string', 'req': True},
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
-       recall_restores=RESTORES(),
+       recall_restores=RESTORES(), clear_slots=CLEAR_SLOTS(),
        drive_items={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'path': {'type': 'string', 'description': '/~T NAME at the +Drive root, or a ~T folder or file below /mods'}}},
            'description': 'the +Drive ~T folders and files the run creates (Rytm); the release removes them'})),
@@ -8817,6 +8968,17 @@ TOOLS = [
                     '%s has said in the thread that they have finished (or that the power cycle is done): pass '
                     'the id of that reply. Without one, the client asks them.' % PERSON,
      S(unit=UNIT(), message_id={'type': 'string', 'description': 'the id or link of their "finished" reply'})),
+    ('clear_slots', 'Between two plans of a go: copy the unit\'s test project slots (clear_at_release, 121-128) to the '
+                    'run folder, erase them and list them empty, so that the next plan can save there again. Needs '
+                    'the claim and a go with a clear_slots item for the unit; each item clears once.',
+     S(unit=UNIT(), approval={'type': 'string'})),
+    ('cancel', 'End your own hardware plan while it waits for %s at a listen, power-cycle, replug-usb or USB audio '
+               'step: its next steps, its cleanup too, do not run, no key is held, and the claim stays. Refused at any '
+               'other moment (never into a step or a flash, nor at a stalled flash\'s power cycle). The unit stays held '
+               'for %s until they say they have finished: message_id here, or listen_done later.' % (PERSON, PERSON),
+     S(run_id={'type': 'string', 'req': True}, note={'type': 'string', 'description': 'why, kept in the log'},
+       message_id={'type': 'string', 'description': 'the id or link of their message that they have finished, or '
+                                                    'that the run should stop'})),
     ('emulator', 'Start, stop or list the emulators (analog-emu for the Rytm / A4, digiemu for the '
                  'Digitone / Digitakt), always headless with their USB MIDI ports, on a fresh card copy; they end by '
                  'themselves. Start one before any target emulator call; one per unit. stop succeeds when '
