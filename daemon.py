@@ -72,6 +72,7 @@ NOWIN = {'creationflags': 0x08000000} if WINDOWS else {}     # CREATE_NO_WINDOW
 EXE = '.exe' if WINDOWS else ''
 PLAN_FORMATS = ('1',)                   # `format = N` in a plan; none means 1
 APPROVAL_TTL = 2 * 3600
+UNDRIVEN_LINE = 'nothing was sent to it under this claim (no step, plan, flash, data call or screenshot), so it is left as found'
 # how a go request is put to the person in a chat (decided 2026-12-21): never the full text
 SHORT_REQUEST = ('a short request (the unit, each flash with its build and sha256, the write targets, '
                  'SETTINGS changes, anything done by hand and the named gaps), with the full text at most '
@@ -1370,6 +1371,8 @@ class Session:
         self.din_pending = []             # hardware runs' DIN probes not read yet: {unit, devs, result}
         self.din_kept = set()             # interfaces a probe found a unit on (kept until its release)
         self.steps = itertools.count(1)   # orders the two above
+        self.claimed = {}                 # unit -> the elklock claim's nonce, when this session's claim tool took it
+        self.driven = set()               # units a hardware call of this session passed check_hardware for
 
     def folder(self, unit):
         """This session's evidence folder in the unit's evidence folder."""
@@ -1805,6 +1808,20 @@ class Daemon:
                               % (PERSON, u, h['listening'].get('what', '')))
             if elklock.stalled(u):
                 raise Refused(stall_refusal(u))
+        # from here a call may send to the units: release then does every check (undriven)
+        s.driven.update(units)
+
+    def undriven(self, s, u):
+        """Whether `s` is known to have sent nothing to `u` under its claim: this session's claim tool
+        took the claim (the same elklock nonce now), no hardware call of it passed check_hardware since,
+        and elklock saw no device use of the claim (an `elklock run`, or a device command its hook let
+        through, sets `used` past `since`). Anything unknown counts as driven."""
+        nonce = s.claimed.get(u)
+        h = elklock.holder(u) or {}
+        if not nonce or h.get('nonce') != nonce or u in s.driven or u in s.os_left:
+            return False
+        since, used = h.get('since'), h.get('used')
+        return since is not None and used is not None and used - since < 1
 
     def emulator_procs(self, unit):
         """PIDs of this unit's emulator processes, ours or started by hand (a window)."""
@@ -2008,6 +2025,14 @@ class Daemon:
         e['boots'] = e.get('boots', 1) + 1
         return 0, 'ok power-cycle: switched off (%s), boot on its card: up again at %s (%s)\n' % (
             saved[0], e['address'], e['log'])
+
+    def on_usb(self, unit):
+        """Whether the unit's MIDI port is there (check_connected, as a yes or no)."""
+        try:
+            self.check_connected(unit, 'hardware')
+            return True
+        except Refused:
+            return False
 
     def check_connected(self, unit, target):
         try:
@@ -3276,6 +3301,8 @@ class Daemon:
         for u in units:
             s.purpose[u] = purpose
             s.done.setdefault(u, [])
+            s.claimed[u] = (elklock.holder(u) or {}).get('nonce')
+            s.driven.discard(u)
         handoff = [l for l in out if l.startswith(('last handoff', 'os:', 'active_project:'))]
         return ['ok: claimed %s for "%s"' % (', '.join(units), purpose)] + handoff[:3] + self.owner_pending_lines(units)
 
@@ -3352,8 +3379,11 @@ class Daemon:
         # Every run leaves the test slots empty, so the next one finds them so (a plan still
         # checks): what they hold is backed up into the session's evidence folder, then erased.
         cleared = {}
+        # a unit this session is known to have sent nothing to (undriven) is left as the last holder left
+        # it: no slot clearing, and it need not be on USB; in doubt every check stays
+        untouched = {u for u in mine if self.undriven(s, u)}
         for u in mine:
-            if not clears_at_release(u):
+            if not clears_at_release(u) or u in untouched:
                 continue
             ok, lines = self.empty_test_slots(s, u)
             if not ok and not a.get('accept_slots_left'):
@@ -3481,6 +3511,14 @@ class Daemon:
                 out += ['%s: %s' % (u, l) for l in lines]
                 note_u = '%s; test slots %s %s' % (note, slot_text(UNITS[u]['clear_at_release']),
                                                    'empty (data ls)' if ok else 'NOT EMPTY: ' + '; '.join(lines))
+            elif u in untouched:
+                line = UNDRIVEN_LINE + (('; test slots %s not checked' % slot_text(UNITS[u]['clear_at_release']))
+                                        if clears_at_release(u) else '')
+                last = read_json(elklock.path(u, '.handoff.json'), {})
+                if last.get('os'):
+                    line += '; OS at the last handoff (%s): %s' % (stamp(last.get('time')), last['os'])
+                out.append('%s: %s' % (u, line))
+                note_u = '%s; %s' % (note, line)
             else:
                 note_u = note
             if u in restored:
@@ -3503,8 +3541,10 @@ class Daemon:
             os_text = ('%s (%s)' % (s.os_left[u][0], self.os_label(u, s.os_left[u]))
                        if u in s.os_left else 'not flashed by this session')
             full = '%s; runs: %s; OS: %s' % (note_u, '; '.join(done) or 'none', os_text)
-            # a scratch ELKLOCK_DIR is a test: no device reads for the snapshot then
-            snap = ['--no-snapshot'] if os.environ.get('ELKLOCK_DIR') else port_args(u)
+            # a scratch ELKLOCK_DIR is a test: no device reads for the snapshot then; nor for a unit this
+            # session sent nothing to when it is not on USB (its note carries the last handoff's OS)
+            snap = ['--no-snapshot'] if os.environ.get('ELKLOCK_DIR') or (
+                u in untouched and not self.on_usb(u)) else port_args(u)
             r = subprocess.run([sys.executable, ELKLOCK, 'release', u, '--note', full[:900]] + snap, env=s.env(),
                                capture_output=True, text=True, timeout=180, **NOWIN)
             if r.returncode:

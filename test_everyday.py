@@ -137,5 +137,64 @@ class EmulatorTool(Base):
         self.assertIsNone(theirs['proc'].poll())
 
 
+class UndrivenRelease(Base):
+    """A unit this session sent nothing to: release neither clears its test slots nor needs it on USB.
+    In doubt (a claim taken outside the claim tool, a hardware call, device use elklock saw) every
+    check stays."""
+
+    def setUp(self):
+        Base.setUp(self)
+        self.calls = []
+        saved = daemon.UNITS['rytm'].get('clear_at_release')
+        daemon.UNITS['rytm']['clear_at_release'] = [121, 122]
+        self.addCleanup(lambda: daemon.UNITS['rytm'].__setitem__('clear_at_release', saved or []))
+        self.d.empty_test_slots = lambda s, u: (self.calls.append(u), (True, ['test slots 121-122 empty (data ls)']))[1]
+
+        def off_usb(unit, target):
+            raise daemon.Refused('%s is not on USB (no port)' % unit)
+        self.d.check_connected = off_usb
+
+    def handoff(self):
+        return json.loads(tb.read(os.path.join(os.environ['ELKLOCK_DIR'], 'rytm.handoff.json')))
+
+    def test_claimed_and_left_alone(self):
+        self.claim(via_tool=True)
+        out = self.d.t_release(self.s, {'unit': 'rytm', 'note': 'not used after all'})
+        self.assertTrue(out[0].startswith('ok: released rytm'), out)
+        self.assertEqual(self.calls, [])
+        self.assertIn('rytm: ' + daemon.UNDRIVEN_LINE + '; test slots 121-122 not checked', out)
+        note = self.handoff()['note']
+        self.assertIn('test slots 121-122 not checked', note)
+        self.assertNotIn('empty (data ls)', note)
+
+    def test_a_hardware_call_makes_it_driven(self):
+        self.claim(via_tool=True)
+        self.d.check_hardware(self.s, ['rytm'])        # what every step, plan, flash, data call and shot passes
+        with self.assertRaisesRegex(daemon.Refused, 'test slots are not empty'):
+            self.d.empty_test_slots = lambda s, u: (self.calls.append(u), (False, ['not emptied: rytm is not on USB']))[1]
+            self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+        self.assertEqual(self.calls, ['rytm'])
+
+    def test_a_claim_outside_the_claim_tool_keeps_the_checks(self):
+        self.claim()                                   # elklock directly: this session can't know what was sent
+        self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+        self.assertEqual(self.calls, ['rytm'])
+
+    def test_device_use_elklock_saw_keeps_the_checks(self):
+        self.claim(via_tool=True)
+        time.sleep(1.1)                                # `used` moves past `since`
+        r = subprocess.run([sys.executable, daemon.ELKLOCK, 'run', 'rytm', '--', sys.executable, '-c', 'pass'],
+                           env=self.s.env(), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+        self.assertEqual(self.calls, ['rytm'])
+
+    def test_a_new_claim_after_another_session_is_driven(self):
+        self.claim(via_tool=True)
+        self.s.claimed['rytm'] = 'an older claim'      # the claim now is not the one the tool took
+        self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+        self.assertEqual(self.calls, ['rytm'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
