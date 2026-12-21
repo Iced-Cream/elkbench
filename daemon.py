@@ -72,6 +72,10 @@ NOWIN = {'creationflags': 0x08000000} if WINDOWS else {}     # CREATE_NO_WINDOW
 EXE = '.exe' if WINDOWS else ''
 PLAN_FORMATS = ('1',)                   # `format = N` in a plan; none means 1
 APPROVAL_TTL = 2 * 3600
+# how a go request is put to the person in a chat (decided 2026-12-21): never the full text
+SHORT_REQUEST = ('a short request (the unit, each flash with its build and sha256, the write targets, '
+                 'SETTINGS changes, anything done by hand and the named gaps), with the full text at most '
+                 'as a linked file saved unchanged in the run folder, never printed into the chat')
 DIALOG_TIMEOUT = 30 * 60
 SNAPSHOT_DAYS, SNAPSHOT_MAX = 7, 20             # setup snapshots: unused days, how many at most
 OB_CHANNELS = ('Main L', 'Main R', 'Track 1 L', 'Track 1 R', 'Track 2 L', 'Track 2 R', 'Track 3 L',
@@ -3930,7 +3934,7 @@ class Daemon:
 
     def go_request(self, s, a):
         """-> (items, body): what approve_plan would ask for these plans, flashes and recall
-        restores, word for word, or Refused with the reason it would refuse. Asks nobody."""
+        restores, exactly as it would show it, or Refused with the reason it would refuse. Asks nobody."""
         items, text, infos = [], [], []
         boot = {}                     # unit -> (what the plans so far leave changed for the next boot, by whom)
         flashed = {}                  # unit -> (name, sha256) of the last plan so far in this go that flashes it
@@ -4155,8 +4159,8 @@ class Daemon:
                 and not any(j.sess is s and j.unit == u and j.target == 'hardware' for j in self.running())]
 
     def t_approval_text(self, s, a):
-        """The go request approve_plan would make, word for word, with its text id: post it in the
-        thread, and after the person's yes call approve_plan with that text_id. Asks nobody."""
+        """The go request approve_plan would make, exactly, with its text id: ask for it in the thread
+        with SHORT_REQUEST, and after the person's yes call approve_plan with that text_id. Asks nobody."""
         items, body = self.go_request(s, a)
         tid = hashlib.sha256(body.encode()).hexdigest()[:12]
         with self.lock:
@@ -4166,9 +4170,9 @@ class Daemon:
             write_json(self.texts_path, self.texts)
         out = ['ok: approve_plan would ask for %d item(s); text_id %s' % (len(items), tid)]
         if FALLBACK != 'popup':
-            out.append('post it once, word for word; after %s\'s typed yes, approve_plan with this text_id and '
-                       'reply (their message\'s id) records that yes with no second request (within %d min)'
-                       % (PERSON, DIALOG_TIMEOUT // 60))
+            out.append('ask for it once in your thread with %s; after %s\'s typed yes, approve_plan with this '
+                       'text_id and reply (their message\'s id) records that yes with no second request (within %d min)'
+                       % (SHORT_REQUEST, PERSON, DIALOG_TIMEOUT // 60))
         idle = self.idle_units(s)
         if idle:
             out.append('note: approve_plan refuses while you hold %s idle: release first' % ', '.join(idle))
@@ -4373,8 +4377,8 @@ class Daemon:
         out = ['waiting: %s, a dialog on the PC asks %s to approve; status with run_id %s waits for '
                'the token' % (job.id, PERSON, job.id)]
         if getattr(job, 'thread_ok', False):         # approval_fallback both
-            out.append('%s may answer in your thread instead: post this request there word for word, then '
-                       'answer_in_thread with their reply; the first answer counts\n\n%s' % (PERSON, job.body))
+            out.append('%s may answer in your thread instead: ask there with %s, then answer_in_thread with '
+                       'their reply; the first answer counts\n\n%s' % (PERSON, SHORT_REQUEST, job.body))
         return out
 
     def in_thread(self, job):
@@ -4387,9 +4391,9 @@ class Daemon:
             job.settle(False, 'the thread')
 
         threading.Thread(target=expire, daemon=True).start()
-        return ['waiting: %s, the client could not show the prompt: post this request in your thread word for '
-                'word, then answer_in_thread with %s\'s reply (no answer in %d min is a No)\n\n%s'
-                % (job.id, PERSON, DIALOG_TIMEOUT // 60, job.body)]
+        return ['waiting: %s, the client could not show the prompt: ask in your thread with %s, then '
+                'answer_in_thread with %s\'s reply (no answer in %d min is a No)\n\n%s'
+                % (job.id, SHORT_REQUEST, PERSON, DIALOG_TIMEOUT // 60, job.body)]
 
     def answer(self, s, req):
         """The person's answer to an approval asked in the client, relayed by that session's launcher."""
@@ -8611,10 +8615,10 @@ TOOLS = [
        reply={'type': 'string', 'description': 'the id or link of %s\'s typed yes to the approval_text you '
               'posted (with its text_id): records that yes without asking again; only where '
               'approval_fallback is thread or both' % PERSON})),
-    ('approval_text', 'The go request approve_plan would make for the same arguments, word for word, and '
-                      'its text_id, without asking anyone: refuses now if approve_plan would. Post the text '
-                      'once in your thread, and after %s\'s typed yes call approve_plan with the text_id '
-                      'and reply (their message id): no second request.' % PERSON,
+    ('approval_text', 'The go request approve_plan would make for the same arguments, exactly, and '
+                      'its text_id, without asking anyone: refuses now if approve_plan would. Ask once in '
+                      'your thread with %s, and after %s\'s typed yes call approve_plan with the text_id '
+                      'and reply (their message id): no second request.' % (SHORT_REQUEST, PERSON),
      S(plans={'type': 'array', 'items': {'type': 'string'}}, purpose={'type': 'string', 'req': True},
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},

@@ -198,10 +198,15 @@ slot saved before a set-changing TELOS restart and not saved again before a proj
 - Record the unit's state at the start (OS version, a screenshot, the project list) and compare
   at the end.
 
-- **Ask with the exact text, once.** When the go is asked in a chat thread, post elkbench's own
-  request text (`approval_text`) word for word, unfolded, so nothing is found wrong with the go
-  only after the yes. That post is the request: after the owner's typed yes, call `approve_plan`
-  with its `text_id` and `reply` (the yes message's id), which records that yes. Never call
+- **Ask with a short request, once; link the full text.** When the go is asked in a chat thread,
+  never print the full go text into the chat. Fetch elkbench's own request text (`approval_text`)
+  before asking, so nothing is found wrong with the go only after the yes, save it unchanged to a
+  file in the run folder, and post a short request: the unit, each flash with its build and
+  sha256, the write targets, any settings changed, anything done by hand and the named gaps, with
+  the full text at most as a linked file. Every kind of action the full text lists is named in the
+  short request too. That post is the request: after the owner's typed yes, call `approve_plan`
+  with its `text_id` and `reply` (the yes message's id), which records that yes and refuses if the
+  request changed meanwhile. Never call
   `approve_plan` without `reply` after a typed yes, since it would open a second request and the
   owner would have to answer twice (S9 runs B and C, 2026-11-30).
 - **Plan from the latest state.** Take the unit's OS, active project and slots from the latest
