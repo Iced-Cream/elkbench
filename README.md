@@ -17,7 +17,7 @@ the Overbridge Engine).
 - **One daemon per PC** (`daemon.py`): owns the units' MIDI ports, ASIO and the Overbridge
   Engine connection, one user per port at a time. It listens on 127.0.0.1 (port and secret in
   `%LOCALAPPDATA%\elkbench\daemon.json`), holds `daemon.lock` so a second copy exits, restarts
-  itself for newer code on disk (`daemon.py`, `batch.py`, `plancheck.py`, `handover.py`, `elklock.py`) only once elklock has
+  itself for newer code on disk (`daemon.py`, `batch.py`, `plancheck.py`, `handover.py`, `flashsettle.py`, `elklock.py`) only once elklock has
   every unit free (no claim, queued claim or listening test), no go is open and nothing of its own
   is going (run, approval, emulator, another call), so sessions land elkbench code without
   checking claims; code that does not import stays unused (`status` says why), and it exits after
@@ -133,6 +133,20 @@ tests away from the owner's own projects (a `~T` name prefix, reserved slots 121
   limit on every winmm call; this is the backstop.
 - **Claim**: every hardware call checks elklock (`mine` for this session) first; it never breaks
   a claim. Emulator and offline calls need none.
+- **A flash that did not end cleanly** (`flashsettle.py`): when the file was sent and committed but
+  its OS is not confirmed, elkbench waits for the restart and reads the OS again, after a bare
+  flash and after a plan's. It goes on until 240 s after the commit (180 s on an emulator; at
+  least 60 s more), watching only whether the USB device is there, with no MIDI port open. The
+  flashed OS, when its version differs from the one before, ends the wait as soon as two reads 8 s
+  apart agree. Any other answer counts only when read twice at the end of the wait: a unit can
+  answer with its old OS while it still writes the new one. A `flash result:` line says which it
+  is: nothing sent (only with proof), sent and the OS known or still unknown, or stalled (exit 5,
+  see `stall_cycle`), and what that rests on; a restart that was missed is named. A bare flash
+  passes only when the flashed OS was read this way, a plan's flash stays failed with its OS on
+  record, neither records an emulator pass, and nothing is flashed again. Without an answer the OS
+  stays unknown until a later `ping` or `version` step of the same claim reads it. Nothing is read
+  by itself after a stall, a stopped upload or a stuck MIDI port. An OS read gives the version, not
+  the file: it can't tell two builds of the same version apart.
 - **Write policy**: writes on a unit go through analogrun, so a local write policy installed
   for analoghealth (its `writepolicy.py`) applies to them; with `require_write_policy = true`
   hardware tools refuse while none is installed. Evidence goes to the unit's

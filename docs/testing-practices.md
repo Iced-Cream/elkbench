@@ -240,8 +240,13 @@ own claim (elklock).
   reply, or it times out. Don't flash again as a recovery attempt, not even stock. The owner
   decides what happens next.
 
+- **After a flash that failed, read the OS before judging it.** A unit can answer with its old OS
+  while it still writes the new one, and can restart later than the tool waits. Two equal reads
+  after the restart settle it; one early read doesn't, and "nothing was sent" needs proof.
+
 *elkbench enforces*: OS upgrades run under the claim, so it can't end mid-flash, and elkflash
-waits for the restart with a timeout. The rest of this section is up to the session.
+waits for the restart with a timeout. After a committed flash whose OS is not confirmed, elkbench
+waits longer and reads the OS twice, and says what the result rests on. The rest of this section is up to the session.
 
 ## 4. The claim
 

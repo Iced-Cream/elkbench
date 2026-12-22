@@ -55,6 +55,7 @@ import modsteps
 import ownerclear
 import emuruntime
 import failtypes
+import flashsettle
 
 WINDOWS = os.name == 'nt'
 if WINDOWS:
@@ -62,6 +63,7 @@ if WINDOWS:
 
 VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
+FLASHSETTLE = os.path.join(HERE, 'flashsettle.py')
 FAILTYPES = os.path.join(HERE, 'failtypes.py')   # testplan types a failed plan with it (summary.json)
 # Windows: %LOCALAPPDATA%\elkbench holds both; Linux: XDG state and config folders
 STATE = os.environ.get('ELKBENCH_DIR') or os.path.join(
@@ -256,6 +258,9 @@ FLASH_JOB_LIMIT = {'hardware': 600, 'emulator': 900}
 # elkflash usb-cycle; the flash's stall branch asks for a power cycle by hand, watches the unit
 # leave USB and come back, and reads it back. Nothing is reflashed.
 STALL_EXIT = 5
+# s after the commit elkbench waits for a unit whose flash did not end cleanly, before it reads the OS at the
+# end of the wait (flashsettle.py); the emulator restarts sooner
+FLASH_SETTLE = {'hardware': flashsettle.LIMIT, 'emulator': 180.0}
 STALL_SEEN_WAIT = 90        # s after the person's "done" for usb-cycle to see the unit back on USB
 STALL_WATCH_LIMIT = 4 * 3600  # s usb-cycle watches at most (the person may be away)
 STALL_STATS_GAP = 30        # s between the two stats reads of an analoghealth build (TSG 3c)
@@ -328,6 +333,19 @@ def port_args(unit):
     runner's default stay as they were."""
     port = (UNITS.get(unit) or {}).get('port')
     return ['--port', port] if port and port != UNIT_FACTS[unit]['port'] else []
+
+
+def unit_where(unit):
+    """elkflash's port arguments for the unit on USB."""
+    return ['--port', UNITS[unit]['port']]
+
+
+def where_args(addr):
+    """elkflash's port arguments for an emulator address: tcp:HOST:PORT, or its loopback pair 'in,out'."""
+    if addr.startswith('tcp:') or ',' not in addr:
+        return ['--port', addr]
+    i, o = addr.split(',', 1)
+    return ['--in-port', i.strip(), '--out-port', o.strip()]
 
 
 def no_steps(unit):
@@ -1415,6 +1433,7 @@ class Session:
                                           # mods-remove removed it and listed /mods without it
         self.mods_dots = set()            # (unit, target) where a /mods listing showed a dot file (.armed): only
                                           # a DL_TEST_ARMED 0.1 route lists them, so only then is not=.NAME shown
+        self.flash_open = {}              # unit -> a failed hardware flash whose OS is not known yet (book_flash_os)
         self.flashed_at = {}              # unit -> step no of this session's last hardware flash
         self.telos_ev = {}                # unit -> hardware TELOS evidence for release (note_telos): {'writes':
                                           # {name: step no}, 'seen': {name: (step no, gone?, how)}, 'list':
@@ -3280,6 +3299,14 @@ class Daemon:
             said = '\n'.join(x for x in (ctx.get('error'), error) if x) or None
             job.failure, job.failure_line = failure_of(read_from(job.log), ctx.get('kind'), ctx.get('expected_os'),
                                                        fl or None, said)
+            after = ctx.get('after_flash')
+            if after and 'error' not in job.failure:
+                # the outcome stays as the messages say; what reading the OS again found goes with it, and
+                # whoever acts next has that done already
+                job.failure = dict(job.failure, after_flash=after)
+                if after['kind'] == 'sent' and after.get('read'):
+                    job.failure['actor'] = failtypes.THREAD if after['read'].get('proven') else failtypes.OWNER
+                    job.failure_line = failure_line(job.failure)
         except Exception as e:            # noqa: BLE001 - typing must never fail or hide a run's result
             job.failure = {'error': '%s: %s' % (type(e).__name__, e)}
             job.failure_line = failure_line(job.failure)
@@ -3683,6 +3710,7 @@ class Daemon:
             s.done.pop(u, None)
             s.purpose.pop(u, None)
             s.os_left.pop(u, None)
+            s.flash_open.pop(u, None)
             s.flashed_at.pop(u, None)
             s.mods_gone.pop(u, None)
             s.telos_ev.pop(u, None)
@@ -7152,6 +7180,16 @@ class Daemon:
             ok = rc == 0 and len(summs) >= parts and all(x.get('pass') for x in summs)
             handed = handover.has(summs)           # such a run vouches for nothing, whatever its end
             recovered = not ok and handover.recovered(rc, summs, parts)
+            # a plan's flash that failed: what is on it now. The plan stays failed: its steps did not run.
+            # Before the state is set: `status` waits for the end, and until then no claim may go
+            after = None
+            if fpart is not None and info['flash'] and not job.cancelled and \
+                    plan_flash_booked(summs[fpart], run_dirs[fpart]) in ('failed', 'stalled'):
+                after = self.after_flash(
+                    s, unit, tgt, unit_where(unit) if tgt == 'hardware' else where_args(addr), info['flash'],
+                    os.path.join(run_dirs[fpart], 'elkflash.log'), 0, job,
+                    cycled=bool((summs[fpart].get('stall') or {}).get('cycled')))
+                job.failure_ctx['after_flash'] = after
             job.state = 'cancelled' if job.cancelled else 'pass' if ok else 'recovered' if recovered else 'fail'
             if handed:
                 rec = next((x['failure'] for x in reversed(summs) if x.get('failure')), None)
@@ -7220,7 +7258,10 @@ class Daemon:
                         info['flash_sha'] or info['os_sha'] or (left[2] if len(left) > 2 else None))
                 except Exception as e:            # noqa: BLE001 - the run's own records below matter more
                     job.lines.append('not compared with earlier recoveries: %s: %s' % (type(e).__name__, e))
-            if tgt == 'emulator' and any(x.get('flash_sha256') for x in summs):
+            if after:
+                job.lines.insert(1, after['line'])
+            runs_it = bool(after and (after.get('read') or {}).get('proven'))
+            if tgt == 'emulator' and (runs_it or any(x.get('flash_sha256') for x in summs)):
                 e = self.emulators.get((s.sid, unit)) or {}      # it runs the plan's flash now
                 if e.get('flashed'):
                     write_json(e['flashed'], {'image': os.path.basename(info['flash']), 'sha': info['flash_sha']})
@@ -7233,7 +7274,10 @@ class Daemon:
                 how = plan_flash_booked(summs[fpart], run_dirs[fpart]) if info['flash'] and fpart is not None \
                     else None
                 if how:                     # as the flash tool books it
-                    self.book_flash_os(s, unit, info['flash'], summs[fpart].get('flash_sha256'), how)
+                    prev = (os.path.basename(info['os_file']), self.is_stock(unit, info['os_sha']), info['os_sha']) \
+                        if info['os_sha'] else self.os_before(s, unit)
+                    self.book_flash_os(s, unit, info['flash'], summs[fpart].get('flash_sha256') or info['flash_sha'],
+                                       how, after, prev)
                 elif job.cancelled and info['flash']:
                     # cancelled at a step after the flash, which the runner had checked (a failed one ends
                     # the plan there); ended with it, the runner wrote no summary
@@ -7399,7 +7443,7 @@ class Daemon:
         if not os.path.isfile(img) or not img.lower().endswith('.syx'):
             raise Refused('no OS .syx file %s' % img)
         d = sha256(img)
-        over, ran_before, clean, stall = None, [], False, False
+        over, ran_before, clean, stall, prev = None, [], False, False, None
         folder = s.folder(a['unit'])
         stamp = time.strftime('%H%M%S')
         # --verbose: every request and reply goes to the log too (--quiet sends all output there)
@@ -7411,6 +7455,7 @@ class Daemon:
             self.check_owner_not_cleared(a['unit'], 'flash %s' % os.path.basename(img))
             self.check_telos_before_stock(s, a['unit'], d, 'flash %s' % os.path.basename(img),
                                           a.get('accept_stock_cleared'))
+            prev = self.os_before(s, a['unit'], a.get('over'))
             if not self.flash_pass(a['unit'], d, self.os_on_unit(s, a['unit'], a.get('over'))):
                 raise Refused('this file has not flashed over the OS on the unit and booted in the %s emulator: '
                               'flash target emulator first, on an emulator booted on that OS' % a['unit'])
@@ -7422,7 +7467,8 @@ class Daemon:
             except Refused:
                 self.give_back(a.get('approval'), item)
                 raise
-            cmd = [sys.executable, ELKLOCK, 'run', a['unit'], '--'] + base + ['--port', u['port']] + tail
+            where = unit_where(a['unit'])
+            cmd = [sys.executable, ELKLOCK, 'run', a['unit'], '--'] + base + where + tail
             stall = True
         elif (u.get('emulator') in ('digiemu', 'fwcheck') and not a.get('build')
               and not self.emu_running(s, a['unit'])):
@@ -7437,11 +7483,8 @@ class Daemon:
             if emu.get('firmware'):                 # digiemu reboots from the file the flash was written from
                 shutil.copyfile(img, os.path.join(emu['firmware'], os.path.basename(img)))
                 tail = tail + ['--wait-timeout', '400']       # a reboot is a cold boot and a settle
-            if addr.startswith('tcp:'):
-                cmd = base + ['--port', addr] + tail
-            else:
-                i, o = addr.split(',')
-                cmd = base + ['--in-port', i, '--out-port', o] + tail
+            where = where_args(addr)
+            cmd = base + where + tail
         job = Job(s, 'flash', a['unit'], tgt, 'flash ' + os.path.basename(img))
         job.limit = FLASH_JOB_LIMIT.get(tgt)
         flog = os.path.join(folder, 'elkflash.log')
@@ -7474,6 +7517,15 @@ class Daemon:
                 rc, os_note = flash_os_check(said + lines + list((job.stall or {}).get('lines') or []), img)
                 if rc:                  # the daemon's own check failed it: the job log shows only a success
                     job.failure_ctx['error'] = re.sub(r'^fail: the ', '', os_note)
+            # a flash that did not end cleanly, or whose good answer may be the old OS's: what is on it now
+            after = None
+            if rc or tgt == 'hardware' and not job.stall and self.answer_too_early(read_from(flog, at),
+                                                                                  flash_expected_os(img)):
+                after = self.after_flash(s, a['unit'], tgt, where, img, flog, at, job)
+                job.failure_ctx['after_flash'] = after
+                if after['kind'] == 'sent' and after.get('read'):
+                    rc = 0 if after['read']['proven'] else rc or 1
+                    os_note = None if rc == 0 else os_note     # the first answer's verdict, now overtaken
             job.state = 'pass' if rc == 0 else 'fail'
             job.lines = [quiet] + ([job.midisrv] if job.midisrv else []) + \
                 [l for l in said if not any(l in x for x in lines[-3:])] + lines[-3:] + ['log: %s' % flog] + \
@@ -7486,15 +7538,19 @@ class Daemon:
                     ['  ' + l for l in st['lines']] + ['evidence: %s' % st['dir'], 'log: %s' % flog,
                                                         'record the stall in the KB hardware-tests row'] + \
                     ([os_note] if os_note else [])
+            if after:
+                job.lines.insert(1, after['line'])
             if tgt == 'hardware' and job.stall and not job.stall.get('cycled'):
                 # still stalled: the OS on it is the new one, but nothing can be read or sent
                 self.book_flash_os(s, a['unit'], img, d, 'stalled')
                 s.done.setdefault(a['unit'], []).append('flash %s STALLED' % os.path.basename(img))
             elif tgt == 'hardware':
-                self.book_flash_os(s, a['unit'], img, d, 'ok' if rc == 0 else 'failed')
+                self.book_flash_os(s, a['unit'], img, d, 'ok' if rc == 0 else 'failed', after, prev)
                 s.done.setdefault(a['unit'], []).append('flash %s %s%s' % (
-                    os.path.basename(img), job.state.upper(),
+                    os.path.basename(img), job.state.upper(), ' (OS read again)' if after and rc == 0 else
                     ' after a stall (power cycled by hand, read back)' if job.stall else ''))
+            elif rc == 0 and after:
+                job.lines.append('not recorded as an emulator pass: the flash was settled by reading the OS again')
             elif rc == 0 and over:
                 self.record_pass(flash_key(a['unit'], d, over), {'image': img, 'unit': a['unit'], 'over': over,
                                                                  'after': ran_before})
@@ -7522,19 +7578,146 @@ class Daemon:
 
         return (started if tgt == 'emulator' else []) + self.start(job, cmd, ELKFLASH, done, port)
 
-    def book_flash_os(self, s, unit, img, digest, how):
+    def book_flash_os(self, s, unit, img, digest, how, after=None, prev=None):
         """The OS this session leaves on `unit` after a hardware flash of `img`, the same for the flash tool
-        and a plan's flash: how is 'ok' (the flashed OS, checked), 'failed' (unknown: the flasher ran and
-        failed) or 'stalled' (written, but stalled on its restart and not yet power cycled)."""
+        and a plan's flash: how is 'ok' (the flashed OS, checked), 'failed' (the flasher ran and failed) or
+        'stalled' (written, but stalled on its restart and not yet power cycled). A failed one is unknown
+        unless `after` (after_flash) says otherwise: nothing was sent (the record stays), or the OS was read
+        again. prev: the os_left entry of the OS before the flash, when known."""
         name = os.path.basename(img)
+        if how == 'failed' and after and after['kind'] == 'nothing sent':
+            return
+        s.flash_open.pop(unit, None)
         if how == 'ok':
             s.os_left[unit] = (name, self.is_stock(unit, digest), digest)
         elif how == 'stalled':
             s.os_left[unit] = ('%s written, STALLED on its restart (power cycle by hand, then stall_cycle)'
                                % name, False)
         else:
+            read = (after or {}).get('read') or {}
             s.os_left[unit] = ('unknown after a failed flash of %s' % name, False)
+            s.flash_open[unit] = {
+                'name': name, 'digest': digest, 'want': flash_expected_os(img), 'prev': prev,
+                'before': read.get('before') or (after or {}).get('before'),
+                'left_at': read.get('left_at'), 'committed': time.time() - (read.get('age') or 0),
+                'kind': (after or {}).get('kind'), 'nonce': (elklock.holder(unit) or {}).get('nonce')}
+            if read.get('os'):
+                self.settle_os(s, unit, read['os'])
         s.flashed_at[unit] = next(s.steps)
+
+    def settle_os(self, s, unit, os_now, later=False):
+        """Settle the record of a failed flash from the OS the unit reports: `later`, one a call of the same
+        claim read after the run; else the one its own second look read twice. -> a line on what that
+        rests on, or None when no flash is open. An answer that may still come from the old OS with the
+        restart ahead leaves the record unknown."""
+        p = s.flash_open.get(unit)
+        if not p or p['nonce'] != (elklock.holder(unit) or {}).get('nonce'):
+            return None
+        age = time.time() - p['committed']
+        seen = flashsettle.restarted(p['left_at'])
+        basis = 'OS %s read %.0f s after the flash of %s' % (os_now, age, p['name'])
+        same_file = bool(p['prev']) and len(p['prev']) > 2 and p['prev'][2] == p['digest']
+        # nothing committed: no restart is ahead, so what answers is what was there
+        ended = seen or p['kind'] == 'not committed' or later and age >= FLASH_SETTLE['hardware']
+        if flashsettle.proven(os_now, p['want'], p['before'], p['left_at']) or same_file and os_now == p['want']:
+            left = (p['name'], self.is_stock(unit, p['digest']), p['digest'])
+        elif not ended:
+            return ('OS record: still unknown (%s, but its restart was not seen: the old OS may be answering '
+                    'with the restart still ahead)' % basis)
+        elif os_now == p['before'] and p['want'] and p['want'] != os_now and p['prev']:
+            left = p['prev']
+        else:                           # a version alone does not tell which file it is
+            left = ('OS %s, read after a failed flash of %s; which file that is was not shown' % (os_now, p['name']),
+                    False)
+        s.os_left[unit] = left
+        s.flash_open.pop(unit, None)
+        return 'OS record: %s (%s%s)' % (left[0], basis, '' if seen or os_now == p['want'] else
+                                         ', restart not seen' if p['kind'] != 'not committed' else
+                                         ', nothing was committed')
+
+    def note_os_read(self, s, unit, text):
+        """A hardware steps call that pinged the unit: its answer settles a failed flash's record. -> [line]"""
+        got = re.findall(r"^\s*ping: product 0x[0-9A-Fa-f]+ .*, OS (\S+)\s*$", text or '', re.M)
+        line = self.settle_os(s, unit, got[-1], later=True) if got else None
+        return [line] if line else []
+
+    def os_before(self, s, unit, over=None):
+        """The os_left entry of the OS a hardware flash goes over: the file `over` names, else this session's
+        record when it names a file; None when neither does."""
+        if over and os.path.isfile(over):
+            digest = sha256(over)
+            return os.path.basename(over), self.is_stock(unit, digest), digest
+        left = s.os_left.get(unit)
+        return left if left and len(left) > 2 else None
+
+    @staticmethod
+    def answer_too_early(log, want):
+        """A flash that ended well on an answer the old OS may have given: both report the same version, and
+        the unit left USB too soon after the commit for its restart."""
+        f = flashsettle.facts(log)
+        return bool(want) and f['before'] == want and f['left_at'] is not None and \
+            not flashsettle.restarted(f['left_at'])
+
+    def after_flash(self, s, unit, tgt, where, img, flog, at, job, cycled=False):
+        """What a flash that did not end cleanly left -> {'kind', 'line', ...}. kind: 'nothing sent' (proved by
+        the messages: the OS on record stays), 'stalled' (the stall branch has it), 'sent' (all of it: waited for
+        the restart and read the OS again, 'read' = flashsettle's result), 'not committed' (the upload
+        stopped: not read, no restart is ahead) or 'not known'. No second flash, whatever it finds."""
+        log = read_from(flog, at)
+        text = read_from(job.log)
+        rec, _ = failure_of(text, job.failure_ctx.get('kind'), job.failure_ctx.get('expected_os'), log or None,
+                            job.failure_ctx.get('error'))
+        f = flashsettle.facts(log)
+        res = {'before': f['before']}
+        cycled = cycled or bool(job.stall and job.stall.get('cycled'))
+        if job.stall and not cycled:
+            return dict(res, kind='stalled', line='flash result: sent, and it STALLED on its restart: power cycle '
+                                                  'by hand, then stall_cycle')
+        if rec.get('sent') == failtypes.NO:
+            return dict(res, kind='nothing sent', line='flash result: nothing was sent (%s); the OS on record '
+                                                       'stays' % rec.get('reason'))
+        if rec.get('flash_outcome') == failtypes.NOTHING_COMMITTED:
+            return dict(res, kind='not committed', line='flash result: sent in part and not committed (%s); the '
+                        'OS is unknown until `version` reads it' % rec.get('reason'))
+        committed = 'Committed:' in log or rec.get('sent') == failtypes.YES
+        if not committed:
+            return dict(res, kind='not known', line='flash result: not known whether anything was sent; the OS is '
+                                                    'unknown until `version` reads it')
+        if not cycled and (f['stuck'] or re.search(r'failed \(exit 4\)|killed after \d+ s|timed out after \d', text)):
+            return dict(res, kind='sent', line='flash result: sent, OS still unknown: the flasher hung on Windows '
+                        'MIDI, so no port was opened again; `version` settles it once the port works')
+        got = self.read_after_flash(s, unit, tgt, where, img, flog, at, job, cycled)
+        if got.get('error'):
+            return dict(res, kind='sent', line='flash result: sent, OS still unknown: %s' % got['error'])
+        word = 'the flashed OS %s runs' % got['os'] if got['proven'] else \
+            'OS still unknown' if not got['os'] else 'it answers as OS %s, which does not show the flashed OS' % got['os']
+        return dict(res, kind='sent', read=got, line='flash result: sent, %s (%s)' % (word, got['why']))
+
+    def read_after_flash(self, s, unit, tgt, where, img, flog, at, job, cycled):
+        """flashsettle.py on the unit (under the claim) or its emulator -> its result, or {'error': why}."""
+        limit = FLASH_SETTLE[tgt]
+        want = job.failure_ctx.get('expected_os')
+        cmd = [sys.executable, FLASHSETTLE] + where + ['--log', flog, '--at', str(at), '--limit', '%g' % limit] + \
+            (['--want', want] if want else []) + (['--flasher', ELKFLASH] if ELKFLASH else []) + \
+            (['--power-cycled'] if cycled else [])
+        if tgt == 'hardware':
+            cmd = [sys.executable, ELKLOCK, 'run', unit, '--'] + cmd
+        try:
+            rc, out, killed = run_limited(cmd, HERE, s.env(), limit + 180)
+        except OSError as e:
+            return {'error': 'the OS could not be read again (%s)' % e}
+        try:
+            with open(os.path.join(s.folder(unit), 'flash-settle.log'), 'a', encoding='utf-8') as fh:
+                fh.write('%s, flash of %s (%s)\n%s\n' % (stamp(), os.path.basename(img), job.id, out))
+        except OSError:
+            pass
+        last = next((l for l in reversed(out.splitlines()) if l.startswith('settled: ')), None)
+        try:
+            return json.loads(last[len('settled: '):])
+        except (TypeError, ValueError):
+            said = [l.strip() for l in out.splitlines() if l.strip()]
+            return {'error': 'the OS could not be read again (%s)' % (
+                'it did not end in time' if killed else said[-1] if said else 'exit %s' % rc)}
 
     def flash_stage(self, s, unit, job, cmd, img, folder, flog):
         """The hardware flash as one stage: elkflash under the claim, killed after the job's limit;
@@ -7708,7 +7891,12 @@ class Daemon:
             if job.stall.get('cycled'):
                 left = s.os_left.get(u)
                 if left and 'STALLED' in left[0] and img:
-                    s.os_left[u] = (os.path.basename(img), self.is_stock(u, sha256(img)), sha256(img))
+                    read = any('readback: back after' in l for l in job.stall['lines'])
+                    good = read and flash_os_check(job.stall['lines'], img)[0] == 0
+                    got = [m.group('os') for m in map(flashsettle.BACK.search, job.stall['lines']) if m]
+                    self.book_flash_os(s, u, img, sha256(img), 'ok' if good else 'failed', {
+                        # after a power cycle by hand one answer is enough: nothing older can be running
+                        'kind': 'sent', 'read': {'os': got[-1] if got else None, 'left_at': flashsettle.EARLY}})
                 s.done.setdefault(u, []).append('stall cycle %s' % job.state.upper())
         return self.start(job, [branch], ELKFLASH, done, port)
 
@@ -7782,6 +7970,8 @@ class Daemon:
                     fh.seek(at)
                     said = [l.strip() for l in fh.read().splitlines() if re.match(r'  \D', l)]
                 line = '%d step(s) done%s' % (steps.count(';') + 1, ''.join('\n  ' + l for l in said[-4:]))
+                if tgt == 'hardware':
+                    line += ''.join('\n  ' + l for l in self.note_os_read(s, unit, '\n'.join(said)))
             return r.returncode == 0, line, folder
         finally:
             port.release()
@@ -7816,7 +8006,9 @@ class Daemon:
                 return False, lines[-1] if lines else 'exit %d' % r.returncode, folder
             said = [l.strip() for l in r.stdout.splitlines() if re.match(r'  \D', l)]
             return True, '%d step(s) done%s' % (steps.count(';') + 1,
-                                                ''.join('\n  ' + l for l in said[-4:])), folder
+                                                ''.join('\n  ' + l for l in said[-4:] + (
+                                                    self.note_os_read(s, unit, r.stdout) if tgt == 'hardware' else []))), \
+                folder
         finally:
             port.release()
 
@@ -9434,7 +9626,7 @@ SECRET = None
 STARTED = time.time()                     # main() sets it again
 GATE = threading.Lock()                   # one hello at a time decides on a restart
 CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, emuruntime.__file__,
-                                       ownerclear.__file__, headroom.__file__, handover.__file__, failtypes.__file__,
+                                       ownerclear.__file__, headroom.__file__, handover.__file__, failtypes.__file__, flashsettle.__file__,
                                        elklock.__file__)]
 
 
