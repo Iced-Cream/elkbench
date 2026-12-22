@@ -8136,9 +8136,11 @@ class Daemon:
     def cycle_unknown(self, s, unit, job, img, where, flog, at, after, text=None):
         """All of a flash was sent and the unit gives no OS: the person power cycles it by hand, and its OS is read
         twice. -> after_flash's result then, or `after` with why nothing was read. Not for a unit that answers
-        (its OS is known, a hang before the erase included), nor for a stalled one (the stall branch has it).
+        (its OS is known) or that went on answering without a restart (the hang on PREPARING, before the erase:
+        the run ends), nor for a stalled one (the stall branch has it).
         The unit's USB is watched where it is on USB to begin with; a power cycle not seen there opens no port."""
-        if after['kind'] != 'sent' or job.stall or (after.get('read') or {}).get('os'):
+        if after['kind'] != 'sent' or job.stall or (after.get('read') or {}).get('os') or \
+                'has not restarted' in read_from(flog, at):
             return after
         ev = os.path.join(s.folder(unit), 'flash-cycle-%s' % time.strftime('%H%M%S'))
         os.makedirs(ev, exist_ok=True)
@@ -8621,7 +8623,7 @@ class Daemon:
         expect-mods-file) through modsgate, as a plan runs it, under this session's claim or on its
         emulator. -> (ok, lines)."""
         if tgt == 'hardware':
-            self.check_hardware(s, [unit])
+            self.check_hardware(s, [unit], restore=True)      # a read
             self.check_connected(unit, tgt)
             port = self.busy_port(unit, tgt, 'steps: %s' % line[:40])
         else:
@@ -8711,7 +8713,7 @@ class Daemon:
         os.makedirs(folder, exist_ok=True)
         out = os.path.join(folder, name)
         if tgt == 'hardware':
-            self.check_hardware(s, [unit])
+            self.check_hardware(s, [unit], restore=True)      # a read
             self.check_connected(unit, tgt)
             port = self.busy_port(unit, tgt, 'data text')
         else:

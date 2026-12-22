@@ -255,6 +255,33 @@ class SecondTry(Go):
         self.s.mods_saved.clear()
         self.assertEqual(self.run_plan(token, second_try=True).state, 'pass')
 
+    def test_reads_through_the_tools_leave_the_second_try(self):
+        token, _ = self.failed()
+        reader = os.path.join(self.dir, 'reads.py')
+        with open(reader, 'w') as fh:
+            fh.write('import sys\nw = sys.argv\nif "--log" in w:\n    open(w[w.index("--log") + 1], "a").write("done\\n")\n'
+                     'print("done")\n')
+        plans, daemon.RUNNER = daemon.RUNNER, reader
+        self.d.mods_stage = lambda *a: lambda rc, out: (0, '')
+        daemon.UNITS['rytm']['mods'] = True
+        swap(self, daemon, 'MODSGATE', reader)
+        # reads also work under a claim that is for the restore only
+        elklock.RESTORE_LOCK = True
+        elklock.set_restore_lock('rytm', {'since': 1, 'os': 'X', 'session': self.s.sid, 'nonce': 'an earlier claim'})
+        hw = {'unit': 'rytm', 'target': 'hardware'}
+        for line in ('version', 'stats', 'data ls /projects', 'telos info', 'shot a.png'):
+            out = self.d.t_steps(self.s, dict(hw, steps=line))
+            self.assertTrue(out[0].startswith('ok'), (line, out))
+            self.assertNotIn('rytm', self.d.touched, line)
+        with self.assertRaisesRegex(Refused, 'for the restore only'):
+            self.d.t_steps(self.s, dict(hw, steps='tap YES'))
+        elklock.RESTORE_LOCK = False
+        self.assertTrue(self.d.t_steps(self.s, dict(hw, steps='tap YES'))[0].startswith('ok'))
+        daemon.RUNNER = plans
+        self.no('another call .* has run on the unit since', token)
+        self.d.touched.clear()
+        self.assertEqual(self.run_plan(token, second_try=True).state, 'pass')
+
     def test_slots_that_cannot_be_emptied_stop_it_and_do_not_use_it_up(self):
         token, _ = self.failed()
         self.can_clear = False
@@ -523,6 +550,18 @@ if sys.argv[1] == "upgrade":''', 1))
         self.assertEqual((self.flash(token).state, self.waited), ('fail', None))
         with self.assertRaisesRegex(Refused, 'did not prove that nothing was sent'):
             self.flash(token, second_try=True, over=self.saved['stock'][0])
+
+    def test_a_hang_on_preparing_ends_the_run(self):
+        last = 'failed (exit 3): the device is still answering after 90 s and its port never went away: it has not restarted'
+        for answers in ([(0, '1.74')], [(0, None)]):             # it answers as the old OS, or no longer
+            self.unit(tf.ANSWERS, last, 3, answers)
+            token, _ = self.go()
+            job = self.flash(token)
+            self.assertEqual((job.state, self.waited, job.failure['flash_outcome']), ('fail', None, 'never restarted'))
+            with self.assertRaisesRegex(Refused, 'did not prove that nothing was sent|the OS on record'):
+                self.flash(token, second_try=True, over=self.saved['stock'][0])
+            subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--no-snapshot'], env=self.s.env(),
+                           capture_output=True)
 
     def test_sent_but_unknown_is_settled_by_a_power_cycle(self):
         self.unit(tf.GONE, NO_ANSWER, 3, [(0, None), (100, '1.99')])
