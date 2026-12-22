@@ -48,6 +48,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import batch
+import handover
 import headroom
 import plancheck
 import modsteps
@@ -1110,6 +1111,7 @@ def load_config(path=CONFIG):
         headroom=headroom.Limits.from_config(c),
         headroom_wait=float((c.get('emulator_headroom') or {}).get('start_wait_secs', 120)),
         write_policy=(policy or '(ANALOGHEALTH_POLICY is empty)') if c.get('require_write_policy') else None,
+        handover_on_units=c.get('handover_on_units') is True,
         starts=c.get('starts') or os.path.join(HERE, 'starts'),
         keep_awake=c.get('keep_awake', True) is not False,
         midi_clients=tuple(c['midi_clients']) if 'midi_clients' in c else MIDI_CLIENTS,
@@ -1120,6 +1122,7 @@ def load_config(path=CONFIG):
 CFG = load_config()
 UNITS = CFG['units']
 PERSON = CFG['person']
+HANDOVER_ON_UNITS = CFG['handover_on_units']     # a go may allow handovers (handover.py); off: a unit run stops as always
 # what the person does at a hardware run's replug-usb step: unit, then ' (n of m)' or ''
 REPLUG_HAND = ('replug the %s\'s USB cable by hand%s (a USB replug, not a power cycle: leave the unit '
                'switched on): unplug the USB cable, wait 5 s, plug it in again')
@@ -1197,6 +1200,22 @@ def reply_id(mid):
     empty, spaced, or a bare word like "yes", which is an answer, not the reply's id."""
     mid = (mid or '').strip()
     return '' if not mid or re.search(r'\s', mid) or re.fullmatch(r'[A-Za-z]+', mid) else mid
+
+
+def can_pause(unit):
+    """Whether the unit's plans run in analogrun's process with runpause.py (Rytm, A4). digirun has
+    no pause: a Digitone or Digitakt plan stops at its first failure, as always."""
+    return (UNITS.get(unit) or {}).get('runner') is True
+
+
+def handover_refusal(target):
+    """Why no run on `target` may hand over here, or None."""
+    if not ANALOGHEALTH or not os.path.isfile(os.path.join(ANALOGHEALTH, 'tools', 'runpause.py')):
+        return 'handover needs an analoghealth with tools/runpause.py'
+    if target == 'hardware' and not HANDOVER_ON_UNITS:
+        return 'handovers on a unit are switched off here (handover_on_units in config.toml): a run stops at its ' \
+            'first failure'
+    return None
 
 
 def flash_key(unit, digest, over=None):
@@ -1417,7 +1436,7 @@ class Session:
         # Both names, so tools that read Claude Code's (and scripts written for it) still see them
         e = dict(os.environ, ELKBENCH_SESSION_ID=self.sid, CLAUDE_CODE_SESSION_ID=self.sid,
                  PYTHONIOENCODING='utf-8', ELKBENCH_FAILTYPES=FAILTYPES)
-        for k in ('ELKBENCH_CLIENT_PID', 'CLAUDE_PID'):     # not the daemon's own
+        for k in ('ELKBENCH_CLIENT_PID', 'CLAUDE_PID', handover.ENV):     # not the daemon's own; a handover is per job
             e.pop(k, None)
         if self.pid:
             e['ELKBENCH_CLIENT_PID'] = e['CLAUDE_PID'] = str(self.pid)
@@ -1639,7 +1658,7 @@ class Job:
     def __init__(self, sess, kind, unit, target, desc):
         self.id = 'r-' + secrets.token_hex(3)
         self.sess, self.kind, self.unit, self.target, self.desc = sess, kind, unit, target, desc
-        self.state = 'running'            # running | pass | fail | approved | refused
+        self.state = 'running'            # running | pass | fail | recovered (no pass) | approved | refused
         self.lines = []
         self.started, self.ended = time.time(), None
         self.log = os.path.join(STATE, 'jobs', self.id + '.log')
@@ -1649,6 +1668,11 @@ class Job:
         self.replug = False               # ... or for a USB replug by hand
         self.usb_audio = False            # ... or for USB audio played by hand
         self.stall_wait = False           # ... or, inside a plan's flash, for the stall branch's power cycle
+        self.handover_on = False          # whether this run may pause for its session (handover.py)
+        self.handover_file = os.path.join(STATE, 'jobs', self.id + '.handover.json')
+        self.plan_info = None             # ... the plan it runs, for the steps by hand
+        self.reads_only = None            # ... why only reads may go by hand from now on, or None
+        self.hand = threading.Lock()      # one handover call of this run at a time
         self.cancelled = None             # why, once cancel ended it at such a wait
         self.proc = None                  # the command a hardware plan runs now (cancel ends it), or None
         self.batch = None                 # a batch's batch.Batch: its progress while it runs
@@ -1660,7 +1684,17 @@ class Job:
         # set only by the jobs it types (plans and flashes); None: not typed
         self.failure_ctx = None
         self.failure = None               # a failed run's type (failtypes.FailureType as a dict)
+        self.handovers = None             # {'verdict', 'story', 'handovers', 'repeated_reads'} of a run that had any
         self.failure_line = None          # ... as the one line its result shows
+
+    def env(self):
+        """The environment of this run's commands: its session's, and where to pause, if it may."""
+        return dict(self.sess.env(), **({handover.ENV: self.handover_file} if self.handover_on else {}))
+
+    def paused(self):
+        """The handover this run waits in (runpause.py's record), or None."""
+        rec = read_json(self.handover_file, None) if self.handover_on and self.state == 'running' else None
+        return rec if rec and time.time() < rec['until'] else None
 
     def fail_shown(self):
         """The fail lines its summary does not hold already (a cap on the kept lines can cut them)."""
@@ -1671,7 +1705,7 @@ class Job:
         head = '%s: %s %s (%s, %s) %.0f s' % (self.state, self.id, self.desc, self.unit, self.target, took)
         if self.batch and self.state == 'running':
             return [head, self.batch.progress()]
-        typed = [self.failure_line] if self.state == 'fail' and self.failure_line else []
+        typed = [self.failure_line] if self.state in ('fail', 'recovered') and self.failure_line else []
         return [head] + typed + self.fail_shown() + self.lines
 
 
@@ -3046,6 +3080,12 @@ class Daemon:
             raise Refused('the approval does not cover %s (it covers: %s)' % (
                 label, '; '.join(it['label'] for it in a['items'])))
 
+    def go_hands_over(self, token, item):
+        """Whether the go lists `item` with the handover line (go_request)."""
+        with self.lock:
+            a = self.approvals.get(token or '') or {}
+            return any(tuple(it['item']) == item and it.get('handover') for it in a.get('items') or [])
+
     def open_goes(self):
         """-> {token: go} for the gos still usable: not ended, not expired, an item not yet run."""
         with self.lock:
@@ -3156,14 +3196,14 @@ class Daemon:
                     log.flush()
                     # A plan's `listen` step writes ANALOGRUN_LISTEN_FILE and waits until it is
                     # gone: listen_done removes it once the person has said they have finished.
-                    env = dict(job.sess.env(), ANALOGRUN_LISTEN_FILE=job.listen_file)
+                    env = dict(job.env(), ANALOGRUN_LISTEN_FILE=job.listen_file)
                     if DIGIHEALTH:                # testplan finds digirun.py for Digitone plans here
                         env['DIGIRUN_PATH'] = os.path.join(DIGIHEALTH, 'tools')
                     if job.target == 'hardware':
                         threading.Thread(target=self.watch_listen, args=(job,), daemon=True).start()
                     # cmd is one command, or stages: commands and callables (rc, out) -> (rc,
                     # out), run in order until one fails (a setup run, its snapshot, the rest)
-                    rc, out = 0, ''
+                    rc, out, recovered = 0, '', False
                     for stage in (cmd if cmd and isinstance(cmd[0], (list, tuple)) or callable(cmd[0])
                                   else [cmd]):
                         if callable(stage):
@@ -3186,10 +3226,14 @@ class Daemon:
                         log.write(more)
                         log.flush()
                         out += more
+                        if rc == handover.RECOVERED_EXIT and job.handover_on:
+                            rc, recovered = 0, True      # the plan goes on; its result stays "recovered"
                         if job.cancelled:         # no later stage runs, whatever this one returned
                             rc = rc or 1
                         if rc:
                             break
+                    if recovered and not rc:
+                        rc = handover.RECOVERED_EXIT
                 done(job, rc, out)
                 if job.cancelled:                 # not a failure of the unit or the plan: not typed
                     job.state = 'cancelled'
@@ -3203,12 +3247,16 @@ class Daemon:
             finally:
                 job.ended = time.time()
                 self.last_use = time.time()
+                for x in ('', '.count', '.answer', '.steps') if job.handover_on else ():
+                    if os.path.exists(job.handover_file + x):
+                        os.remove(job.handover_file + x)
                 self.stop_runtime(job.sess.sid, job.unit)     # a run that failed before its runtime-wait
                 if port:
                     port.release()
                 self.log_line(dict({'session': job.sess.sid, 'job': job.id, 'end': job.state,
                                     'lines': job.lines[:3]},
-                                   **({'failure': job.failure} if job.state == 'fail' and job.failure else {})))
+                                   **({'failure': job.failure} if job.state in ('fail', 'recovered') and job.failure else {}),
+                                   **({'handovers': job.handovers} if job.handovers else {})))
                 if job.target == 'hardware' and job.state == 'fail':
                     self.midi_check(job)          # did midisrv restart, or a client appear, meanwhile?
 
@@ -3221,6 +3269,9 @@ class Daemon:
         raises, and changes nothing else of the job."""
         ctx = job.failure_ctx
         if ctx is None:
+            return
+        if ctx.get('record'):             # a run with handovers: the runner typed each failure as it happened
+            job.failure, job.failure_line = ctx['record'], failure_line(ctx['record'])
             return
         try:
             fl = ctx.get('flash_log')
@@ -3329,7 +3380,8 @@ class Daemon:
         with self.lock:
             for j in self.jobs.values():
                 write_json(os.path.join(STATE, 'jobs', j.id + '.json'),
-                           dict({'summary': j.summary()}, **({'failure': j.failure} if j.failure else {})))
+                           dict({'summary': j.summary()}, **({'failure': j.failure} if j.failure else {}),
+                                **({'handovers': j.handovers} if j.handovers else {})))
 
     # ---- the tools ----------------------------------------------------------------------
 
@@ -4000,8 +4052,12 @@ class Daemon:
                 raise Refused('no run %s' % rid)
             # Wait here for the end rather than have the session poll: one call per run.
             deadline = time.time() + max(0, min(STATUS_WAIT_MAX, float(a.get('wait_s', STATUS_WAIT))))
-            while j.state in ('running', 'asking') and time.time() < deadline and not j.listening:
+            while j.state in ('running', 'asking') and time.time() < deadline and not j.listening \
+                    and not j.paused():
                 time.sleep(0.5)
+            pause = j.paused()
+            if pause:
+                return j.summary() + handover.lines(pause, j.id, max(0, int(pause['until'] - time.time())))
             if j.state == 'running' and j.listening and j.usb_audio:
                 return j.summary() + [
                     'USB audio play: the run waits for audio played by hand: %s. Ask %s in your thread to '
@@ -4255,6 +4311,16 @@ class Daemon:
             text.append('+DRIVE on %s: the run creates %s (its own ~T items; nothing else on the +Drive is '
                         'used). AT RELEASE on %s, however the run ends: %s'
                         % (u, ', '.join(paths), u, '; '.join(how)))
+        if a.get('handover'):
+            pausing = sorted({i['unit'] for i in infos if can_pause(i['unit'])})
+            why = handover_refusal('hardware') or (None if pausing else
+                                                   'handover: none of these plans runs on a unit whose runner can pause')
+            if why:
+                raise Refused(why)
+            for it, info in zip(items, infos):        # the plans' items come first, in this order
+                if info['unit'] in pausing:
+                    it['handover'] = True
+            text.append(handover.go_line(pausing))
         purpose = (a.get('purpose') or '').strip() or '(no purpose given)'
         body = ('An AI session asks for one go for this hardware run.\n\nSession %s (%s)\n'
                 'Purpose: %s\n\n%s\n\nEach item runs once; the go expires in %d h.\n'
@@ -5493,6 +5559,160 @@ class Daemon:
         after.__name__ = 'check no other saved project changed'
         return [before] + stages + [after]
 
+    def repeat_offenders(self, job, info, marks, build):
+        """Keep what this run recovered from, by build; -> a finding for each that another run of the
+        same build needed too: twice is the build's (or the plan's), not chance."""
+        if not marks or not build:
+            return []
+        path, out = os.path.join(STATE, 'recoveries.json'), []
+        with self.lock:
+            seen = read_json(path, {})
+            for m in marks:
+                runs = seen.setdefault('%s %s %s %s' % (info['unit'], build, info['name'], m), [])
+                if runs:
+                    out.append('FINDING about this build (sha256 %s): this plan needed the same recovery, %s, in %s too: '
+                               'report it as a fault to look into, not as a recovered run'
+                               % (build[:12], m, ', '.join(r['run'] for r in runs[-3:])))
+                runs.append({'run': job.id, 'time': stamp()})
+            write_json(path, seen)
+        return out
+
+    # -- a stopped plan handed to its session (handover.py; the runner's side is runpause.py) --
+
+    def t_handover(self, s, a):
+        """Look, fix and go on, while a plan of this session is paused at an unexpected state."""
+        job = self.jobs.get(a.get('run_id'))
+        if not job or job.sess is not s:
+            raise Refused('no run %s of this session: only the session that started a run may take its handover'
+                          % a.get('run_id'))
+        action, text = a.get('action'), a.get('steps') or ''
+        if bool(action) == bool(text.strip()):
+            raise Refused('give steps (a few), or an action (retry, skip, end) with the cause')
+        if not job.hand.acquire(blocking=False):
+            raise Refused('another handover call of %s is still going' % job.id)
+        try:
+            rec = job.paused()
+            if not rec:
+                raise Refused('%s is not paused for a handover (%s); its time may have run out: status' % (
+                    job.id, job.state))
+            if job.target == 'hardware':
+                self.check_hardware(s, [job.unit])
+            if action:
+                return self.handover_go_on(job, rec, action, (a.get('cause') or '').strip())
+            return self.handover_steps(job, rec, [p.strip() for l in text.splitlines() for p in l.split(';')
+                                                  if p.strip() and not p.strip().startswith('#')])
+        finally:
+            job.hand.release()
+
+    def handover_go_on(self, job, rec, action, cause):
+        if not cause:
+            raise Refused('say the cause: the result carries it')
+        aid = secrets.token_hex(4)
+        write_json(job.handover_file + '.answer', {'id': aid, 'action': action, 'cause': cause})
+        end = time.time() + 90                # it opens the port and waits for the next section's screen
+        while time.time() < end:
+            now = read_json(job.handover_file, None)
+            if job.state != 'running' or not now or now['n'] != rec['n']:
+                return ['ok: %s: %s; status waits for its end or its next stop' % (
+                    job.id, {'retry': 'going on from [%s]' % rec.get('retry_from'), 'end': 'ending the run',
+                             'skip': 'going on with [%s]; [%s] stays FAIL' % (rec.get('next') or 'the end', rec['section'])
+                             }[action])]
+            if now.get('refused_id') == aid:
+                return ['refused: the run did not go on and still waits: %s' % now['refused'],
+                        '%d s left in this handover' % max(0, now['until'] - time.time())]
+            time.sleep(0.2)
+        return ['running: %s took no notice yet; status says where it is' % job.id]
+
+    def handover_steps(self, job, rec, parts):
+        info = job.plan_info
+        try:
+            proof = handover.check_steps(parts, [l for _, ls in info['steps'] for l in ls], read_step,
+                                         job.reads_only or rec.get('reads_only'))
+        except handover.Refused as e:
+            raise Refused(str(e))
+        s, unit, tgt = job.sess, job.unit, job.target
+        folder = os.path.join(rec['run_dir'], 'handover-%d' % rec['n'])
+        os.makedirs(folder, exist_ok=True)
+        where = UNITS[unit]['port'] if tgt == 'hardware' else self.emu_port(s, unit)
+        log = os.path.join(folder, 'steps.log')
+
+        def run(*cmd):
+            """-> (ok, what it said, its last line). It ends before the handover does."""
+            left = rec['until'] - time.time() - 3
+            if left < 5:
+                raise Refused('no time left in this handover: the run ends now')
+            at = os.path.getsize(log) if os.path.exists(log) else 0
+            full = [sys.executable, RUNNER, '--port', where, '--quiet', '--log', log] + list(cmd)
+            if tgt == 'hardware':
+                full = [sys.executable, ELKLOCK, 'run', unit, '--'] + full
+            r = run_tree(full, min(left, 150), cwd=ANALOGHEALTH, env=s.env())
+            said = read_from(log, at)
+            last = [l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]
+            return r.returncode == 0, said + '\n' + r.stdout, last[-1] if last else 'exit %d' % r.returncode
+
+        if proof:
+            ok, said, last = run('active')
+            if not (ok and handover.test_project(said)):
+                raise Refused('reads only: no proof that a test project is active (the write policy has to call the '
+                              'stored kit 1 of the active project a test project; read now: %s)' % (
+                                  next((l.strip() for l in said.splitlines() if 'active project:' in l), last)))
+        sent = read_json(job.handover_file + '.steps', [])
+        first, out, fail = len(sent), [], None
+        sent += [{'step': p, 'ok': None} for p in parts]          # None: not known to have run
+        write_json(job.handover_file + '.steps', sent)
+        groups = []
+        for i, p in enumerate(parts):
+            kind = read_step(modsteps.words(p) if modsteps.is_mods_step(p) else shlex.split(p, comments=True))
+            if kind in (None, 'version') and groups and groups[-1][0] == 'steps':
+                groups[-1][1].append(i)
+            else:
+                groups.append(('steps' if kind in (None, 'version') else kind, [i]))
+        for kind, idx in groups:
+            if kind == 'steps':
+                ok, said, last = run('do', '; '.join('ping' if parts[i].lower() == 'version' else parts[i] for i in idx),
+                                     '--out', folder)
+                nums = [int(n) for n in re.findall(r'^ *(\d+)  \S', said, re.M)]
+                reached = idx[min(nums[-1], len(idx)) - 1] if nums else idx[0]
+                out += [l for l in said.splitlines() if re.match(r'  \D', l)][-8:]
+            elif kind == 'data':
+                ok, said, last = run('data', 'ls', shlex.split(parts[idx[0]])[2])
+                reached = idx[0]
+                out += ['  ' + l for l in said.splitlines() if l.strip()][:40]
+            else:
+                rc, said = self.mods_stage(s, unit, tgt, parts[idx[0]], folder)(0, '')
+                ok, last, reached = not rc, said.strip()[-300:], idx[0]
+                out += ['  ' + l for l in said.splitlines() if l.strip()][:40]
+            for i in idx:
+                sent[first + i]['ok'] = True if ok or i < reached else False if i == reached else None
+            if not ok:
+                fail = last
+                break
+        # what did not run was not sent
+        sent = [x for k, x in enumerate(sent) if k < first or x['ok'] is not None]
+        write_json(job.handover_file + '.steps', sent)
+        ended = None
+        if fail and proof:
+            typed, _ = failure_of(said, error=fail[len('failed: '):] if fail.startswith('failed: ') else fail)
+            missed = parts[reached].split()[0].lower() in handover.KEYS    # also one that got no answer at all
+            if missed or str(typed.get('type', '')).startswith('key'):     # a missed key: the CPU first
+                _, st, _ = run('do', 'stats; wait 2; stats', '--out', folder)
+                cpu = handover.cpu_of(st)
+                if cpu is None:
+                    job.reads_only = 'a key was missed and this build gives no stats, so the CPU is not known'
+                    out.append('reads only from now on: ' + job.reads_only)
+                elif cpu >= handover.CPU_END:
+                    ended = 'CPU %.1f %% after a missed key' % cpu
+                    self.handover_go_on(job, rec, 'end', ended)
+                else:
+                    out.append('  CPU %.1f %% after the missed key' % cpu)
+        if ended:
+            return ['fail: %s (%g %% or more ends the run): the run ends' % (ended, handover.CPU_END)] + out
+        shot = 'after-%d.png' % (len(sent) if len(sent) > first else first + 1)
+        seen, _, last = run('do', 'shot ' + shot, '--out', folder)
+        return ['fail: %s' % fail if fail else 'ok: %d step(s) sent' % len(parts)] + out + [
+            'screenshot: %s' % (os.path.join(folder, shot) if seen else 'none: ' + last),
+            '%d s left in this handover' % max(0, rec['until'] - time.time())]
+
     def snapshot_stages(self, s, info, snap, addr, started, din=(), job=None):
         """The runner stages of a snapshot run. Resuming: the steps after setup only. Fresh: the
         setup steps; when they pass, the emulator saves the snapshot (kept for later runs with
@@ -5515,7 +5735,7 @@ class Daemon:
         e = self.emulators[(s.sid, info['unit'])]
 
         def setup_then_save(rc, out):
-            env = dict(s.env(), **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
+            env = dict(job.env() if job else s.env(), **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
             p = subprocess.run(setup, cwd=ANALOGHEALTH, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, encoding='utf-8', errors='replace', **NOWIN)
             if p.returncode:
@@ -5577,15 +5797,15 @@ class Daemon:
                 stages.append([sys.executable, ELKLOCK, 'run'] + self.lock_devs(unit, din) + [
                     '--', sys.executable, RUNNER] + port_args(unit) + din + ['--quiet', 'run', plan])
             else:
-                stages.append(self.emulator_part(s, unit, plan, lines, i + 1))
+                stages.append(self.emulator_part(s, unit, plan, lines, i + 1, job))
         return stages
 
-    def emulator_part(self, s, unit, plan, lines, n):
+    def emulator_part(self, s, unit, plan, lines, n, job=None):
         """A stage running one part of a plan on this session's emulator where it is now."""
         def part(rc, out):
             cmd = [sys.executable, RUNNER, '--port', self.emu_port(s, unit)] + \
                 self.din_args(s, unit, 'emulator', lines) + ['--quiet', 'run', plan]
-            env = dict(s.env(), **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
+            env = dict(job.env() if job else s.env(), **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
             p = subprocess.run(cmd, cwd=ANALOGHEALTH, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, encoding='utf-8', errors='replace', **NOWIN)
             return p.returncode, p.stdout
@@ -6733,6 +6953,7 @@ class Daemon:
         info = self.plan_info(a.get('plan', ''))
         unit = info['unit']
         job = Job(s, 'plan', unit, tgt, 'plan ' + info['name'])
+        job.plan_info = info
         cycles = info['power_cycles']
         # in parts, elkbench's own steps between (runtime-start / runtime-wait too: the runner knows none of them)
         staged = bool(cycles or info['replugs'] or info['usb_audio'] or info['mods_steps'] or info.get('runtime')
@@ -6772,6 +6993,15 @@ class Daemon:
                 if any(h['taints'] for h in e.get('history') or []):
                     raise Refused('the emulator built from start %s has since run steps outside any gated plan: '
                                   'give build to start again' % st)
+        if a.get('handover'):
+            why = handover_refusal(tgt) or (None if can_pause(unit) else
+                                            'the %s runner cannot pause: its plans stop at their first failure' % unit)
+            if not why and (st or a.get('record_refs')):
+                why = 'handover is for a plain run: a start run is judged by where it stops, and references are ' \
+                      'recorded, not compared'
+            if why:
+                raise Refused(why)
+            job.handover_on = tgt == 'emulator'
         if tgt == 'hardware':
             if info['emulator']:
                 raise Refused('this is an emulator plan; give the hardware plan')
@@ -6798,6 +7028,11 @@ class Daemon:
             self.check_connected(unit, tgt)
             din = self.din_args(s, unit, tgt, [l for _, ls in info['steps'] for l in ls])
             item = ('plan', info['key'])
+            allowed = self.go_hands_over(a.get('approval'), item)
+            if a.get('handover') and not allowed:
+                raise Refused('this go has no handover line: ask for it with approve_plan handover true, or run '
+                              'without handover')
+            job.handover_on = allowed and a.get('handover') is not False and not handover_refusal(tgt)
             self.use_approval(s, a.get('approval'), item, 'plan ' + info['name'])
             try:
                 port = self.hold_din(din, self.busy_port(unit, tgt, 'plan %s' % info['name']),
@@ -6889,12 +7124,13 @@ class Daemon:
         job.failure_ctx = {'kind': None, 'flash_log': None,
                            'expected_os': (info['settings'].get('flash-os') or flash_expected_os(info['flash']))
                            if info['flash'] else None}
+        booted = None if tgt == 'hardware' else booted
         fresh_card = tgt == 'emulator' and bool((self.emulators.get((s.sid, unit)) or {}).get('card_clean'))
 
         def done(job, rc, out):
             lines = [l.strip() for l in out.splitlines() if l.strip()]
             # one verdict line per part a plan with power-cycle runs in, else one
-            ms = [re.search(r' - (.+)$', l) for l in lines if re.search(r': (PASS|FAIL) \(', l)]
+            ms = [re.search(r' - (.+)$', l) for l in lines if handover.VERDICT.search(l)]
             run_dirs = [m.group(1).strip() for m in ms if m]
             run_dir = run_dirs[-1] if run_dirs else None
             summs = [read_json(os.path.join(d, 'summary.json'), {}) for d in run_dirs]
@@ -6910,7 +7146,14 @@ class Daemon:
             ran = info['steps'][info['setup']:] if snap else info['steps']
             parts = sum(1 for p in stage_parts(ran) if p) if staged else 1
             ok = rc == 0 and len(summs) >= parts and all(x.get('pass') for x in summs)
-            job.state = 'cancelled' if job.cancelled else 'pass' if ok else 'fail'
+            handed = handover.has(summs)           # such a run vouches for nothing, whatever its end
+            recovered = not ok and handover.recovered(rc, summs, parts)
+            job.state = 'cancelled' if job.cancelled else 'pass' if ok else 'recovered' if recovered else 'fail'
+            if handed:
+                rec = next((x['failure'] for x in reversed(summs) if x.get('failure')), None)
+                job.failure_ctx['record'] = rec
+                if rec and recovered:
+                    job.failure, job.failure_line = rec, failure_line(rec)
             kept = [l for l in lines if not l.startswith(('claimed', 'already yours', 'last handoff',
                                                           'released', 'not yours', '  os:', 'os:'))]
             # Verdict line, then only what did not pass: a cap on all lines once cut off the
@@ -6918,14 +7161,16 @@ class Daemon:
             # screen-diff picture (+ lit only now, - lit only in the reference) stays, up to
             # 12 rows, as reading it costs less than opening the diff PNG.
             for d in run_dirs:                                    # the evidence line names them
-                kept = [l[:-len(' - ' + d)] if l.endswith(' - ' + d) and re.search(r': (PASS|FAIL) \(', l)
+                kept = [l[:-len(' - ' + d)] if l.endswith(' - ' + d) and handover.VERDICT.search(l)
                         else l for l in kept]
             oks = sum(l.startswith('ok ') for l in kept[1:])
             art = lambda l: re.fullmatch(r'[-+#.]+( \(saved .*)?', l)
             rest = [l for l in kept[1:] if not l.startswith('ok ') and not art(l)]
             pic = [l for l in kept[1:] if art(l)]
             pic = pic[:12] + (['(%d more rows)' % (len(pic) - 12)] if len(pic) > 12 else [])
-            job.lines = kept[:1] + (['%d step(s) ok' % oks] if oks else []) + rest[:12] + pic
+            tale = [l for l in rest if l.startswith(('handover ', 'repeated by elkbench, ', 'not handed over: '))]
+            rest = [l for l in rest if l not in tale]
+            job.lines = kept[:1] + (['%d step(s) ok' % oks] if oks else []) + rest[:12] + pic + tale
             job.lines += screen_wait_lines(summs)
             job.lines.append('evidence: %s' % (', '.join(run_dirs) or job.log))
             for d in run_dirs:
@@ -6949,12 +7194,24 @@ class Daemon:
                         if l and l not in job.lines:
                             job.lines.append(l)
                     ok = ok and gate['verdict'] in ('pass', 'risk')
-                    job.state = 'pass' if ok else 'fail'
+                    recovered = recovered and gate['verdict'] in ('pass', 'risk')
+                    job.state = 'pass' if ok else 'recovered' if recovered else 'fail'
                 job.lines += ['not tested here (skipped in the emulator): ' + h for h in hand_steps(info['steps'])]
                 job.lines += ['short here (%g s in the emulator, in full on the unit): %s' % (AUDIO_WAIT_EMULATOR, w)
                               for w in info['audio_waits']]
-            verdict = '%s %s (%s)' % (info['name'], 'CANCELLED' if job.cancelled else 'PASS' if ok else 'FAIL',
-                                      run_dir or job.log)
+            word = 'CANCELLED' if job.cancelled else 'PASS' if ok else handover.RECOVERED if recovered else 'FAIL'
+            verdict = '%s %s (%s)' % (info['name'], word, run_dir or job.log)
+            if handed:
+                verdict += ': ' + handover.story(summs)
+                job.handovers = {'verdict': word, 'story': handover.story(summs),
+                                 'handovers': [h for x in summs for h in x.get('handovers') or []],
+                                 'repeated_reads': [r for x in summs for r in x.get('repeated_reads') or []]}
+                job.lines.append('verdict: %s; it counts as no pass: not for a gate, a start or a go' % word)
+                if any(h.get('steps') for h in job.handovers['handovers']):
+                    job.lines.append(handover.KEYS_NOTE)
+                job.lines += self.repeat_offenders(job, info, handover.marks(summs), booted if tgt == 'emulator' else
+                                                   info['flash_sha'] or info['os_sha']
+                                                   or (s.os_left.get(unit) or [None] * 3)[-1])
             if tgt == 'emulator' and any(x.get('flash_sha256') for x in summs):
                 e = self.emulators.get((s.sid, unit)) or {}      # it runs the plan's flash now
                 if e.get('flashed'):
@@ -6980,6 +7237,8 @@ class Daemon:
                 pass
             elif st:
                 ok_st, line = start_run_verdict(want[st], ok, summs)
+                if handed:
+                    ok_st, line = False, 'the run needed a handover'
                 e = self.emulators.get((s.sid, unit)) or {}
                 if ok_st and not any(h['taints'] for h in e.get('history') or []):
                     self.record_start(info['key'], booted, st, {
@@ -7067,7 +7326,7 @@ class Daemon:
             # the plan's own stats are shown, not judged: they may be taken under load (notes
             # playing) or, in a flash plan, on the OS before the flash
             plan_r = []
-            for d in re.findall(r': (?:PASS|FAIL) \(.* - (.+)$', out, re.M):
+            for d in re.findall(r': (?:PASS|PASS AFTER RECOVERY|FAIL) \(.* - (.+)$', out, re.M):
                 try:
                     with open(os.path.join(d.strip(), 'log.txt'), encoding='utf-8', errors='replace') as fh:
                         plan_r += stats_readings(fh.read(), timing['settle'])
@@ -8515,13 +8774,13 @@ class Daemon:
 
     def plan_run_dir(self, out):
         """-> the run folder an analogrun run's verdict line names, or None."""
-        m = next((re.search(r' - (.+)$', l) for l in out.splitlines() if re.search(r': (PASS|FAIL) \(', l)), None)
+        m = next((re.search(r' - (.+)$', l) for l in out.splitlines() if handover.VERDICT.search(l)), None)
         return m.group(1).strip() if m else None
 
     def plan_outcome(self, rc, out):
         """-> (passed, line) of an analogrun run: its first failure, else its last line."""
         out = [l.strip() for l in out.splitlines() if l.strip()]
-        m = next((re.search(r' - (.+)$', l) for l in out if re.search(r': (PASS|FAIL) \(', l)), None)
+        m = next((re.search(r' - (.+)$', l) for l in out if handover.VERDICT.search(l)), None)
         summ = read_json(os.path.join(m.group(1).strip(), 'summary.json'), {}) if m else {}
         first = next((l[len('first failure, '):] for l in out if l.startswith('first failure, ')), None)
         return rc == 0 and bool(summ.get('pass')), first or next(
@@ -8915,6 +9174,9 @@ TOOLS = [
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
        recall_restores=RESTORES(), clear_slots=CLEAR_SLOTS(),
+       handover={'type': 'boolean', 'description': 'ask that a run on the Rytm or A4 may pause at an unexpected state '
+                                                   'for this session to look, send a few steps and go on; adds one '
+                                                   'line to the go. Without it a run stops at its first failure'},
        drive_items={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'path': {'type': 'string', 'description': '/~T NAME at the +Drive root, or a ~T folder or file below /mods'}}},
            'description': 'the +Drive ~T folders and files the run creates (Rytm); the release removes them'},
@@ -8930,6 +9192,9 @@ TOOLS = [
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
        recall_restores=RESTORES(), clear_slots=CLEAR_SLOTS(),
+       handover={'type': 'boolean', 'description': 'ask that a run on the Rytm or A4 may pause at an unexpected state '
+                                                   'for this session to look, send a few steps and go on; adds one '
+                                                   'line to the go. Without it a run stops at its first failure'},
        drive_items={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'path': {'type': 'string', 'description': '/~T NAME at the +Drive root, or a ~T folder or file below /mods'}}},
            'description': 'the +Drive ~T folders and files the run creates (Rytm); the release removes them'})),
@@ -9015,12 +9280,26 @@ TOOLS = [
                                                                 'or /mods items are not shown gone (release then '
                                                                 'needs accept_stock_cleared too)'},
        record_refs={'type': 'boolean', 'description': 'emulator only: save the reference screens'},
+       handover={'type': 'boolean', 'description': 'Rytm / A4: at an unexpected state pause, up to 15 min and 3 times '
+                                                   'a run, for the handover tool, instead of ending. On hardware only '
+                                                   'under a go with the handover line (then the default). Such a run '
+                                                   'ends as PASS AFTER RECOVERY at best, which records no pass'},
        start={'type': 'string', 'description': 'emulator only: record this run as the plan\'s run from built-in '
                                                'start START (or fresh), for a plan whose start runs a gate batch '
                                                'cannot run (power-cycle or mods steps). With build, a fresh emulator '
                                                'builds the start first; without, the plan runs on the emulator a '
                                                'start run of the same start left (M1, the base over itself, M2)'},
        **TIMING())),
+    ('handover', 'Take over a plan of yours that status shows paused (handover:): find the cause, send a few steps by '
+                 'hand, then let it go on. Give steps (each set is answered with a new screenshot) or an action. Reads '
+                 'always; keys, turns and lines of the plan itself only with a test project read as active, and GLOBAL '
+                 'only as the plan has it; no flash. ' + handover.KEYS_NOTE[0].upper() + handover.KEYS_NOTE[1:] + '.',
+     S(run_id={'type': 'string', 'req': True},
+       steps={'type': 'string', 'description': 'analogrun steps, ; or one a line: at most %d' % handover.STEPS_MOST},
+       action={'type': 'string', 'enum': ['retry', 'skip', 'end'],
+               'description': 'retry the stopped section (from the setup if it wrote to a slot), skip it (it stays '
+                              'FAIL), or end the run. The next section\'s first screen check has to match first'},
+       cause={'type': 'string', 'description': 'with action: what caused the stop; the result carries it'})),
     ('flash', 'Flash an OS .syx with elkflash (--no-confirm --wait) in the background; returns a run_id. '
               'Hardware: claim, a passing emulator flash of the same file over the same OS, and an approval token.',
      S(unit=UNIT(), image={'type': 'string', 'req': True}, target=TARGET(), approval={'type': 'string'},
@@ -9147,7 +9426,7 @@ SECRET = None
 STARTED = time.time()                     # main() sets it again
 GATE = threading.Lock()                   # one hello at a time decides on a restart
 CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, emuruntime.__file__,
-                                       ownerclear.__file__, headroom.__file__, failtypes.__file__,
+                                       ownerclear.__file__, headroom.__file__, handover.__file__, failtypes.__file__,
                                        elklock.__file__)]
 
 

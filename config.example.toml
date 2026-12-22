@@ -22,6 +22,12 @@ person = "the person at this PC"
 # writepolicy.py: ANALOGHEALTH_POLICY, else policy.py in %LOCALAPPDATA%\analoghealth).
 # require_write_policy = false
 
+# Let a go allow handovers on a unit: with `handover: true` in approve_plan the go says that a run may
+# pause at an unexpected state for its session to look, send a few steps by hand and go on (at most 3
+# times a run, 15 min each; the result is then PASS AFTER RECOVERY, no pass). Off: a unit run stops at
+# its first failure, and such a go is refused. Emulator runs take run_plan's handover without this.
+# handover_on_units = false
+
 # The built-in emulator starts (<folder>\<unit>\<start>.txt, emulator-only plans): a hardware
 # plan is also gated from these. Default: starts\ in this folder, which follows the example write
 # policy's names and slots (examples\write-policy); point it at your own copies for other rules.

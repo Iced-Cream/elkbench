@@ -825,7 +825,7 @@ class OverMcp(unittest.TestCase):
             self.assertEqual(init['result']['serverInfo']['name'], 'elkbench')
             names = [t['name'] for t in L.rpc('tools/list')['result']['tools']]
             self.assertIn('approve_plan', names)
-            self.assertEqual(len(names), 26)
+            self.assertEqual(len(names), 27)
             self.assertTrue({'cancel', 'clear_slots'} <= set(names), names)
             self.assertIn('stall_cycle', names)
             text, err = L.call('status')
@@ -867,7 +867,7 @@ class RestartForNewerCode(unittest.TestCase):
         self.code = os.path.join(TMP, 'code')
         shutil.rmtree(self.code, ignore_errors=True)
         os.makedirs(self.code)
-        for f in ('daemon.py', 'launcher.py', 'batch.py', 'plancheck.py', 'modsteps.py', 'emuruntime.py', 'ownerclear.py', 'headroom.py',
+        for f in ('daemon.py', 'launcher.py', 'batch.py', 'plancheck.py', 'modsteps.py', 'emuruntime.py', 'ownerclear.py', 'headroom.py', 'handover.py',
                   'failtypes.py'):
             shutil.copy(os.path.join(HERE, f), self.code)
         shutil.copytree(os.path.join(HERE, 'elklock'), os.path.join(self.code, 'elklock'),
