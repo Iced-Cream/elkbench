@@ -32,6 +32,7 @@ n = len(open(os.path.join(here, "runs")).read())
 d = os.path.join(here, "run-%d" % n)
 os.makedirs(d)
 summ = {"pass": now["pass"], "flash_sha256": None, "steps": now.get("steps") or []}
+summ.update(now.get("summary") or {})
 mark = os.environ.get("ANALOGRUN_FLASH_DONE")
 if now.get("flash"):
     if mark:

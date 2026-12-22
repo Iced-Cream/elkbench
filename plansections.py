@@ -207,9 +207,10 @@ def always_errors(name, lines, unit, here):
     return errors, flags
 
 
-def recover_errors(name, lines):
+def recover_errors(name, lines, own):
+    """own: the lines of the plan itself, the only ones that may save or press GLOBAL in a handover."""
     try:
-        handover.check_steps(parts(lines), lines)
+        handover.check_steps(parts(lines), own)
     except handover.Refused as e:
         return ['[%s]: a handover could not send it: %s' % (name, e)]
     return []
@@ -232,7 +233,7 @@ def check(steps, unit, here=None):
         elif k == 'always':
             e, f = always_errors(name, lines, unit, here)
         elif k == 'recover':
-            e, f = recover_errors(name, lines), []
+            e, f = recover_errors(name, lines, [l for _, ls in flow(steps) for l in ls]), []
         else:
             e, f = [], []
         errors += e

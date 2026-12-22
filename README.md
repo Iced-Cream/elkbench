@@ -159,7 +159,7 @@ refuses it. Rytm and A4 only; `check_plan` explains every refusal. Off on units 
 | --- | --- | --- |
 | `[independent NAME]` | in its place. A failure there is recorded, every key is let go and the run goes on; the plan still ends in FAIL. No handover | looks, reads, audio, keys but not GLOBAL, YES or RECORD. No write, load, flash or setup |
 | `[always NAME]` | at the end, after a pass or a failure | a first `expect-screen`, `say cleans: WHAT`, keys, turns, values, `mods-remove`, `mods-active restore`, taking telos items away. No flash, save, SETTINGS or step for the person |
-| `[recover NAME]` | never by itself: in a handover, `handover` with `recover: "NAME"` sends its steps | what a handover's steps may hold |
+| `[recover NAME]` | never by itself: in a handover, `handover` with `recover: "NAME"` sends its steps | what a handover's steps may hold: a save or GLOBAL only as the plan itself has that line |
 
 In the file they come in this order: the plan's own and independent sections, always and recover, `[on fail]`.
 

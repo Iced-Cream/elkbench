@@ -68,6 +68,15 @@ class Checker(unittest.TestCase):
         self.no('cannot be independent', '[independent x]\nexpect-screen proceed-with-load 1\n' + NEXT)
         self.assertRegex('\n'.join(plancheck.check(parse(GOOD + IND + NEXT), unit='rytm')['flags']), 'not checked')
 
+    def test_independent_neither_first_nor_during_an_upload(self):
+        e = plancheck.check(parse(IND + NEXT), unit='rytm')['errors']
+        self.assertRegex('\n'.join(e), 'start check cannot be independent')
+        for start, end in (('drive-put a.wav /x', 'drive-put-wait'), ('telos-read-loop x 2', 'telos-read-loop-stop'),
+                           ('runtime-start a.py', 'runtime-wait')):
+            busy = NEXT + start + '\n' + IND + NEXT.replace('after', 'later')
+            self.no('its failure would end that too', busy)
+            self.assertNotIn('would end that too', '\n'.join(errors(busy.replace(IND, end + '\n' + IND))))
+
     def test_the_next_section_starts_with_a_check(self):
         self.no('\\[after\\] follows \\[independent look\\]', IND + '[after]\ntap UP\nexpect-screen home 1\n')
         self.no('without else-tap', IND + '[after]\nexpect-screen home 1 else-tap=NO\n')
@@ -83,13 +92,14 @@ class Checker(unittest.TestCase):
         self.no('mods-active restore', ALW + 'mods-active a.elemod\n')
         self.no('only takes away', ALW + 'telos put a b\n')
         self.no('goes on after mods-remove with no screen check', ALW + 'mods-remove "~T a.elemod"\ntap UP\n')
-        self.no('say contrast', ALW + 'say contrast: x\n')
+        self.no('a start run stops in a section of the plan itself', ALW + 'say contrast: x\n')
         flags = plancheck.check(parse(GOOD + ALW + 'tap UP\n'), unit='rytm')['flags']
         self.assertRegex('\n'.join(flags), 'no check that it worked')
 
     def test_recover_keeps_to_a_handovers_limits(self):
-        for bad in ('expect-screen a 1', 'mods-remove "~T a.elemod"', 'wait 100', 'flash x.syx', '\n'.join(['tap NO'] * 13)):
+        for bad in ('expect-screen a 1', 'mods-remove "~T a.elemod"', 'wait 100', 'flash x.syx', 'tap GLOBAL', 'save-kit 1 "~T A" YES', 'cc 1 10 5', '\n'.join(['tap NO'] * 13)):
             self.no('a handover could not send it', '[recover x]\n%s\n' % bad)
+        self.ok('[recover x]\ncc 1 10 64\n')            # the plan itself has that line
 
     def test_recover_is_no_part_of_the_flow(self):
         # a power cycle's readback, a boot state and so on follow the run, which never gets here
@@ -149,6 +159,20 @@ class Daemon(Plan):
         self.assertIn('switched off on units', '\n'.join(self.d.t_check_plan(self.s, {'plans': [self.plan]})))
         self.assertIsNone(daemon.sections_refusal(self.d.plan_info(self.write('', ''))))
 
+    def test_no_unit_run_while_off(self):
+        swap(self, daemon, 'PLAN_SECTIONS_ON_UNITS', False)
+        self.claim()
+        self.stub_start()
+        self.d.plan_pass = lambda i: {'run_dir': None, 'time': 0}
+        with self.assertRaisesRegex(Refused, 'switched off on units'):
+            self.d.t_run_plan(self.s, {'plan': self.plan, 'target': 'hardware', 'approval': 'ap-1'})
+        self.assertEqual(self.started, [])
+
+    def test_no_put_back_before_a_cleanup(self):
+        steps = [('start', ['tap NO']), ('last', ['owner-mods put-back'])]
+        with self.assertRaisesRegex(Refused, 'put-back is the plan.s last step'):
+            self.d.check_owner_putback(steps + [('always x', ['say cleans: y'])], True)
+
     def test_the_go_names_them(self):
         swap(self, daemon, 'PLAN_SECTIONS_ON_UNITS', True)
         self.d.plan_pass = lambda i: {'run_dir': None, 'time': 0}
@@ -206,6 +230,7 @@ class Daemon(Plan):
     def stage(self, lines, answers, before=(1, ''), target='emulator'):
         """An always section's stage with a stand-in runner and mods step -> (rc, said, sent, envs, job)."""
         job, sent, envs = self.job(target), [], []
+        job.handover_on, job.handover_file = True, 'x'           # a cleanup never pauses, whatever the run does
 
         def held(j, cmd, cwd, env):
             sent.append('runner')
@@ -294,12 +319,26 @@ class Handover(th.Run):
         self.assertEqual(job.cleanup, [])
         self.assertIsNone(self.d.plan_pass(self.info))
 
+    def test_the_test_log_row_has_all_of_it(self):
+        swap(self, daemon, 'PLAN_SECTIONS_ON_UNITS', True)
+        job = self.hardware(False)
+        ran = {'section': 'always record off', 'result': 'ran', 'why': '', 'cleans': 'RECORD'}
+        job.cleanup = [{'section': 'always x', 'result': 'failed', 'why': 'stopped halfway: y', 'cleans': 'a file'}]
+        d = self.folder({'pass': False, 'steps': [], 'cleanup': [ran], 'independent': [{'section': 'independent a', 'went_on': True}]})
+        self.done(job, 1, 'sections on rytm: FAIL (2 steps, 1 s) - %s\n%scleanup [always record off] ran\n' % (
+            d, ''.join('skip s%d\n' % n for n in range(20))))
+        row = self.s.done['rytm'][-1]
+        for part in ('[independent a] failed, the run went on', '[always record off] ran',
+                     '[always x] failed: stopped halfway: y; may be left as it was: a file'):
+            self.assertIn(part, row)
+        self.assertIn('cleanup [always record off] ran', job.lines)      # not cut off with the other lines
+
 
 @needs_sections
 class Hands(th.Hands):
     def setUp(self):
         super().setUp()
-        self.job.plan_info = {'key': 'k' * 64, 'steps': [('a', ['tap YES']), ('recover popup', ['tap NO; wait 1', 'cc 1 10 5'])]}
+        self.job.plan_info = {'key': 'k' * 64, 'steps': [('a', ['tap YES', 'cc 1 10 5']), ('recover popup', ['tap NO; wait 1', 'cc 1 10 5'])]}
 
     def test_a_recover_section_by_name(self):
         out = self.go(recover='popup')
@@ -310,8 +349,10 @@ class Hands(th.Hands):
         self.no('no recover section', recover='other')
         self.no('give steps', steps='tap NO', recover='popup')
 
-    def test_its_lines_are_no_free_steps(self):
+    def test_its_lines_are_not_the_plans(self):
+        self.job.plan_info['steps'][0] = ('a', ['tap YES'])
         self.no('outside the go', 'cc 1 10 5')
+        self.no('outside the go', recover='popup')
 
     def test_a_failed_one_is_not_noted(self):
         self.fail = 'tap NO'
@@ -339,24 +380,21 @@ del base, cls
 class SecondTry(ts.Go):
     def after(self, cleanup):
         self.gate()
-        self.outcomes(ts.FAIL, ts.PASS)
+        self.outcomes(dict(ts.FAIL, summary={'cleanup': cleanup}), ts.PASS)      # the runner's own summary
         token, _ = self.ask()
         self.claim()
-        real = self.d.note_first_fail
-
-        def first(job):
-            job.cleanup = cleanup
-            real(job)
-        self.d.note_first_fail = first
-        self.assertEqual(self.run_plan(token).state, 'fail')
+        self.first = self.run_plan(token)
+        self.assertEqual(self.first.state, 'fail')
         return token
 
     def test_a_failed_cleanup_blocks_it(self):
         token = self.after([{'section': 'always x', 'result': 'failed', 'why': 'boom', 'cleans': 'RECORD'}])
+        self.assertIn('no second try: a cleanup failed', '\n'.join(self.first.lines))
         self.no('a cleanup of the first try failed', token)
 
     def test_a_clean_one_does_not(self):
-        token = self.after([])
+        token = self.after([{'section': 'always x', 'result': 'ran', 'why': '', 'cleans': 'RECORD'}])
+        self.assertIn('allows one second try', '\n'.join(self.first.lines))
         self.assertEqual(self.run_plan(token, second_try=True).state, 'pass')
 
 

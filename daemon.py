@@ -2824,9 +2824,6 @@ class Daemon:
         if not owner_clear:
             raise Refused('[%s] owner-mods put-back in a plan without owner-mods = clear-for-run: there is no '
                           'owner store cleared for it to put back' % lines[at[0]][0])
-        if plansections.of(steps, 'always'):
-            raise Refused('[%s] owner-mods put-back in a plan with an always section: the cleanup would run after it, '
-                          'on the store it puts back' % lines[at[0]][0])
         if len(at) > 1 or at[0] != len(lines) - 1:
             raise Refused('[%s] owner-mods put-back is the plan\'s last step, once: nothing after it runs on '
                           'the store it puts back' % lines[at[0]][0])
@@ -3390,7 +3387,9 @@ class Daemon:
             if job.cleanup:
                 it['first']['cleanup'] = [plansections.told(c) for c in job.cleanup]
             self.save_approvals()
-        if not flashes or kind == 'nothing sent':
+        if job.cleanup:
+            job.lines.append('no second try: a cleanup failed, so the unit is not as this go assumed')
+        elif not flashes or kind == 'nothing sent':
             job.lines.append('the go allows one second try (second_try true with this approval), while the claim is held '
                              'and nothing else runs on the unit')
 
@@ -6093,12 +6092,11 @@ class Daemon:
         return ['running: %s took no notice yet; status says where it is' % job.id]
 
     def handover_steps(self, job, rec, parts, name=None):
-        """Send `parts` by hand. name: the recover section they are; its lines, and only then, count as the
-        plan's own."""
+        """Send `parts` by hand. name: the recover section they are. A recover section's lines never count as
+        the plan's own: it may save, or press GLOBAL, only as the plan itself does."""
         info = job.plan_info
         try:
-            proof = handover.check_steps(parts, [l for n, ls in info['steps'] for l in ls
-                                                 if plansections.kind(n) != 'recover' or n == name], read_step,
+            proof = handover.check_steps(parts, [l for _, ls in plansections.flow(info['steps']) for l in ls], read_step,
                                          job.reads_only or rec.get('reads_only'))
         except handover.Refused as e:
             raise Refused(str(e))
