@@ -166,6 +166,34 @@ class Flash(Base):
         self.assertEqual(job.summary()[1], 'failure: flash (sent, restart not confirmed); sent: yes; '
                                            'first to act: elkbench')
 
+    def test_flash_tool_os_check_failure_is_typed(self):
+        """elkflash passed, but the daemon's OS check failed the flash: the job log shows only success lines
+        (--screenshot makes the last one the screenshot's), so the check's own line types it (seen in the
+        emulator, 2026-12-22)."""
+        self.stub_start()
+        self.d.emu_ready = lambda s, unit, build, snap=None: ('tcp:127.0.0.1:7399', [])
+        proc = type('P', (), {'poll': lambda self: None, 'pid': 99})()
+        self.d.emulators[(self.s.sid, 'rytm')] = dict(proc=proc, session=self.s.sid, build='x',
+                                                      address='tcp:127.0.0.1:7399')
+        img = os.path.join(tb.TMP, 'os', 'fw-OS1.99.syx')
+        with open(self.saved['stock'][0], 'rb') as a, open(img, 'wb') as b:
+            b.write(a.read())
+        self.d.t_flash(self.s, {'unit': 'rytm', 'image': img, 'target': 'emulator'})
+        job, cmd = self.started[-1]
+        flog = os.path.join(self.s.folder('rytm'), 'elkflash.log')
+        with open(flog, 'a', encoding='utf-8') as fh:
+            fh.write('sent 1048576 bytes in 35 chunks, 2.8 s\nCommitted: restarts by itself.\n'
+                     'back after 23 s: Analog Rytm, OS 1.74\n')
+        out = 'ok: last screen the device sent: after-flash.png\n'
+        os.makedirs(os.path.dirname(job.log), exist_ok=True)
+        with open(job.log, 'w', encoding='utf-8') as fh:
+            fh.write('$ %s\n%s' % (subprocess.list2cmdline(cmd), out))
+        self.done(job, 0, out)
+        self.assertEqual(job.state, 'fail')
+        self.d.sort_failure(job)
+        self.assertEqual((job.failure['type'], job.failure['flash_outcome'], job.failure['actor']),
+                         ('flash', 'other OS than expected', 'owner'))
+
     def hardware_plan_flash(self, summary, flash_log=None, before=False):
         """A hardware run of the flash plan whose run folder says `summary` -> the session's OS record.
         before: the session left the plan's own OS (`os =`) on the unit first."""

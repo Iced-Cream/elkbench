@@ -3225,8 +3225,10 @@ class Daemon:
         try:
             fl = ctx.get('flash_log')
             fl = fl() if callable(fl) else fl
+            # the daemon's own verdict on the run (ctx 'error', e.g. a flash's OS check) and its own exception
+            said = '\n'.join(x for x in (ctx.get('error'), error) if x) or None
             job.failure, job.failure_line = failure_of(read_from(job.log), ctx.get('kind'), ctx.get('expected_os'),
-                                                       fl or None, error)
+                                                       fl or None, said)
         except Exception as e:            # noqa: BLE001 - typing must never fail or hide a run's result
             job.failure = {'error': '%s: %s' % (type(e).__name__, e)}
             job.failure_line = failure_line(job.failure)
@@ -7203,6 +7205,8 @@ class Daemon:
                 # the `back after N s: NAME, OS X` line is in the log, not in --quiet's one line of output
                 # after a stall branch the `back after` line is its readback's (in job.stall's lines)
                 rc, os_note = flash_os_check(said + lines + list((job.stall or {}).get('lines') or []), img)
+                if rc:                  # the daemon's own check failed it: the job log shows only a success
+                    job.failure_ctx['error'] = re.sub(r'^fail: the ', '', os_note)
             job.state = 'pass' if rc == 0 else 'fail'
             job.lines = [quiet] + ([job.midisrv] if job.midisrv else []) + \
                 [l for l in said if not any(l in x for x in lines[-3:])] + lines[-3:] + ['log: %s' % flog] + \
