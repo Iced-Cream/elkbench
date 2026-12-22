@@ -54,8 +54,9 @@ on another OS than stock or the config's `rest` file. While it is there and the 
 every session but the one that left it so (a `--manual` claim too), at once and with no place in the queue;
 that session's next claim is for the restore only, which elkbench enforces. It ends when elkbench has read
 the rest OS back, or when the person clears it: `unreserve DEVICE --by "..." --yes` (the hook denies it to
-sessions), or their message passed to elkbench's `claim` as `clear_restore_lock`. After a stall only the
-person ends it, whatever OS is on the unit. A flash run by hand under `elklock run` is not seen by the lock.
+sessions), or their message passed to elkbench's `claim` as `clear_restore_lock`. After a stall it
+ends the same way, once the unit has been power cycled and its rest OS read back. A flash run by hand under
+`elklock run` is not seen by the lock.
 
 ## Hold
 

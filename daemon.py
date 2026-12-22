@@ -3460,25 +3460,24 @@ class Daemon:
 
     # -- the restore lock: a unit left on another OS than its rest OS (elklock keeps the others off) --
 
-    def sync_restore(self, s, u, stalled=False):
-        """After a hardware flash was booked: the restore lock follows the OS on record. After a stall it is there
-        whatever the OS, until the person clears it."""
+    def sync_restore(self, s, u):
+        """After a hardware flash was booked: the restore lock follows the OS on record. A stalled unit keeps it until
+        it has been power cycled and its rest OS read back (decided 2026-12-22)."""
         if not elklock.RESTORE_LOCK:
             return
         left, lock = s.os_left.get(u), elklock.restore_lock(u)
-        stalled = bool(stalled or (lock or {}).get('stalled') or left and 'STALLED' in left[0])
-        if not stalled and left and self.os_label(u, left) != 'NOT STOCK':
+        if left and not elklock.stalled(u) and self.os_label(u, left) != 'NOT STOCK':
             if lock:
                 elklock.clear_restore_lock(u, 'its rest OS is back: %s' % left[0])
-        elif not left and not stalled:    # nothing was flashed: only a mark made before the flash goes
+        elif not left:                    # nothing was flashed: only a mark made before the flash goes
             if lock and lock.get('flashing'):
                 elklock.clear_restore_lock(u, 'the flash did not run')
         else:
             nonce = (elklock.holder(u) or {}).get('nonce')
             kept = lock if lock and not lock.get('flashing') else {}
             elklock.set_restore_lock(u, {
-                'since': kept.get('since') or time.time(), 'os': left[0] if left else 'unknown', 'session': s.sid,
-                'nonce': kept.get('nonce') or nonce, 'stalled': stalled})
+                'since': kept.get('since') or time.time(), 'os': left[0], 'session': s.sid,
+                'nonce': kept.get('nonce') or nonce})
 
     def restore_before_flash(self, s, u, img):
         """Before a hardware flash: a mark, so a daemon that dies in it leaves the unit locked."""
@@ -7665,7 +7664,7 @@ class Daemon:
                     # the plan there); ended with it, the runner wrote no summary
                     self.book_flash_os(s, unit, info['flash'], info['flash_sha'], 'ok')
                 if info['flash'] and (run_dirs or rc >= 0 and 'Traceback' not in out):   # else its flash is not known
-                    self.sync_restore(s, unit, any(x.get('stall') for x in summs))
+                    self.sync_restore(s, unit)
             else:
                 self.note_emu(s, unit, ('emulator plan ' if info['emulator'] else 'plan ') + info['name'],
                               info['emulator'] and info['writes'] or any(x.get('handovers') for x in summs))
@@ -7969,7 +7968,7 @@ class Daemon:
             elif rc == 0:
                 job.lines.append('not recorded as an emulator pass: which OS the emulator ran before is unknown')
             if tgt == 'hardware':
-                self.sync_restore(s, a['unit'], bool(job.stall))
+                self.sync_restore(s, a['unit'])
             if tgt == 'emulator' and rc == 0:
                 self.note_emu(s, a['unit'], 'flash ' + os.path.basename(img), False)
                 e = self.emulators.get((s.sid, a['unit'])) or {}

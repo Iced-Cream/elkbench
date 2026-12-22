@@ -680,7 +680,7 @@ class RestoreLock(Flashes):
         self.assertIsNone(elklock.restore_lock('rytm'))
         self.left_off_rest()
         rec = elklock.restore_lock('rytm')
-        self.assertEqual((rec['os'], rec['session'], rec['stalled']), ('st-OS1.99.syx', self.s.sid, False))
+        self.assertEqual((rec['os'], rec['session']), ('st-OS1.99.syx', self.s.sid))
         self.d.check_hardware(self.s, ['rytm'])                  # the run that left it goes on as it was
         out = '\n'.join(self.d.t_release(self.s, {'unit': 'rytm', 'note': 'left', 'accept_non_stock': True}))
         self.assertIn('Ask for the restore go now', out)
@@ -699,7 +699,7 @@ class RestoreLock(Flashes):
         self.d.check_hardware(self.s, ['rytm'], run=True)
 
     def test_another_session_needs_the_persons_message(self):
-        elklock.set_restore_lock('rytm', {'since': 1, 'os': 'X', 'session': 'someone', 'nonce': 'n', 'stalled': False})
+        elklock.set_restore_lock('rytm', {'since': 1, 'os': 'X', 'session': 'someone', 'nonce': 'n'})
         with self.assertRaisesRegex(Refused, 'NOT ON REST OS.*Who can clear this'):
             self.d.t_claim(self.s, {'unit': 'rytm', 'purpose': 'x'})
         with self.assertRaisesRegex(Refused, 'takes the id of'):
@@ -709,15 +709,44 @@ class RestoreLock(Flashes):
         self.assertIsNone(elklock.restore_lock('rytm'))
         self.assertIn('restore_lock_cleared', tb.read(os.path.join(daemon.STATE, 'calls.jsonl')))
 
-    def test_after_a_stall_only_the_person_ends_it(self):
+    def test_after_a_stall_it_ends_once_the_rest_os_is_read_back(self):
         self.claim()
-        self.s.os_left['rytm'] = ('new.syx written, STALLED on its restart', False)
+        elklock.mark_stalled('rytm', 'test')
+        self.addCleanup(elklock.clear_stalled, 'rytm', 'test')
+        self.s.os_left['rytm'] = ('stock.syx written, STALLED on its restart', False)
         self.d.sync_restore(self.s, 'rytm')
+        self.assertIn('STALLED on its restart', elklock.restore_line('rytm'))
+        self.s.os_left['rytm'] = ('new.syx', False, 'c' * 64)       # power cycled, but not on its rest OS
+        elklock.clear_stalled('rytm', 'test')
+        self.d.sync_restore(self.s, 'rytm')
+        self.assertIn('new.syx', elklock.restore_line('rytm'))
+        elklock.mark_stalled('rytm', 'test')
         self.s.os_left['rytm'] = ('stock.syx', True, 'd' * 64)
         self.d.sync_restore(self.s, 'rytm')
-        rec = elklock.restore_lock('rytm')
-        self.assertTrue(rec['stalled'])
-        self.assertIn('LOCKED AFTER A STALLED FLASH', elklock.restore_line('rytm'))
+        self.assertIsNotNone(elklock.restore_lock('rytm'))          # not power cycled yet
+        elklock.clear_stalled('rytm', 'test')
+        self.d.sync_restore(self.s, 'rytm')
+        self.assertIsNone(elklock.restore_lock('rytm'))
+
+    def test_the_stall_cycle_of_a_stock_restore_ends_it(self):
+        stock = self.saved['stock'][0]
+        self.claim()
+
+        def branch(s, u, job, folder, img=None, flog=None):
+            elklock.clear_stalled('rytm', 'test')
+            job.stall['cycled'] = True
+            job.stall['lines'] += self.read
+            return (0 if self.read else 1), ''
+        self.d.stall_branch = branch
+        for self.read, locked in ([], True), (['readback: back after 2 s: Analog Rytm, OS 1.74'], False):
+            elklock.mark_stalled('rytm', 'test')
+            self.addCleanup(elklock.clear_stalled, 'rytm', 'test')
+            self.s.os_left['rytm'] = ('stock written, STALLED on its restart', False)
+            self.d.sync_restore(self.s, 'rytm')
+            self.assertIsNotNone(elklock.restore_lock('rytm'))
+            self.d.t_stall_cycle(self.s, {'unit': 'rytm', 'image': stock})
+            fw.wait_end(next(reversed(self.d.jobs.values())), 30)
+            self.assertEqual(elklock.restore_lock('rytm') is not None, locked, self.s.os_left)
 
     def test_a_flash_that_dies_or_sends_nothing(self):
         self.claim()

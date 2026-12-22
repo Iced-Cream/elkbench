@@ -356,7 +356,7 @@ class HoldAndRestore(unittest.TestCase):
         self.assertIn('NOT ON REST OS', self.go('test-b', 'status').stdout)
 
     def test_the_way_out_by_the_person(self):
-        self.lock(stalled=True)
+        self.lock()
         self.assertNotEqual(self.go('test-b', 'unreserve', 'a4', '--by', 'x').returncode, 0)
         self.assertNotEqual(self.go('test-b', 'unreserve', 'a4', '--yes').returncode, 0)
         self.assertIsNotNone(elklock.restore_lock('a4'))

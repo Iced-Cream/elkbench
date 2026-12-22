@@ -65,7 +65,7 @@ Restore lock (config restore_lock = true; off by default): elkbench writes DEVIC
 flash leaves a unit on another OS than its rest OS (stock, or a base build config names), and removes it
 once the rest OS is back. While it is there and the unit is free, only the session that left the unit so
 can claim it, for the restore; every other claim, a --manual one too, is refused at once. The person ends
-it with `unreserve`; after a stall nothing else does.
+it with `unreserve`.
 
 DEVICE.json beside the lock says who holds it; it is only a label, the lock is the handle.
 Exit codes: 0 ok, 3 held by someone else (or wait timed out), 2 usage; `run` returns the
@@ -442,7 +442,7 @@ def stall_line(dev, rec=None):
 
 
 def restore_lock(dev):
-    """The restore lock of `dev` ({'since', 'os', 'session', 'nonce', 'stalled'}), or None: none is there, or
+    """The restore lock of `dev` ({'since', 'os', 'session', 'nonce'}), or None: none is there, or
     this PC has them off."""
     return (read_json(path(dev, '.restore.json')) or None) if RESTORE_LOCK else None
 
@@ -470,13 +470,11 @@ def restore_line(dev, rec=None):
     rec = rec or restore_lock(dev)
     if not rec:
         return ''
-    return ('%s %s since %s: %s. Only session %s, which left it so, can claim it, and only to put its '
-            'rest OS back%s. Who can clear this: the person at this PC only (`unreserve %s --by "where they said '
+    return ('%s NOT ON REST OS since %s: %s. Only session %s, which left it so, can claim it, and only to put its '
+            'rest OS back. Who can clear this: the person at this PC only (`unreserve %s --by "where they said '
             'it" --yes`).' % (
-                dev, 'LOCKED AFTER A STALLED FLASH' if rec.get('stalled') else 'NOT ON REST OS',
-                time.strftime('%Y-%m-%d %H:%M', time.localtime(rec.get('since', 0))), rec.get('os', 'unknown OS'),
-                rec.get('session'), '; its flash STALLED, so a restore does not end this lock' if rec.get('stalled')
-                else '', dev))
+                dev, time.strftime('%Y-%m-%d %H:%M', time.localtime(rec.get('since', 0))), rec.get('os', 'unknown OS'),
+                rec.get('session'), dev))
 
 
 def locked_out(dev, session):
