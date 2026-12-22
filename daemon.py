@@ -49,6 +49,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import batch
 import handover
+import secondtry
 import headroom
 import plancheck
 import modsteps
@@ -1130,6 +1131,8 @@ def load_config(path=CONFIG):
         headroom_wait=float((c.get('emulator_headroom') or {}).get('start_wait_secs', 120)),
         write_policy=(policy or '(ANALOGHEALTH_POLICY is empty)') if c.get('require_write_policy') else None,
         handover_on_units=c.get('handover_on_units') is True,
+        second_try_on_units=c.get('second_try_on_units') is True,
+        late_flash_passes=c.get('late_flash_passes', True) is not False,
         starts=c.get('starts') or os.path.join(HERE, 'starts'),
         keep_awake=c.get('keep_awake', True) is not False,
         midi_clients=tuple(c['midi_clients']) if 'midi_clients' in c else MIDI_CLIENTS,
@@ -1141,6 +1144,8 @@ CFG = load_config()
 UNITS = CFG['units']
 PERSON = CFG['person']
 HANDOVER_ON_UNITS = CFG['handover_on_units']     # a go may allow handovers (handover.py); off: a unit run stops as always
+SECOND_TRY_ON_UNITS = CFG['second_try_on_units']   # second tries, holds and the rescue of failed flashes (secondtry.py)
+LATE_FLASH_PASSES = CFG['late_flash_passes']     # a flash that timed out passes once the flashed OS is read back twice
 # what the person does at a hardware run's replug-usb step: unit, then ' (n of m)' or ''
 REPLUG_HAND = ('replug the %s\'s USB cable by hand%s (a USB replug, not a power cycle: leave the unit '
                'switched on): unplug the USB cable, wait 5 s, plug it in again')
@@ -1157,6 +1162,10 @@ STALL_HAND = ('the %s stalled on its restart after flashing %s: the new OS is wr
               'it over MIDI now. First read its screen by eye and say in the thread what it shows (expected: '
               'SUCCESS! REBOOTING) and the time. Then power cycle it by hand: switch it off, wait 10 s, switch '
               'it on, and let it boot to its start screen. Nothing is reflashed')
+# what the person does after a flash that was sent whole, when the unit gives no OS: unit, then the file
+CYCLE_HAND = ('the %s was sent all of %s and gives no OS since: power cycle it by hand (switch it off, wait 10 s, switch '
+              'it on, let it boot to its start screen). Say in the thread what its screen showed before. Its OS is '
+              'then read twice; nothing is reflashed')
 FALLBACK = CFG['approval_fallback']       # when the client cannot show the prompt: popup, thread or both
 if FALLBACK not in ('popup', 'thread', 'both'):
     raise SystemExit('config.toml: approval_fallback must be popup, thread or both, not %r' % FALLBACK)
@@ -1234,6 +1243,19 @@ def handover_refusal(target):
         return 'handovers on a unit are switched off here (handover_on_units in config.toml): a run stops at its ' \
             'first failure'
     return None
+
+
+def reads_only(steps):
+    """Whether every step of a `;` list only reads the unit."""
+    ops = {(p.split() or [''])[0].lower() for p in re.split(r'[;\n]', steps)} - {''}
+    return bool(ops) and ops <= {'ping', 'stats', 'shot', 'wait', 'say', 'expect-screen'}
+
+
+def second_try_refusal():
+    """Why no unit run gets a second try, a hold or a rescued flash here, or None."""
+    return None if SECOND_TRY_ON_UNITS else (
+        'second tries and holds on a unit are switched off here (second_try_on_units in config.toml): a stopped run '
+        'ends as always')
 
 
 def flash_key(unit, digest, over=None):
@@ -1443,6 +1465,7 @@ class Session:
         self.din_kept = set()             # interfaces a probe found a unit on (kept until its release)
         self.steps = itertools.count(1)   # orders the two above
         self.claimed = {}                 # unit -> the elklock claim's nonce, when this session's claim tool took it
+        self.notes = []                   # what elkbench did by itself (a hold it ended), for status
         self.driven = set()               # units a hardware call of this session passed check_hardware for
 
     def folder(self, unit):
@@ -1705,6 +1728,16 @@ class Job:
         self.failure = None               # a failed run's type (failtypes.FailureType as a dict)
         self.handovers = None             # {'verdict', 'story', 'handovers', 'repeated_reads'} of a run that had any
         self.failure_line = None          # ... as the one line its result shows
+        self.nonce = None                 # the claim it runs under (hardware)
+        self.go_item = None               # the go's item it runs, when that has a second-try line
+        self.token = None                 # ... and that go
+        self.began = None                 # what the unit was like when it started (unit_left)
+        self.second_of = None             # the first try's record, when this run is the second
+        self.run_dir = None               # a plan's (last) run folder
+        self.flash_after = None           # after_flash's result, when a stage of the run has it already
+        self.went_on = None               # the line on a plan's flash settled after its runner gave up
+        self.rescue = False               # whether it waits for the power cycle after a flash with no OS
+        self.held = False                 # its stop has had its hold
 
     def env(self):
         """The environment of this run's commands: its session's, and where to pause, if it may."""
@@ -1721,11 +1754,13 @@ class Job:
 
     def summary(self):
         took = (self.ended or time.time()) - self.started
-        head = '%s: %s %s (%s, %s) %.0f s' % (self.state, self.id, self.desc, self.unit, self.target, took)
+        again = bool(self.second_of) and self.state in ('pass', 'fail', 'recovered')
+        head = '%s%s: %s %s (%s, %s) %.0f s' % (self.state, ' on the second try' if again else '', self.id, self.desc,
+                                                self.unit, self.target, took)
         if self.batch and self.state == 'running':
             return [head, self.batch.progress()]
         typed = [self.failure_line] if self.state in ('fail', 'recovered') and self.failure_line else []
-        return [head] + typed + self.fail_shown() + self.lines
+        return [head] + ([secondtry.first_line(self.second_of)] if again else []) + typed + self.fail_shown() + self.lines
 
 
 FAIL_REASON = re.compile(r'(fail|FAIL|refused|REFUSED)\b')
@@ -1821,6 +1856,8 @@ class Daemon:
         # (approve_plan reply) counts only for DIALOG_TIMEOUT after it; on disk for restarts
         self.texts_path = os.path.join(STATE, 'approval-texts.json')
         self.texts = read_json(self.texts_path, {})
+        self.last_run = {}                # unit -> id of the last hardware run on it
+        self.touched = {}                 # unit -> what else than reads was sent to it since that run
         self.ports = {}                   # (unit, target) -> PortLock: one user per port
         self.last_midisrv = None          # midisrv's pids at the last hardware job (midi_lines)
         self.emulators = {}               # (session, unit) -> dict(proc, session, build, address)
@@ -1896,8 +1933,10 @@ class Daemon:
             raise Refused('no runner for %s' % name)
         return UNITS[name]
 
-    def check_hardware(self, s, units):
-        """The session holds every claim, the required write policy is there, the units are."""
+    def check_hardware(self, s, units, restore=False, run=False):
+        """The session holds every claim, the required write policy is there, the units are. restore: the call
+        only reads, or puts a unit's rest OS back, which is all a claim under a restore lock is for. run: a
+        plan, a flash or a slot clear, on record by itself; any other call that may write is noted (touched)."""
         if WRITE_POLICY and not os.path.isfile(WRITE_POLICY):
             raise Refused('require_write_policy is set but there is no analoghealth write policy '
                           '(%s); hardware tools stay off until it is back' % WRITE_POLICY)
@@ -1911,6 +1950,12 @@ class Daemon:
                               % (PERSON, u, h['listening'].get('what', '')))
             if elklock.stalled(u):
                 raise Refused(stall_refusal(u))
+            lock = elklock.restore_lock(u)
+            if lock and lock.get('nonce') != h.get('nonce') and not restore:
+                raise Refused('this claim is for the restore only (reads, and the flash of its rest OS): '
+                              + elklock.restore_line(u, lock))
+        if not restore and not run:
+            self.touched.update((u, 'another call (%s)' % stamp()) for u in units)
         # from here a call may send to the units: release then does every check (undriven)
         s.driven.update(units)
 
@@ -3068,20 +3113,26 @@ class Daemon:
                 del self.approvals[t]
             write_json(self.approvals_path, self.approvals)
 
+    def valid_go(self, s, token, label):
+        """The go `token` names, while this session may use it. Call it with the lock held."""
+        a = self.approvals.get(token or '')
+        if not a and token:
+            raise Refused('%s: approval %s is unknown (not a token approve_plan gave, or a day past '
+                          'its expiry); ask %s again with approve_plan' % (label, token, PERSON))
+        if not a:
+            raise Refused('%s needs a go from %s: approve_plan, then pass its token' % (label, PERSON))
+        if a['session'] != s.sid:
+            raise Refused('that approval belongs to another session')
+        if a.get('ended'):
+            raise Refused('that go was ended at %s (end_go): %s' % (stamp(a['ended']), a.get('ended_why', '')))
+        if time.time() > a['expires']:
+            raise Refused('that approval expired at %s; ask again' % stamp(a['expires']))
+        return a
+
     def use_approval(self, s, token, item, label, check=None):
+        """Marks the go's item as used -> the item."""
         with self.lock:
-            a = self.approvals.get(token or '')
-            if not a and token:
-                raise Refused('%s: approval %s is unknown (not a token approve_plan gave, or a day past '
-                              'its expiry); ask %s again with approve_plan' % (label, token, PERSON))
-            if not a:
-                raise Refused('%s needs a go from %s: approve_plan, then pass its token' % (label, PERSON))
-            if a['session'] != s.sid:
-                raise Refused('that approval belongs to another session')
-            if a.get('ended'):
-                raise Refused('that go was ended at %s (end_go): %s' % (stamp(a['ended']), a.get('ended_why', '')))
-            if time.time() > a['expires']:
-                raise Refused('that approval expired at %s; ask again' % stamp(a['expires']))
+            a = self.valid_go(s, token, label)
             # A go may list the same item more than once (one build flashed again): each
             # listing runs once, so take the first one not yet used.
             same = [it for it in a['items'] if tuple(it['item']) == item]   # lists once through the file
@@ -3092,7 +3143,7 @@ class Daemon:
                 if not it['used'] and (check is None or check(it)):
                     it['used'] = True
                     self.save_approvals()
-                    return
+                    return it
             if same:
                 raise Refused('%s was approved %s and has run; a new run needs a new go'
                               % (label, 'once' if len(same) == 1 else '%d times' % len(same)))
@@ -3116,13 +3167,14 @@ class Daemon:
         return [j for j in self.jobs.values()
                 if j.kind == 'approval' and j.sess is s and j.state in ('asking', 'running')]
 
-    def one_go_at_a_time(self, s):
+    def one_go_at_a_time(self, s, but=()):
         """A second go next to an unused one (a request asked twice, or answered both in the
-        thread and on the popup) only holds off a restart: refuse while one is open or asked."""
+        thread and on the popup) only holds off a restart: refuse while one is open or asked.
+        but: the gos of stopped runs whose units are on hold (an addition is a go of its own)."""
         for j in self.asking(s):
             raise Refused('your go request %s is still waiting for %s\'s answer: status with run_id %s '
                           'gives it, or end_go with request %s withdraws it' % (j.id, PERSON, j.id, j.id))
-        mine = sorted(t for t, a in self.open_goes().items() if a['session'] == s.sid)
+        mine = sorted(t for t, a in self.open_goes().items() if a['session'] == s.sid and t not in but)
         if mine:
             raise Refused('you have an open go (%s): use it, or end_go it before asking for a new one'
                           % ', '.join(mine))
@@ -3183,6 +3235,258 @@ class Daemon:
                     self.save_approvals()
                     return
 
+    # -- a second try, and a hold after a stop (secondtry.py) --
+
+    def unit_left(self, s, u):
+        """What this session has changed on `u` besides its projects, as a run finds it: the OS, its items in
+        /mods, a changed /mods/active, the owner's mods cleared."""
+        folders, files = claim_mods_items(u)
+        return {'os': list(s.os_left.get(u) or []), 'mods': sorted(folders + files),
+                'active': (u, 'hardware') in s.mods_saved,
+                'owner': bool(ownerclear.pending(self.owner_state(s, u, 'hardware')))}
+
+    def pinned(self, info, ep):
+        """What a second try of a plan must find unchanged."""
+        return {'unit': info['unit'], 'path': os.path.normcase(info['path']), 'file_sha': sha256(info['path']),
+                'key': info['key'], 'pass': '%s, %s' % (ep.get('run_dir') or 'no run folder', stamp(ep['time']))}
+
+    def second_try_lines(self, items, infos):
+        """Marks the items of a go that may have a second try -> its lines in the go's text, or Refused."""
+        why = second_try_refusal()
+        if why:
+            raise Refused(why)
+        lines, flashing = [], []
+        for it, info in zip(items, infos):        # the plans' items come first, in this order
+            u = info['unit']
+            it['second_try'] = self.pinned(info, self.plan_pass(info))
+            if info['flash']:
+                flashing.append(info['name'])
+                continue
+            if not clears_at_release(u):
+                raise Refused('second_try: the %s has no clear_at_release slots in config.toml, so nothing says which '
+                              'slots to empty before a second try' % u)
+            lines.append(secondtry.PLAN_LINE % (info['name'], slot_text(UNITS[u]['clear_at_release'])))
+        for it in items:
+            if it['item'][0] == 'flash':
+                it['second_try'] = {'unit': it['item'][1]}
+                flashing.append(it['label'])
+        if flashing:
+            lines.append(secondtry.FLASH_LINE % '; '.join(flashing))
+        if not lines:
+            raise Refused('second_try: this go has no plan and no flash')
+        return lines
+
+    def last_ended(self, unit):
+        """The last hardware run on `unit`, or None. Its verdict shows a moment before all of it is on record:
+        waited for here."""
+        job, until = self.jobs.get(self.last_run.get(unit)), time.time() + 5
+        while job and job.state != 'running' and job.ended is None and time.time() < until:
+            time.sleep(0.05)
+        return job
+
+    def second_item(self, s, token, item, what, unit):
+        """The go's item a second try runs, with its first FAIL on record and the unit's claim, OS and last run
+        as that left them, or Refused with what differs."""
+        why = second_try_refusal()
+        if why:
+            raise Refused(why)
+        self.last_ended(unit)
+        with self.lock:
+            a = self.valid_go(s, token, what)
+            same = [it for it in a['items'] if tuple(it['item']) == item]
+            if not same:
+                raise Refused('the approval does not cover %s (it covers: %s)' % (
+                    what, '; '.join(it['label'] for it in a['items'])))
+            no = [secondtry.try_refusal(it, what) for it in same]
+            if None not in no:
+                raise Refused(no[0])
+            it = same[no.index(None)]
+        first = it['first']
+        no = secondtry.unit_refusal(first, (elklock.holder(unit) or {}).get('nonce'),
+                                    self.touched.get(unit) or self.last_run.get(unit),
+                                    s.os_left.get(unit))
+        if no:
+            raise Refused('no second try of %s, the unit is not as this go assumed: %s. A new go is needed' % (what, no))
+        return it
+
+    def second_plan(self, s, token, item, info, ep):
+        """second_item for a plan: the same file, references, build and pass, and nothing of the first run left
+        that the second would meet, but the test slots (emptied before it)."""
+        what, unit = 'plan ' + info['name'], info['unit']
+        it = self.second_item(s, token, item, what, unit)
+        diff = secondtry.differences(it['second_try'], self.pinned(info, ep))
+        if diff:
+            raise Refused('no second try of %s, it is not what the go listed: %s. A new go is needed' % (
+                what, '; '.join(diff)))
+        if info['flash'] and it['first'].get('flash') != 'nothing sent':
+            raise Refused('no second try of %s: it flashes, and the first try did not prove that nothing was sent (%s)'
+                          % (what, it['first'].get('flash') or 'its flash ended well'))
+        was, now = it['first'].get('left') or {}, self.unit_left(s, unit)
+        diff = [n for k, n in (('mods', '~T items of the first try are still in /mods'),
+                               ('active', '/mods/active is changed'), ('owner', 'the owner\'s mods are cleared'))
+                if was.get(k) != now[k]] + (['its drive-put uploads may be on the +Drive'] if info.get('drive_puts') else [])
+        if diff:
+            raise Refused('no second try of %s, the unit is not as this go assumed: %s. A new go is needed' % (
+                what, '; '.join(diff)))
+        return it
+
+    def take_second(self, it, job, token):
+        with self.lock:
+            it['second_used'] = job.id
+            self.save_approvals()
+        job.second_of, job.token = it['first'], token
+
+    def give_back_second(self, it):
+        with self.lock:
+            it.pop('second_used', None)
+            self.save_approvals()
+
+    def note_first_fail(self, job):
+        """A run that ended in FAIL under an item with a second-try line: put on record at the item."""
+        it = job.go_item
+        if not it or not it.get('second_try') or job.second_of or job.state != 'fail':
+            return
+        after = job.flash_after or (job.failure_ctx or {}).get('after_flash') or {}
+        kind = after.get('kind')
+        flashes = it['item'][0] == 'flash' or bool((job.plan_info or {}).get('flash'))
+        with self.lock:
+            it['first'] = {'run': job.id, 'type': (job.failure or {}).get('type'), 'line': job.failure_line,
+                           'evidence': job.run_dir or job.log, 'nonce': job.nonce, 'time': time.time(),
+                           'os_left': (job.began or {}).get('os'), 'left': job.began, 'flash': kind}
+            self.save_approvals()
+        if not flashes or kind == 'nothing sent':
+            job.lines.append('the go allows one second try (second_try true with this approval), while the claim is held '
+                             'and nothing else runs on the unit')
+
+    def held_for(self, s, units):
+        """{unit: go token of its stopped run} for this session's units on hold among `units`."""
+        out = {}
+        for u in units:
+            h = elklock.holder(u)
+            if elklock.mine(h, session=s.sid) and (h.get('hold') or {}).get('until', 0) > time.time():
+                out[u] = h['hold'].get('go')
+        return out
+
+    @staticmethod
+    def end_hold(u, nonce=None):
+        """Takes the hold off `u`'s claim -> it, or None when there is none (each hold is taken once)."""
+        got = []
+
+        def fn(i):
+            if i.get('hold') and nonce in (None, i.get('nonce')):
+                got.append(i.pop('hold'))
+                i.pop('end_note', None)
+                i['used'] = time.time()
+        if (elklock.read_json(elklock.path(u, '.json')) or {}).get('hold'):
+            elklock.update_info(u, fn)
+        return got[0] if got else None
+
+    def t_hold(self, s, a):
+        """After a stopped run: keep the claim for up to HOLD_S, so that the person can be asked for an addition."""
+        u = a.get('unit')
+        self.unit(u)
+        why = second_try_refusal()
+        if why:
+            raise Refused(why)
+        h = elklock.holder(u)
+        if not elklock.mine(h, session=s.sid):
+            raise Refused('claim %s first (claim tool): %s' % (u, elklock.describe(u, h)))
+        if h.get('listening'):
+            raise Refused('%s is listening to the %s: the claim cannot time out until listen_done, a hold adds nothing'
+                          % (PERSON, u))
+        if elklock.stalled(u):
+            raise Refused(stall_refusal(u))
+        job = self.last_ended(u)
+        if any(j.unit == u and j.target == 'hardware' for j in self.running()):
+            raise Refused('a hardware run on the %s is still going' % u)
+        if not job or job.sess is not s or job.nonce != h.get('nonce') or job.state not in ('fail', 'cancelled'):
+            raise Refused('a hold follows a stopped run: the last run on the %s under this claim did not end in FAIL '
+                          'and was not cancelled' % u)
+        if job.held:
+            raise Refused('%s has had its hold: release the %s, or go on under a go you have' % (job.id, u))
+        queued = elklock.waiting(u)
+        if queued:
+            raise Refused('%s waits for the %s: release it, no hold while a claim is queued' % (queued[0].get('who'), u))
+        t = time.time()
+        until = min(t + secondtry.HOLD_S, h.get('expires', t))
+        end_note = 'run %s stopped (%s); OS: %s; test slots not emptied' % (
+            job.id, job.failure_line or job.state, (s.os_left.get(u) or ('not flashed by this session',))[0])
+        elklock.update_info(u, lambda i: i.update(hold={'since': t, 'until': until, 'run': job.id, 'go': job.token},
+                                                  end_note=end_note))
+        job.held = True
+        threading.Thread(target=self.watch_hold, args=(s, u, h.get('nonce'), job), daemon=True).start()
+        self.log_line({'session': s.sid, 'hold': u, 'run': job.id, 'until': stamp(until)})
+        return ['ok: %s held until %s after %s stopped%s' % (
+            u, stamp(until), job.id, '' if until - t >= secondtry.HOLD_S else ' (the claim\'s max time comes first)'),
+            'ask for the addition now: approval_text and approve_plan work for this unit meanwhile, and the yes ends the '
+            'hold. A queued claim, an emulator call or the end of the time releases the unit']
+
+    def watch_hold(self, s, u, nonce, job):
+        """Ends a hold in time, or as soon as another claim queues, with a release that says what is left."""
+        while True:
+            time.sleep(1)
+            h = elklock.holder(u) or {}
+            hold = h.get('hold')
+            if h.get('nonce') != nonce or not hold or h.get('release'):
+                return
+            if h.get('listening') or elklock.stalled(u) or any(
+                    j.unit == u and j.target == 'hardware' for j in self.running()):
+                self.end_hold(u, nonce)
+                return
+            queued = elklock.waiting(u)
+            if not queued and time.time() < hold['until'] - secondtry.HOLD_LEAD:
+                continue
+            if self.end_hold(u, nonce):
+                self.release_held(s, u, job, '%s queued for it' % queued[0].get('who') if queued else 'its time passed')
+            return
+
+    def release_held(self, s, u, job, why):
+        """The release at a hold's end: as t_release does it; what it cannot clean goes into the note."""
+        note = 'released by elkbench: the hold after %s ended (%s); that run: %s' % (
+            job.id, why, job.failure_line or job.state)
+        try:
+            try:
+                out = self.t_release(s, {'unit': u, 'accept_non_stock': True, 'note': note})
+            except Refused as e:
+                out = self.t_release(s, {'unit': u, 'accept_non_stock': True, 'accept_slots_left': True,
+                                         'accept_drive_left': True, 'accept_stock_cleared': True,
+                                         'note': 'NOT CLEAN: %s; %s' % (str(e)[:300], note)})
+            line = '%s: the hold ended (%s): %s' % (u, why, '; '.join(out[:3]))
+        except Exception as e:            # noqa: BLE001 - the claim stays, under its usual idle end
+            line = '%s: the hold ended (%s) and the release was refused, the claim is kept: %s' % (u, why, e)
+            elklock.update_info(u, lambda i: i.update(end_note='%s; release refused: %s' % (note, str(e)[:300])))
+        s.notes.append('%s %s' % (stamp(), line))
+        self.log_line({'session': s.sid, 'hold_ended': u, 'why': why, 'line': line})
+
+    # -- the restore lock: a unit left on another OS than its rest OS (elklock keeps the others off) --
+
+    def sync_restore(self, s, u, stalled=False):
+        """After a hardware flash was booked: the restore lock follows the OS on record. After a stall it is there
+        whatever the OS, until the person clears it."""
+        if not elklock.RESTORE_LOCK:
+            return
+        left, lock = s.os_left.get(u), elklock.restore_lock(u)
+        stalled = bool(stalled or (lock or {}).get('stalled') or left and 'STALLED' in left[0])
+        if not stalled and left and self.os_label(u, left) != 'NOT STOCK':
+            if lock:
+                elklock.clear_restore_lock(u, 'its rest OS is back: %s' % left[0])
+        elif not left and not stalled:    # nothing was flashed: only a mark made before the flash goes
+            if lock and lock.get('flashing'):
+                elklock.clear_restore_lock(u, 'the flash did not run')
+        else:
+            nonce = (elklock.holder(u) or {}).get('nonce')
+            kept = lock if lock and not lock.get('flashing') else {}
+            elklock.set_restore_lock(u, {
+                'since': kept.get('since') or time.time(), 'os': left[0] if left else 'unknown', 'session': s.sid,
+                'nonce': kept.get('nonce') or nonce, 'stalled': stalled})
+
+    def restore_before_flash(self, s, u, img):
+        """Before a hardware flash: a mark, so a daemon that dies in it leaves the unit locked."""
+        if elklock.RESTORE_LOCK and not elklock.restore_lock(u):
+            elklock.set_restore_lock(u, {'since': time.time(), 'os': 'unknown, a flash of %s began and its end is not '
+                                         'on record' % os.path.basename(img), 'session': s.sid, 'flashing': True,
+                                         'nonce': (elklock.holder(u) or {}).get('nonce')})
+
     # -- jobs --
 
     def midi_check(self, job):
@@ -3201,6 +3505,10 @@ class Daemon:
         """Run cmd in the background; done(job, rc, output) sets the verdict lines."""
         os.makedirs(os.path.dirname(job.log), exist_ok=True)
         warn = self.midi_check(job) if job.target == 'hardware' else []
+        if job.target == 'hardware':
+            self.end_hold(job.unit)
+            self.last_run[job.unit] = job.id
+            self.touched.pop(job.unit, None)
         with self.lock:
             self.jobs[job.id] = job
 
@@ -3260,9 +3568,11 @@ class Daemon:
                 if job.state == 'fail':
                     job.fail = fail_lines(out)
                     self.sort_failure(job)
+                    self.note_first_fail(job)
             except Exception as e:                # noqa: BLE001 - becomes the job's verdict
                 job.state, job.lines = 'fail', ['%s: %s (log %s)' % (type(e).__name__, e, job.log)]
                 self.sort_failure(job, '%s: %s' % (type(e).__name__, e))
+                self.note_first_fail(job)
             finally:
                 job.ended = time.time()
                 self.last_use = time.time()
@@ -3275,6 +3585,7 @@ class Daemon:
                 self.log_line(dict({'session': job.sess.sid, 'job': job.id, 'end': job.state,
                                     'lines': job.lines[:3]},
                                    **({'failure': job.failure} if job.state in ('fail', 'recovered') and job.failure else {}),
+                                   **({'second_try_of': job.second_of} if job.second_of else {}),
                                    **({'handovers': job.handovers} if job.handovers else {})))
                 if job.target == 'hardware' and job.state == 'fail':
                     self.midi_check(job)          # did midisrv restart, or a client appear, meanwhile?
@@ -3408,6 +3719,7 @@ class Daemon:
             for j in self.jobs.values():
                 write_json(os.path.join(STATE, 'jobs', j.id + '.json'),
                            dict({'summary': j.summary()}, **({'failure': j.failure} if j.failure else {}),
+                                **({'second_try_of': j.second_of} if j.second_of else {}),
                                 **({'handovers': j.handovers} if j.handovers else {})))
 
     # ---- the tools ----------------------------------------------------------------------
@@ -3428,6 +3740,22 @@ class Daemon:
         if not purpose:
             raise Refused('say what the claim is for (purpose)')
         wait = min(int(a.get('wait_minutes') or 0), 10)
+        said = a.get('clear_restore_lock')
+        if said is not None:
+            locked = [u for u in units if elklock.restore_lock(u)]
+            if FALLBACK == 'popup' or not reply_id(said):
+                raise Refused('clear_restore_lock takes the id of %s\'s message in the thread that clears it%s; or they '
+                              'run `elklock unreserve` themselves' % (PERSON, ' (not here: approval_fallback is popup)'
+                                                                      if FALLBACK == 'popup' else ''))
+            if not locked:
+                raise Refused('no restore lock on %s' % ', '.join(units))
+            for u in locked:
+                if elklock.stalled(u):
+                    raise Refused(stall_refusal(u))
+            for u in locked:
+                line = elklock.restore_line(u)
+                elklock.clear_restore_lock(u, '%s, in the thread (message %s)' % (PERSON, reply_id(said)))
+                self.log_line({'session': s.sid, 'restore_lock_cleared': u, 'via': reply_id(said), 'was': line})
         cmd = [sys.executable, ELKLOCK, 'claim'] + units + ['--for', purpose]
         if wait:
             cmd += ['--wait', '--timeout', '%dm' % wait]
@@ -3435,6 +3763,10 @@ class Daemon:
                            **NOWIN)
         out = [l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]
         if r.returncode:
+            locked = [l for l in out if l.startswith('LOCKED ')]
+            if locked:
+                raise Refused('nothing claimed: %s With their message, claim again with clear_restore_lock'
+                              % ' | '.join(locked))
             raise Refused('BUSY, nothing claimed: ' + ' | '.join(out[:3]) +
                           ' (wait, or tell the person who holds it; never break it)')
         for u in units:
@@ -3443,7 +3775,8 @@ class Daemon:
             s.claimed[u] = (elklock.holder(u) or {}).get('nonce')
             s.driven.discard(u)
         handoff = [l for l in out if l.startswith(('last handoff', 'os:', 'active_project:'))]
-        return ['ok: claimed %s for "%s"' % (', '.join(units), purpose)] + handoff[:3] + self.owner_pending_lines(units)
+        only = ['for the restore only: ' + elklock.restore_line(u) for u in units if elklock.restore_lock(u)]
+        return ['ok: claimed %s for "%s"' % (', '.join(units), purpose)] + only + handoff[:3] + self.owner_pending_lines(units)
 
     def owner_pending_lines(self, units):
         """A unit whose owner store an owner-mods = clear-for-run run cleared and no restore put back (a
@@ -3679,6 +4012,10 @@ class Daemon:
             done = s.done.get(u, [])
             os_text = ('%s (%s)' % (s.os_left[u][0], self.os_label(u, s.os_left[u]))
                        if u in s.os_left else 'not flashed by this session')
+            locked = elklock.restore_line(u)
+            if locked:
+                out.append(locked + ' Ask for the restore go now')
+                note_u = 'NOT ON REST OS; ' + note_u
             full = '%s; runs: %s; OS: %s' % (note_u, '; '.join(done) or 'none', os_text)
             # a scratch ELKLOCK_DIR is a test: no device reads for the snapshot then; nor for a unit this
             # session sent nothing to when it is not on USB (its note carries the last handoff's OS)
@@ -3999,7 +4336,7 @@ class Daemon:
         self.unit(u)
         if not clears_at_release(u):
             raise Refused('the %s has no clear_at_release slots in config.toml: nothing says which are test slots' % u)
-        self.check_hardware(s, [u])
+        self.check_hardware(s, [u], run=True)
         self.check_connected(u, 'hardware')
         if any(j.sess is s and j.unit == u and j.target == 'hardware' for j in self.running()):
             raise Refused('a hardware run of yours on the %s is still going: clear the slots after it ends' % u)
@@ -4115,7 +4452,10 @@ class Daemon:
         for u in UNITS:
             h = elklock.holder(u)
             if elklock.mine(h, session=s.sid):
-                out.append('held: %s for "%s"' % (u, h.get('purpose', '')))
+                hold = h.get('hold')
+                out.append('held: %s for "%s"%s' % (u, h.get('purpose', ''), ', on hold until %s' % stamp(hold['until'])
+                                                    if hold else ''))
+        out += s.notes[-3:]
         probes = self.din_probes()
         for d, port in sorted(elklock.DIN.items()):
             h, r = elklock.holder(d), probes.get(d) or {}
@@ -4349,10 +4689,13 @@ class Daemon:
                 if info['unit'] in pausing:
                     it['handover'] = True
             text.append(handover.go_line(pausing))
+        if a.get('second_try'):
+            text += self.second_try_lines(items, infos)
         purpose = (a.get('purpose') or '').strip() or '(no purpose given)'
         body = ('An AI session asks for one go for this hardware run.\n\nSession %s (%s)\n'
-                'Purpose: %s\n\n%s\n\nEach item runs once; the go expires in %d h.\n'
-                'Approve?' % (s.sid[:8], s.cwd, purpose, '\n\n'.join(text), APPROVAL_TTL // 3600))
+                'Purpose: %s\n\n%s\n\nEach item runs once%s; the go expires in %d h.\n'
+                'Approve?' % (s.sid[:8], s.cwd, purpose, '\n\n'.join(text),
+                              ', and once more only as said above' if a.get('second_try') else '', APPROVAL_TTL // 3600))
         return items, body
 
     def gate_line(self, unit, plan, digest, over, ep, boot, name):
@@ -4397,14 +4740,20 @@ class Daemon:
             out.append('ask for it once in your thread with %s; after %s\'s typed yes, approve_plan with this '
                        'text_id and reply (their message\'s id) records that yes with no second request (within %d min)'
                        % (SHORT_REQUEST, PERSON, DIALOG_TIMEOUT // 60))
-        idle = self.idle_units(s)
+        held = self.held_for(s, self.go_units(a))
+        idle = [u for u in self.idle_units(s) if u not in held]
         if idle:
             out.append('note: approve_plan refuses while you hold %s idle: release first' % ', '.join(idle))
         try:
-            self.one_go_at_a_time(s)
+            self.one_go_at_a_time(s, held.values())
         except Refused as e:
             out.append('note: approve_plan refuses now: %s' % e)
         return out + ['', body]
+
+    def go_units(self, a):
+        """The units the plans, flashes, slot clears and recall restores of a go request are for."""
+        return {self.plan_info(p)['unit'] for p in a.get('plans') or []} | set(a.get('clear_slots') or []) | {
+            f.get('unit') for k in ('flashes', 'recall_restores') for f in a.get(k) or []}
 
     def t_check_plan(self, s, a):
         """The plan checker on each plan, and whether a go for it would be accepted now (its
@@ -4515,7 +4864,8 @@ class Daemon:
 
     def t_approve_plan(self, s, a):
         items, body = self.go_request(s, a)
-        self.one_go_at_a_time(s)
+        held = self.held_for(s, self.go_units(a))     # units on hold after a stop: an addition may be asked
+        self.one_go_at_a_time(s, held.values())
         tid = a.get('text_id')
         if tid and hashlib.sha256(body.encode()).hexdigest()[:12] != tid:
             raise Refused('the go request changed since approval_text gave text_id %s (a plan, pass or file '
@@ -4544,7 +4894,7 @@ class Daemon:
         # Ask first, claim after the yes (owner, 2026-10-24): a unit held while the person
         # decides is idle and blocks everyone queued for it. Held only for a run that is going
         # or a listening test, it may stay.
-        idle = self.idle_units(s)
+        idle = [u for u in self.idle_units(s) if u not in held]
         if idle:
             raise Refused('release %s first: ask for the go before claiming, then claim after the yes '
                           '(your go lasts %d h) and check the unit\'s state before writing'
@@ -4563,6 +4913,8 @@ class Daemon:
                                                  expires=time.time() + APPROVAL_TTL, text=body,
                                                  drive=drive_items(a))
                     self.save_approvals()
+                for u in held:            # answered: the claim goes on under its usual end times
+                    self.end_hold(u)
                 job.state, job.lines = 'approved', ['token: %s (covers %s; expires %s)' % (
                     token, '; '.join(i['label'] for i in items), stamp(time.time() + APPROVAL_TTL))]
             else:
@@ -4776,7 +5128,7 @@ class Daemon:
         job = self.jobs.get(a.get('run_id'))
         if not job or job.sess is not s:
             raise Refused('no run %s of this session' % a.get('run_id'))
-        if job.kind != 'plan' or job.target != 'hardware':
+        if (job.kind != 'plan' and not job.rescue) or job.target != 'hardware':
             raise Refused('cancel ends a hardware plan that waits for %s; %s is a %s run (%s)' % (
                 PERSON, job.id, job.kind, job.target))
         mid = (a.get('message_id') or '').strip()
@@ -5455,7 +5807,7 @@ class Daemon:
         if UNITS[unit].get('runner') != True:
             raise Refused('DIN steps on the %s on hardware need a runner that probes the interfaces at the first '
                           'din step (analogrun has it; digirun does not yet)' % unit)
-        self.check_hardware(s, [unit])
+        self.check_hardware(s, [unit], restore=True)
         try:
             ports = elklock.midi_inputs()
         except OSError:
@@ -5626,7 +5978,7 @@ class Daemon:
             if rec.get('resuming') or os.path.exists(job.handover_file + '.answer'):
                 raise Refused('%s is going on already, and its runner has the port: status says how it went' % job.id)
             if job.target == 'hardware':
-                self.check_hardware(s, [job.unit])
+                self.check_hardware(s, [job.unit], restore=True)
             if action:
                 return self.handover_go_on(job, rec, action, (a.get('cause') or '').strip())
             return self.handover_steps(job, rec, [p.strip() for l in text.splitlines() for p in l.split(';')
@@ -6982,6 +7334,8 @@ class Daemon:
 
     def t_run_plan(self, s, a):
         tgt = self.target(a.get('target'))
+        if a.get('second_try') and tgt != 'hardware':
+            raise Refused('second_try is for a unit run under a go: an emulator run is free to repeat')
         info = self.plan_info(a.get('plan', ''))
         unit = info['unit']
         job = Job(s, 'plan', unit, tgt, 'plan ' + info['name'])
@@ -7041,7 +7395,7 @@ class Daemon:
                 raise Refused('this plan has runtime-start steps: a scripted runtime runs in the emulator only')
             if a.get('record_refs'):
                 raise Refused('references are recorded in the emulator only')
-            self.check_hardware(s, [unit])
+            self.check_hardware(s, [unit], restore=bool(info['flash']) and self.rests(unit, info['flash_sha']), run=True)
             ep = self.plan_pass(info)
             if not ep:
                 raise Refused('no passing emulator run of these steps, refs and OS file: run_plan '
@@ -7065,12 +7419,27 @@ class Daemon:
                 raise Refused('this go has no handover line: ask for it with approve_plan handover true, or run '
                               'without handover')
             job.handover_on = allowed and a.get('handover') is not False and not handover_refusal(tgt)
-            self.use_approval(s, a.get('approval'), item, 'plan ' + info['name'])
+            job.nonce, job.began = (elklock.holder(unit) or {}).get('nonce'), self.unit_left(s, unit)
+            again = self.second_plan(s, a.get('approval'), item, info, ep) if a.get('second_try') else None
+            if again and not info['flash']:       # a flash that sent nothing was the plan's first step
+                ok, cleared = self.empty_test_slots(s, unit, 'second-try')
+                s.done.setdefault(unit, []).append('test slots %s before a second try' % (
+                    'emptied' if ok else 'NOT ALL EMPTIED'))
+                if not ok:
+                    raise Refused('no second try yet: the test slots are not empty: ' + '; '.join(cleared))
+            if again:
+                self.take_second(again, job, a.get('approval'))
+            else:
+                job.go_item = self.use_approval(s, a.get('approval'), item, 'plan ' + info['name'])
+                job.token = a.get('approval')
             try:
                 port = self.hold_din(din, self.busy_port(unit, tgt, 'plan %s' % info['name']),
                                      then=lambda: self.din_settle(s, unit))
             except Refused:
-                self.give_back(a.get('approval'), item)
+                if again:
+                    self.give_back_second(again)
+                else:
+                    self.give_back(a.get('approval'), item)
                 raise
             if info['flash']:                   # its flash log is testplan's: the quiet time goes here
                 self.log_line({'session': s.sid, 'job': job.id,
@@ -7081,6 +7450,10 @@ class Daemon:
             cmd = self.plan_stages(s, info, job, tgt, info['steps']) if staged else [
                 sys.executable, ELKLOCK, 'run'] + self.lock_devs(unit, din) + [
                 '--', sys.executable, RUNNER] + port_args(unit) + din + ['--quiet', 'run', plan]
+            if info['flash']:
+                self.restore_before_flash(s, unit, info['flash'])
+                if not staged and SECOND_TRY_ON_UNITS and (again or job.go_item or {}).get('second_try'):
+                    cmd = [self.plan_flash_stage(s, info, job, cmd)]
             started = []
         else:
             if cycles and UNITS[unit].get('emulator') == 'digiemu':
@@ -7164,7 +7537,7 @@ class Daemon:
             # one verdict line per part a plan with power-cycle runs in, else one
             ms = [re.search(r' - (.+)$', l) for l in lines if handover.VERDICT.search(l)]
             run_dirs = [m.group(1).strip() for m in ms if m]
-            run_dir = run_dirs[-1] if run_dirs else None
+            run_dir = job.run_dir = run_dirs[-1] if run_dirs else None
             summs = [read_json(os.path.join(d, 'summary.json'), {}) for d in run_dirs]
             summ = summs[-1] if summs else {}
             # the (last) part that ran the plan's flash: its run folder holds the flasher's log
@@ -7182,8 +7555,10 @@ class Daemon:
             recovered = not ok and handover.recovered(rc, summs, parts)
             # a plan's flash that failed: what is on it now. The plan stays failed: its steps did not run.
             # Before the state is set: `status` waits for the end, and until then no claim may go
-            after = None
-            if fpart is not None and info['flash'] and not job.cancelled and \
+            after = job.flash_after       # a stage of the run has looked already
+            if after:
+                job.failure_ctx['after_flash'] = after
+            elif fpart is not None and info['flash'] and not job.cancelled and \
                     plan_flash_booked(summs[fpart], run_dirs[fpart]) in ('failed', 'stalled'):
                 after = self.after_flash(
                     s, unit, tgt, unit_where(unit) if tgt == 'hardware' else where_args(addr), info['flash'],
@@ -7242,7 +7617,14 @@ class Daemon:
                 job.lines += ['short here (%g s in the emulator, in full on the unit): %s' % (AUDIO_WAIT_EMULATOR, w)
                               for w in info['audio_waits']]
             word = 'CANCELLED' if job.cancelled else 'PASS' if ok else handover.RECOVERED if recovered else 'FAIL'
+            if job.second_of and not job.cancelled:
+                word = secondtry.PASSED if ok else secondtry.FAILED if word == 'FAIL' else word + ' ON THE SECOND TRY'
             verdict = '%s %s (%s)' % (info['name'], word, run_dir or job.log)
+            if job.second_of:
+                verdict += ', ' + secondtry.first_line(job.second_of)
+            if job.went_on:
+                verdict += ', its flash settled late'
+                job.lines.insert(1, job.went_on)
             if handed:
                 verdict += ': ' + handover.story(summs)
                 job.handovers = {'verdict': word, 'story': handover.story(summs),
@@ -7282,6 +7664,8 @@ class Daemon:
                     # cancelled at a step after the flash, which the runner had checked (a failed one ends
                     # the plan there); ended with it, the runner wrote no summary
                     self.book_flash_os(s, unit, info['flash'], info['flash_sha'], 'ok')
+                if info['flash'] and (run_dirs or rc >= 0 and 'Traceback' not in out):   # else its flash is not known
+                    self.sync_restore(s, unit, any(x.get('stall') for x in summs))
             else:
                 self.note_emu(s, unit, ('emulator plan ' if info['emulator'] else 'plan ') + info['name'],
                               info['emulator'] and info['writes'] or any(x.get('handovers') for x in summs))
@@ -7438,6 +7822,8 @@ class Daemon:
 
     def t_flash(self, s, a):
         tgt = self.target(a.get('target'))
+        if a.get('second_try') and tgt != 'hardware':
+            raise Refused('second_try is for a unit flash under a go: an emulator flash is free to repeat')
         u = self.unit(a.get('unit'))
         img = os.path.abspath(a.get('image', ''))
         if not os.path.isfile(img) or not img.lower().endswith('.syx'):
@@ -7450,8 +7836,9 @@ class Daemon:
         tail = ['--yes', '--no-confirm', '--wait', '--quiet', '--verbose', '--log', os.path.join(folder, 'elkflash.log'),
                 '--screenshot', os.path.join(folder, 'after-flash-%s.png' % stamp)]
         base = [sys.executable, '-m', 'elkflash', 'upgrade', img] + chunk_args(a['unit'])
+        again = went = began = None
         if tgt == 'hardware':
-            self.check_hardware(s, [a['unit']])
+            self.check_hardware(s, [a['unit']], restore=self.rests(a['unit'], d), run=True)
             self.check_owner_not_cleared(a['unit'], 'flash %s' % os.path.basename(img))
             self.check_telos_before_stock(s, a['unit'], d, 'flash %s' % os.path.basename(img),
                                           a.get('accept_stock_cleared'))
@@ -7461,11 +7848,20 @@ class Daemon:
                               'flash target emulator first, on an emulator booted on that OS' % a['unit'])
             self.check_connected(a['unit'], tgt)
             item = ('flash', a['unit'], d)
-            self.use_approval(s, a.get('approval'), item, 'flash %s' % os.path.basename(img))
+            began = self.unit_left(s, a['unit'])
+            if a.get('second_try'):
+                what = 'flash %s' % os.path.basename(img)
+                again = self.second_item(s, a.get('approval'), item, what, a['unit'])
+                if again['first'].get('flash') != 'nothing sent':
+                    raise Refused('no second try of %s: the first did not prove that nothing was sent (%s)' % (
+                        what, again['first'].get('flash') or 'no flash result'))
+            else:
+                went = self.use_approval(s, a.get('approval'), item, 'flash %s' % os.path.basename(img))
             try:
                 port = self.busy_port(a['unit'], tgt, 'flash %s' % os.path.basename(img))
             except Refused:
-                self.give_back(a.get('approval'), item)
+                if not again:
+                    self.give_back(a.get('approval'), item)
                 raise
             where = unit_where(a['unit'])
             cmd = [sys.executable, ELKLOCK, 'run', a['unit'], '--'] + base + where + tail
@@ -7487,6 +7883,12 @@ class Daemon:
             cmd = base + where + tail
         job = Job(s, 'flash', a['unit'], tgt, 'flash ' + os.path.basename(img))
         job.limit = FLASH_JOB_LIMIT.get(tgt)
+        if tgt == 'hardware':
+            job.nonce, job.began = (elklock.holder(a['unit']) or {}).get('nonce'), began
+            job.go_item, job.token = went, a.get('approval')
+            if again:
+                self.take_second(again, job, a.get('approval'))
+            self.restore_before_flash(s, a['unit'], img)
         flog = os.path.join(folder, 'elkflash.log')
         if tgt == 'hardware' and stall:
             cmd = [self.flash_stage(s, a['unit'], job, cmd, img, folder, flog)]
@@ -7501,6 +7903,7 @@ class Daemon:
                            'flash_log': lambda: read_from(flog, at)}
 
         def done(job, rc, out):
+            flasher_rc = rc
             lines = [l.strip() for l in out.splitlines() if l.strip()]
             # --quiet prints only the last line; the lines that say what happened are in the log
             try:
@@ -7522,9 +7925,13 @@ class Daemon:
             if rc or tgt == 'hardware' and not job.stall and self.answer_too_early(read_from(flog, at),
                                                                                   flash_expected_os(img)):
                 after = self.after_flash(s, a['unit'], tgt, where, img, flog, at, job)
+                if tgt == 'hardware' and SECOND_TRY_ON_UNITS and (again or went or {}).get('second_try'):
+                    after = self.cycle_unknown(s, a['unit'], job, img, where, flog, at, after)
                 job.failure_ctx['after_flash'] = after
                 if after['kind'] == 'sent' and after.get('read'):
-                    rc = 0 if after['read']['proven'] else rc or 1
+                    rc = 0 if after['read']['proven'] and (LATE_FLASH_PASSES or not flasher_rc) else rc or 1
+                    if rc and after['read']['proven']:
+                        after['line'] += '; still a failed flash: the flasher gave up before it (late_flash_passes)'
                     os_note = None if rc == 0 else os_note     # the first answer's verdict, now overtaken
             job.state = 'pass' if rc == 0 else 'fail'
             job.lines = [quiet] + ([job.midisrv] if job.midisrv else []) + \
@@ -7547,7 +7954,9 @@ class Daemon:
             elif tgt == 'hardware':
                 self.book_flash_os(s, a['unit'], img, d, 'ok' if rc == 0 else 'failed', after, prev)
                 s.done.setdefault(a['unit'], []).append('flash %s %s%s' % (
-                    os.path.basename(img), job.state.upper(), ' (OS read again)' if after and rc == 0 else
+                    os.path.basename(img), job.state.upper() if not again else '%s, %s' % (
+                        secondtry.PASSED if rc == 0 else secondtry.FAILED, secondtry.first_line(job.second_of)),
+                    ' (OS read again)' if after and rc == 0 else
                     ' after a stall (power cycled by hand, read back)' if job.stall else ''))
             elif rc == 0 and after:
                 job.lines.append('not recorded as an emulator pass: the flash was settled by reading the OS again')
@@ -7559,6 +7968,8 @@ class Daemon:
                                                             'via': 'flash', 'log': flog}, clean, job.lines)
             elif rc == 0:
                 job.lines.append('not recorded as an emulator pass: which OS the emulator ran before is unknown')
+            if tgt == 'hardware':
+                self.sync_restore(s, a['unit'], bool(job.stall))
             if tgt == 'emulator' and rc == 0:
                 self.note_emu(s, a['unit'], 'flash ' + os.path.basename(img), False)
                 e = self.emulators.get((s.sid, a['unit'])) or {}
@@ -7631,6 +8042,8 @@ class Daemon:
                     False)
         s.os_left[unit] = left
         s.flash_open.pop(unit, None)
+        if later:
+            self.sync_restore(s, unit)
         return 'OS record: %s (%s%s)' % (left[0], basis, '' if seen or os_now == p['want'] else
                                          ', restart not seen' if p['kind'] != 'not committed' else
                                          ', nothing was committed')
@@ -7658,13 +8071,14 @@ class Daemon:
         return bool(want) and f['before'] == want and f['left_at'] is not None and \
             not flashsettle.restarted(f['left_at'])
 
-    def after_flash(self, s, unit, tgt, where, img, flog, at, job, cycled=False):
+    def after_flash(self, s, unit, tgt, where, img, flog, at, job, cycled=False, text=None):
         """What a flash that did not end cleanly left -> {'kind', 'line', ...}. kind: 'nothing sent' (proved by
         the messages: the OS on record stays), 'stalled' (the stall branch has it), 'sent' (all of it: waited for
         the restart and read the OS again, 'read' = flashsettle's result), 'not committed' (the upload
-        stopped: not read, no restart is ahead) or 'not known'. No second flash, whatever it finds."""
+        stopped: not read, no restart is ahead) or 'not known'. No second flash, whatever it finds.
+        text: what the run printed so far, when its log does not hold it yet."""
         log = read_from(flog, at)
-        text = read_from(job.log)
+        text = read_from(job.log) if text is None else text
         rec, _ = failure_of(text, job.failure_ctx.get('kind'), job.failure_ctx.get('expected_os'), log or None,
                             job.failure_ctx.get('error'))
         f = flashsettle.facts(log)
@@ -7718,6 +8132,84 @@ class Daemon:
             said = [l.strip() for l in out.splitlines() if l.strip()]
             return {'error': 'the OS could not be read again (%s)' % (
                 'it did not end in time' if killed else said[-1] if said else 'exit %s' % rc)}
+
+    def cycle_unknown(self, s, unit, job, img, where, flog, at, after, text=None):
+        """All of a flash was sent and the unit gives no OS: the person power cycles it by hand, and its OS is read
+        twice. -> after_flash's result then, or `after` with why nothing was read. Not for a unit that answers
+        (its OS is known, a hang before the erase included), nor for a stalled one (the stall branch has it).
+        The unit's USB is watched where it is on USB to begin with; a power cycle not seen there opens no port."""
+        if after['kind'] != 'sent' or job.stall or (after.get('read') or {}).get('os'):
+            return after
+        ev = os.path.join(s.folder(unit), 'flash-cycle-%s' % time.strftime('%H%M%S'))
+        os.makedirs(ev, exist_ok=True)
+        stop, wlog = os.path.join(ev, 'usb-cycle.stop'), os.path.join(ev, 'usb-cycle.log')
+        with open(wlog, 'w', encoding='utf-8') as fh:
+            w = subprocess.Popen([sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, '-m', 'elkflash',
+                                  'usb-cycle', '--port', UNITS[unit]['port'], '--timeout-total',
+                                  str(STALL_WATCH_LIMIT), '--stop-file', stop],
+                                 cwd=ELKFLASH, env=s.env(), stdout=fh, stderr=subprocess.STDOUT, **NOWIN)
+        job.rescue = True
+        cancelled = self.wait_by_hand(job, {'what': CYCLE_HAND % (unit, os.path.basename(img)), 'power_cycle': True})
+        until = time.time() + (0 if cancelled else STALL_SEEN_WAIT)
+        while w.poll() is None and time.time() < until:
+            time.sleep(0.5)
+        if w.poll() is None:
+            open(stop, 'w').close()
+            try:
+                w.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                kill_tree(w)
+        if cancelled:
+            return after
+        if w.returncode == 2:             # it was not on USB, or this elkflash cannot watch: their word, and its port
+            until = time.time() + STALL_SEEN_WAIT
+            while not self.on_usb(unit) and time.time() < until:
+                time.sleep(1)
+            how = 'not watched on USB, %s said it is done' % PERSON
+            seen = self.on_usb(unit)
+        else:
+            how, seen = 'seen on USB', w.returncode == 0
+        if not seen:
+            return dict(after, line=after['line'] + '; the power cycle by hand was not seen on USB, so nothing was '
+                                                    'read (%s)' % wlog)
+        got = self.after_flash(s, unit, 'hardware', where, img, flog, at, job, cycled=True, text=text)
+        return dict(got, by_hand=True, line='%s; after a power cycle by hand (%s)' % (got['line'], how))
+
+    def plan_flash_stage(self, s, info, job, cmd):
+        """A hardware plan that flashes, under a go with the flash line: when its flash did not end cleanly but the
+        flashed OS then runs, the plan runs again with its flash marked as done, so nothing is flashed twice."""
+        unit, img = info['unit'], info['flash']
+
+        def run(rc, out):
+            env = dict(job.env(), ANALOGRUN_LISTEN_FILE=job.listen_file,
+                       **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
+            rc, said = run_held(job, cmd, ANALOGHEALTH, env)
+            dirs = [m.group(1).strip() for m in (re.search(r' - (.+)$', l) for l in said.splitlines()
+                                                 if handover.VERDICT.search(l)) if m]
+            d = dirs[-1] if dirs else None
+            if not rc or job.cancelled or not d or \
+                    plan_flash_booked(read_json(os.path.join(d, 'summary.json'), {}), d) != 'failed':
+                return rc, said
+            flog, where = os.path.join(d, 'elkflash.log'), unit_where(unit)
+            after = self.after_flash(s, unit, 'hardware', where, img, flog, 0, job, text=said)
+            after = job.flash_after = self.cycle_unknown(s, unit, job, img, where, flog, 0, after, said)
+            if job.cancelled or not (after.get('read') or {}).get('proven') or not LATE_FLASH_PASSES:
+                return rc, said
+            mark = getattr(testplan, 'FLASH_DONE_ENV', None)
+            if not mark:
+                after['line'] += '; the plan does not go on: this analoghealth has no FLASH_DONE_ENV'
+                return rc, said
+            job.flash_after = None
+            job.went_on = 'the plan\'s flash did not end cleanly (%s), then: %s. Its steps ran after that' % (
+                d, after['line'])
+            rc, more = run_held(job, cmd, ANALOGHEALTH, dict(env, **{mark: '%s %s' % (info['flash_sha'], after['line'])}))
+            return rc, more
+        run.__name__ = 'plan %s, its flash rescued once its OS is known' % info['name']
+        return run
+
+    def rests(self, unit, digest):
+        """Whether the OS file `digest` is one the unit may be left on: stock, or its `rest`."""
+        return self.is_stock(unit, digest) or self.is_rest(unit, digest)
 
     def flash_stage(self, s, unit, job, cmd, img, folder, flog):
         """The hardware flash as one stage: elkflash under the claim, killed after the job's limit;
@@ -7898,6 +8390,7 @@ class Daemon:
                         # after a power cycle by hand one answer is enough: nothing older can be running
                         'kind': 'sent', 'read': {'os': got[-1] if got else None, 'left_at': flashsettle.EARLY}})
                 s.done.setdefault(u, []).append('stall cycle %s' % job.state.upper())
+                self.sync_restore(s, u)
         return self.start(job, [branch], ELKFLASH, done, port)
 
     def digiemu_check(self, s, unit, img, digest, folder):
@@ -7942,7 +8435,7 @@ class Daemon:
             return self.digirun_do(s, unit, tgt, steps, timeout)
         runner()
         if tgt == 'hardware':
-            self.check_hardware(s, [unit])
+            self.check_hardware(s, [unit], restore=reads_only(steps))
             self.check_connected(unit, tgt)
             where = UNITS[unit]['port']
             din = self.din_args(s, unit, tgt, steps.split(';'))
@@ -7981,7 +8474,7 @@ class Daemon:
         script = os.path.join(need(DIGIHEALTH, 'digihealth', 'the Digitone/Digitakt runner (digihealth)'),
                               'tools', 'digirun.py')
         if tgt == 'hardware':
-            self.check_hardware(s, [unit])
+            self.check_hardware(s, [unit], restore=reads_only(steps))
             self.check_connected(unit, tgt)
             where = UNITS[unit]['port']
             din = self.din_args(s, unit, tgt, steps.split(';'))
@@ -8293,7 +8786,7 @@ class Daemon:
                 args += ['--to', a['to']] if a.get('to') else []
             args += (['--name', a['slot_name']] if a.get('slot_name') else []) + ['--yes']
         if tgt == 'hardware':
-            self.check_hardware(s, [a['unit']])
+            self.check_hardware(s, [a['unit']], restore=op == 'ls')
             self.check_connected(a['unit'], tgt)
             where = u['port']
             port = self.busy_port(a['unit'], tgt, 'data %s' % op)
@@ -8392,7 +8885,7 @@ class Daemon:
         name = a.get('name') or 'rec-%s' % time.strftime('%H%M%S')
         if re.search(r'[\\/:]', name):
             raise Refused('name is a bare file name')
-        self.check_hardware(s, [a['unit']])
+        self.check_hardware(s, [a['unit']], restore=not a.get('tone'))
         folder = s.folder(a['unit'])
         wav = os.path.join(folder, name if name.endswith('.wav') else name + '.wav')
         tool = (['asio_tone.py', u['asio'], wav, '%g' % secs, '0'] if a.get('tone')
@@ -9337,12 +9830,20 @@ TIMING = lambda: dict(
     cpu_fail={'type': 'number', 'description': 'CPU % at or above which a run fails (default 95)'})
 EMU_BUILD = lambda: {'type': 'string', 'description': 'emulator only: boot a fresh emulator of this OS '
                                                      '.syx first (replaces yours), instead of an emulator call'}
+SECOND_TRY = lambda: {'type': 'boolean', 'description': (     # noqa: E731
+    'ask that a plan ending in FAIL may run once more under this go (test slots emptied first; the first FAIL stays on '
+    'record), that a flash proven to have sent nothing is tried once more, and that a flash sent whole with no OS after '
+    'it is settled by a power cycle by hand; adds its lines to the go. Without it each item runs once')}
+AGAIN = lambda what: {'type': 'boolean', 'description': (     # noqa: E731
+    'hardware: the second try of %s under the same approval, when the go has the second-try line' % what)}
 TOOLS = [
     ('claim', 'Claim units through elklock before any hardware call (prints the last handoff). '
               'Overbridge Total Recall needs all three.',
      S(unit={'type': ['string', 'array'], 'items': {'type': 'string'}, 'req': True,
              'description': 'rytm, a4, digitone, digitakt, all, or a list'},
-       purpose={'type': 'string', 'req': True}, wait_minutes={'type': 'integer', 'description': '0-10, queue for a busy unit'})),
+       purpose={'type': 'string', 'req': True}, wait_minutes={'type': 'integer', 'description': '0-10, queue for a busy unit'},
+       clear_restore_lock={'type': 'string', 'description': 'the id or link of %s\'s own message that clears the restore '
+                           'lock of a unit another session left off its rest OS. Never without their word' % PERSON})),
     ('release', 'Release units: writes the elklock handoff note and a test-log row in the unit\'s runs folder. '
                 'Asks for the stock OS back first. Where the unit sets clear_at_release, backs up and erases '
                 'those test slots first and lists them empty; removes the +Drive ~T items this session\'s '
@@ -9374,6 +9875,7 @@ TOOLS = [
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
        recall_restores=RESTORES(), clear_slots=CLEAR_SLOTS(),
+       second_try=SECOND_TRY(),
        handover={'type': 'boolean', 'description': 'ask that a run on the Rytm or A4 may pause at an unexpected state '
                                                    'for this session to look, send a few steps and go on; adds one '
                                                    'line to the go. Without it a run stops at its first failure'},
@@ -9392,6 +9894,7 @@ TOOLS = [
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
        recall_restores=RESTORES(), clear_slots=CLEAR_SLOTS(),
+       second_try=SECOND_TRY(),
        handover={'type': 'boolean', 'description': 'ask that a run on the Rytm or A4 may pause at an unexpected state '
                                                    'for this session to look, send a few steps and go on; adds one '
                                                    'line to the go. Without it a run stops at its first failure'},
@@ -9441,6 +9944,11 @@ TOOLS = [
                     'run folder, erase them and list them empty, so that the next plan can save there again. Needs '
                     'the claim and a go with a clear_slots item for the unit; each item clears once.',
      S(unit=UNIT(), approval={'type': 'string'})),
+    ('hold', 'After a hardware run that stopped: keep the claim for up to %d min to ask for a small addition with '
+             'approval_text and approve_plan (a go of its own for what is new). One hold a stop; the yes ends it. A '
+             'queued claim, an emulator call or the end of the time releases the unit with a handoff note.'
+             % (secondtry.HOLD_S // 60),
+     S(unit=UNIT())),
     ('cancel', 'End your own hardware plan while it waits for %s at a listen, power-cycle, replug-usb or USB audio '
                'step: its next steps, its cleanup too, do not run, no key is held, and the claim stays. Refused at any '
                'other moment (never into a step or a flash, nor at a stalled flash\'s power cycle). The unit stays held '
@@ -9480,6 +9988,7 @@ TOOLS = [
                                                                 'or /mods items are not shown gone (release then '
                                                                 'needs accept_stock_cleared too)'},
        record_refs={'type': 'boolean', 'description': 'emulator only: save the reference screens'},
+       second_try=AGAIN('a plan that ended in FAIL'),
        handover={'type': 'boolean', 'description': 'Rytm / A4: at an unexpected state pause, up to 15 min and 3 times '
                                                    'a run, for the handover tool, instead of ending. On hardware only '
                                                    'under a go with the handover line (then the default). Such a run '
@@ -9503,7 +10012,7 @@ TOOLS = [
     ('flash', 'Flash an OS .syx with elkflash (--no-confirm --wait) in the background; returns a run_id. '
               'Hardware: claim, a passing emulator flash of the same file over the same OS, and an approval token.',
      S(unit=UNIT(), image={'type': 'string', 'req': True}, target=TARGET(), approval={'type': 'string'},
-       over=OVER(), build=EMU_BUILD(),
+       over=OVER(), build=EMU_BUILD(), second_try=AGAIN('a flash that sent nothing'),
        accept_stock_cleared={'type': 'boolean', 'description': 'hardware: flash stock although the run\'s TELOS '
                                                                 'or /mods items are not shown gone (release then '
                                                                 'needs accept_stock_cleared too)'})),
@@ -9626,7 +10135,7 @@ SECRET = None
 STARTED = time.time()                     # main() sets it again
 GATE = threading.Lock()                   # one hello at a time decides on a restart
 CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, emuruntime.__file__,
-                                       ownerclear.__file__, headroom.__file__, handover.__file__, failtypes.__file__, flashsettle.__file__,
+                                       ownerclear.__file__, headroom.__file__, handover.__file__, secondtry.__file__, failtypes.__file__, flashsettle.__file__,
                                        elklock.__file__)]
 
 

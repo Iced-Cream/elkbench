@@ -470,10 +470,11 @@ def restore_line(dev, rec=None):
     rec = rec or restore_lock(dev)
     if not rec:
         return ''
-    return ('%s NOT ON REST OS since %s: %s. Only session %s, which left it so, can claim it, and only to put its '
+    return ('%s %s since %s: %s. Only session %s, which left it so, can claim it, and only to put its '
             'rest OS back%s. Who can clear this: the person at this PC only (`unreserve %s --by "where they said '
             'it" --yes`).' % (
-                dev, time.strftime('%Y-%m-%d %H:%M', time.localtime(rec.get('since', 0))), rec.get('os', 'unknown OS'),
+                dev, 'LOCKED AFTER A STALLED FLASH' if rec.get('stalled') else 'NOT ON REST OS',
+                time.strftime('%Y-%m-%d %H:%M', time.localtime(rec.get('since', 0))), rec.get('os', 'unknown OS'),
                 rec.get('session'), '; its flash STALLED, so a restore does not end this lock' if rec.get('stalled')
                 else '', dev))
 

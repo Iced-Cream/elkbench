@@ -310,6 +310,7 @@ class HoldAndRestore(unittest.TestCase):
 
     def test_a_hold_never_moves_the_max_time(self):
         self.hold(60, idle='1m', expires=time.time() + 2)
+        self.assertTrue(elklock.on_hold('a4', elklock.holder('a4')))
         self.assertTrue(free('a4', 6))
         self.assertEqual(elklock.read_json(elklock.path('a4', '.handoff.json'))['ended'], 'max time reached')
 
