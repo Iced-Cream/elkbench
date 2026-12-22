@@ -281,6 +281,8 @@ after one second try.
     the new OS are a pass, reported as late; for a flash inside a plan, only under a go with the second try.
     If the unit still doesn't answer, a go with the second try lets the run ask for a power cycle by hand, and the OS is then
     read twice. The run goes on only on the OS it expects.
+  - **It looked fine, but the old OS may have answered** (the same version before and after, and the unit left
+    USB within seconds of accepting the file): the flash counts only once the restart was seen.
   - **Anything else** (it hangs on PREPARING, the upload stopped before the unit accepted the file, another OS
     than expected): the run ends. Don't flash again, not even stock; the owner decides what happens next.
 
