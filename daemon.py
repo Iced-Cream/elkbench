@@ -3226,7 +3226,7 @@ class Daemon:
                         log.write(more)
                         log.flush()
                         out += more
-                        if rc == handover.RECOVERED_EXIT and job.handover_on:
+                        if rc == handover.RECOVERED_EXIT and job.handover_on and handover.said_recovered(more):
                             rc, recovered = 0, True      # the plan goes on; its result stays "recovered"
                         if job.cancelled:         # no later stage runs, whatever this one returned
                             rc = rc or 1
@@ -4053,10 +4053,10 @@ class Daemon:
             # Wait here for the end rather than have the session poll: one call per run.
             deadline = time.time() + max(0, min(STATUS_WAIT_MAX, float(a.get('wait_s', STATUS_WAIT))))
             while j.state in ('running', 'asking') and time.time() < deadline and not j.listening \
-                    and not j.paused():
+                    and (j.paused() or {'resuming': 1}).get('resuming'):
                 time.sleep(0.5)
             pause = j.paused()
-            if pause:
+            if pause and not pause.get('resuming'):
                 return j.summary() + handover.lines(pause, j.id, max(0, int(pause['until'] - time.time())))
             if j.state == 'running' and j.listening and j.usb_audio:
                 return j.summary() + [
@@ -5595,6 +5595,8 @@ class Daemon:
             if not rec:
                 raise Refused('%s is not paused for a handover (%s); its time may have run out: status' % (
                     job.id, job.state))
+            if rec.get('resuming') or os.path.exists(job.handover_file + '.answer'):
+                raise Refused('%s is going on already, and its runner has the port: status says how it went' % job.id)
             if job.target == 'hardware':
                 self.check_hardware(s, [job.unit])
             if action:
@@ -5660,6 +5662,8 @@ class Daemon:
         first, out, fail = len(sent), [], None
         sent += [{'step': p, 'ok': None} for p in parts]          # None: not known to have run
         write_json(job.handover_file + '.steps', sent)
+        if proof and tgt == 'emulator':           # state from outside any gated plan: no later pass on it counts
+            self.note_emu(s, unit, 'steps by hand in a handover of %s' % info.get('name'), True)
         groups = []
         for i, p in enumerate(parts):
             kind = read_step(modsteps.words(p) if modsteps.is_mods_step(p) else shlex.split(p, comments=True))
@@ -7209,9 +7213,13 @@ class Daemon:
                 job.lines.append('verdict: %s; it counts as no pass: not for a gate, a start or a go' % word)
                 if any(h.get('steps') for h in job.handovers['handovers']):
                     job.lines.append(handover.KEYS_NOTE)
-                job.lines += self.repeat_offenders(job, info, handover.marks(summs), booted if tgt == 'emulator' else
-                                                   info['flash_sha'] or info['os_sha']
-                                                   or (s.os_left.get(unit) or [None] * 3)[-1])
+                left = s.os_left.get(unit) or ()
+                try:
+                    job.lines += self.repeat_offenders(
+                        job, info, handover.marks(summs), booted if tgt == 'emulator' else
+                        info['flash_sha'] or info['os_sha'] or (left[2] if len(left) > 2 else None))
+                except Exception as e:            # noqa: BLE001 - the run's own records below matter more
+                    job.lines.append('not compared with earlier recoveries: %s: %s' % (type(e).__name__, e))
             if tgt == 'emulator' and any(x.get('flash_sha256') for x in summs):
                 e = self.emulators.get((s.sid, unit)) or {}      # it runs the plan's flash now
                 if e.get('flashed'):
@@ -7232,7 +7240,7 @@ class Daemon:
                     self.book_flash_os(s, unit, info['flash'], info['flash_sha'], 'ok')
             else:
                 self.note_emu(s, unit, ('emulator plan ' if info['emulator'] else 'plan ') + info['name'],
-                              info['emulator'] and info['writes'])
+                              info['emulator'] and info['writes'] or any(x.get('handovers') for x in summs))
             if tgt == 'hardware':
                 pass
             elif st:

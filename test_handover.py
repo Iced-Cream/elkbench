@@ -183,7 +183,8 @@ class Run(Base):
     def test_a_later_failed_stage_is_a_fail(self):
         job = daemon.Job(self.s, 'plan', 'rytm', 'emulator', 'x')
         job.handover_on, got = True, []
-        self.d.start(job, [[sys.executable, '-c', 'raise SystemExit(20)'], lambda rc, out: (got.append(rc), (1, 'no'))[1]],
+        said = 'print("p on the emulator: PASS AFTER RECOVERY (2 steps, 1 s) - x"); raise SystemExit(20)'
+        self.d.start(job, [[sys.executable, '-c', said], lambda rc, out: (got.append(rc), (1, 'no'))[1]],
                      tb.TMP, lambda job, rc, out: (got.append(rc), setattr(job, 'state', 'fail')))
         wait_end(job)
         self.assertEqual(got, [0, 1])
@@ -191,6 +192,14 @@ class Run(Base):
     def test_exit_20_without_a_handover_is_an_error_as_before(self):
         job = daemon.Job(self.s, 'plan', 'rytm', 'emulator', 'x')
         got = []
+        self.d.start(job, [[sys.executable, '-c', 'raise SystemExit(20)'], lambda rc, out: got.append('ran')],
+                     tb.TMP, lambda job, rc, out: (got.append(rc), setattr(job, 'state', 'fail')))
+        wait_end(job)
+        self.assertEqual(got, [20])
+
+    def test_exit_20_without_the_runners_word_is_an_error(self):
+        job = daemon.Job(self.s, 'plan', 'rytm', 'emulator', 'x')
+        job.handover_on, got = True, []
         self.d.start(job, [[sys.executable, '-c', 'raise SystemExit(20)'], lambda rc, out: got.append('ran')],
                      tb.TMP, lambda job, rc, out: (got.append(rc), setattr(job, 'state', 'fail')))
         wait_end(job)
@@ -333,6 +342,26 @@ class Hands(Base):
     def no(self, why, *a, **kw):
         with self.assertRaisesRegex(daemon.Refused, why):
             self.go(*a, **kw)
+
+    def test_nothing_is_sent_while_the_runner_goes_on(self):
+        self.pause(resuming=True)
+        self.no('going on already', 'stats')
+        self.no('going on already', action='skip', cause='x')
+        self.pause()
+        daemon.write_json(self.job.handover_file + '.answer', {'id': 'a', 'action': 'retry'})
+        self.addCleanup(os.remove, self.job.handover_file + '.answer')
+        self.no('going on already', 'stats')
+        self.assertEqual(self.sent, [])
+
+    def test_hand_steps_taint_the_emulator(self):
+        e = self.d.emulators[(self.s.sid, 'rytm')] = {}
+        self.addCleanup(self.d.emulators.pop, (self.s.sid, 'rytm'))
+        real, self.d.emu_port = self.d.emu_port, lambda *a: 'tcp:x'
+        self.addCleanup(setattr, self.d, 'emu_port', real)
+        self.go('stats')
+        self.assertFalse(e.get('history'))
+        self.go('tap NO')
+        self.assertTrue(e['history'][-1]['taints'])
 
     def test_status_shows_the_pause_at_once(self):
         t = time.time()

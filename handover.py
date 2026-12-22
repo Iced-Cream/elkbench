@@ -115,6 +115,12 @@ def has(summs):
     return any(x.get('handovers') or x.get('repeated_reads') for x in summs)
 
 
+def said_recovered(said):
+    """Whether a stage's output has the runner's own recovered verdict: its exit code alone could be
+    another program's."""
+    return any(m.group(1) == RECOVERED for m in VERDICT.finditer(said or ''))
+
+
 def recovered(rc, summs, parts):
     """A run whose every part passed or passed after recovery, at least one of them the latter."""
     return rc == RECOVERED_EXIT and len(summs) >= parts and has(summs) and all(
