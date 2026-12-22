@@ -156,7 +156,7 @@ close those gaps.
   `/mods/.store` until FORMAT, and from then on the loader records each project save's mod list
   per slot: LOAD FROM a slot saved under another set asks LOAD PROJECT MODS AND RESTART? Y/N. A
   card as shipped has no `.store` and never asks, so plans passed the emulator and stopped on the
-  unit (KB Rytm T734, decided 2026-12-21). The Rytm's `emu_card` is therefore a used +Drive card:
+  unit. The Rytm's `emu_card` is therefore a used +Drive card:
   one ~T mod linked once, switched off and deleted (`.store` there, nothing on, library empty).
   A plan that changes the mod set by a TELOS restart saves its test project again afterwards
   before loading it; it never answers the prompt NO.
@@ -182,6 +182,11 @@ slot saved before a set-changing TELOS restart and not saved again before a proj
   change. It never promises that a slot is empty: it says what happens if the slot is occupied. Anything outside that (another build, another unit, a slot
   not named) needs a new go. Each flash is listed on its own, so a file flashed twice in a run
   (stock between two builds and again last) appears twice.
+- **A second try, if the go says so** (`second_try: true`, with `second_try_on_units` on). A plan that
+  ended in FAIL may run once more under the same go: the same plan file, references, build and emulator
+  pass, on the same claim, with the test slots emptied first. Work out why it failed before using it. Both
+  results are reported, the first failure with its type; a pass on the second try never replaces it.
+  Without that line in the go, each item runs once. Failed flashes have their own rule (section 3).
 - **Say what each check proves.** For every new feature, the go says whether its steps prove
   only that a setting is made and kept, or that the feature works (its effect measured: a data
   read, a value moving on screen, a recording, or the ear where the feature makes sound), and
@@ -208,7 +213,7 @@ slot saved before a set-changing TELOS restart and not saved again before a proj
   with its `text_id` and `reply` (the yes message's id), which records that yes and refuses if the
   request changed meanwhile. Never call
   `approve_plan` without `reply` after a typed yes, since it would open a second request and the
-  owner would have to answer twice (S9 runs B and C, 2026-11-30).
+  owner would have to answer twice.
 - **Plan from the latest state.** Take the unit's OS, active project and slots from the latest
   handoff note and listing (`unit_state`, with their age), not from older notes, and check them
   again on the unit after claiming.
@@ -218,7 +223,9 @@ A token is bound to the session, covers each item once, and expires after 2 h. A
 image the same run takes is listed by the take's name; the go then covers only the file that a
 `recall_take` under it writes in the session's run folder, unchanged since. `approve_plan`
 refuses while the session holds a unit it isn't using. Every hardware call needs the session's
-own claim (elklock).
+own claim (elklock). A second try is refused, with what differs, when anything the go assumed has changed,
+when something else was sent to the unit in between, after a flash or a +Drive upload in the plan, and
+after one second try.
 
 ## 3. During a run
 
@@ -232,21 +239,41 @@ own claim (elklock).
   the audio devices for anything else running.
 - **Every wait on the unit has a timeout** (flash, reboot, a long transfer). Report a stuck
   unit; don't retry it blindly.
-- **Stop at the first unexpected state**: a screen that doesn't match, a reply that isn't the
-  one expected, a unit that doesn't answer. Take a screenshot, let go of keys, record the
-  unit's state, then report. Don't improvise a recovery. A power cycle or the unit's start-up
-  menu is the owner's call.
-- **A stalled flash ends the run**: it shows PREPARING but never erases the flash, there's no
-  reply, or it times out. Don't flash again as a recovery attempt, not even stock. The owner
-  decides what happens next.
-
+- **The plan stops at the first unexpected state**: a screen that doesn't match, a reply that isn't
+  the one expected, a unit that doesn't answer. Keys are let go and a screenshot is taken before
+  anything else is sent. What follows depends on the go:
+  - **With a handover** (`handover: true` in the go, with `handover_on_units` on) the run pauses, and the
+    session that started it may put the state right and let the plan go on, as below.
+  - **Without one** the run ends: record the unit's state and report. Send nothing to repair it.
+- **A handover: look, find the cause, then fix.** Read the screenshot and the failure's type, and know
+  the cause before sending a step. Send a few steps at a time and read the new screenshot after each
+  set. Then retry the section, skip it or end the run, giving the cause.
+  - Keys only with a test project proven active; without that proof, reads only.
+  - Only targets the go lists. No flash, no settings change and no start-up menu. elkbench can't tell what a
+    key does on an unexpected screen, so a key whose effect isn't known isn't sent.
+  - 15 minutes a handover and three a run. After that, the run ends.
+  - The best result is PASS AFTER RECOVERY, reported with its cause and every step sent, and never as a
+    pass. A failed check of what the plan tests stays FAIL.
+  - The same recovery in two runs of one build is a finding about the build. Report it as one.
+- **The owner's hands stay the owner's**: a power cycle, the start-up menu, and anything the go doesn't
+  list. Hold the unit and ask (section 4).
 - **After a flash that failed, read the OS before judging it.** A unit can answer with its old OS
   while it still writes the new one, and can restart later than the tool waits. Two equal reads
   after the restart settle it; one early read doesn't, and "nothing was sent" needs proof.
+- **What happened to a failed flash decides what comes next:**
+  - **Nothing was sent, with proof:** one more try, under a go with the second try.
+  - **All of it was sent, but the restart isn't confirmed:** wait and read the OS again. If the unit still
+    doesn't answer, a go with the second try lets the run ask for a power cycle by hand, and the OS is then
+    read twice. The run goes on only on the OS it expects.
+  - **Anything else** (it hangs on PREPARING, the upload stopped before the unit accepted the file, another OS
+    than expected): the run ends. Don't flash again, not even stock; the owner decides what happens next.
 
 *elkbench enforces*: OS upgrades run under the claim, so it can't end mid-flash, and elkflash
 waits for the restart with a timeout. After a committed flash whose OS is not confirmed, elkbench
-waits longer and reads the OS twice, and says what the result rests on. The rest of this section is up to the session.
+waits longer and reads the OS twice, and says what the result rests on. In a handover it takes steps only
+from the session that started the run, checks the test project before each set, refuses flashes and dumps, keeps
+the time limits and checks the next section's first screen before the plan goes on. The rest of this
+section is up to the session.
 
 ## 4. The claim
 
@@ -257,13 +284,19 @@ waits longer and reads the OS twice, and says what the result rests on. The rest
 - **Going back to the emulator gives the unit back.** If a test has to change mid-run, release
   the unit (with a note naming the OS left on it, even a test build), fix and re-run in the
   emulator, then claim again. Never hold hardware while doing emulator work.
+- **After a stop, the unit may be held while you ask** (`hold`, with `second_try_on_units` on): up to 30
+  minutes, to ask for a short addition to the go. The addition is a go of its own for what is new, with
+  its own typed yes, and it doesn't reopen used items. Ask before any teardown when the owner could put
+  the state right by hand. The hold ends as soon as another session queues for the unit, and
+  emulator work still needs a release first.
 - **Release the moment you're done**, also after a failure, with a note on the state left: the
   OS, the active project, open menus, changed settings.
 
 *elkbench enforces*: an emulator call from a session holding a unit releases it first, unless
 the session's own hardware run is still going or someone is listening. A claim ends after
 15 min with no device use (never during a run or a listening test), and a claim that ends by
-itself records the OS and screen in its handoff note. `release` writes the handoff note and a
+itself records the OS and screen in its handoff note. A hold that ends, by the time, a queued claim or an
+emulator call, releases the unit with its test slots emptied and a note of its true state. `release` writes the handoff note and a
 row in the unit's test log, and asks for the stock OS first.
 
 ## 5. Listening tests
@@ -317,8 +350,10 @@ their answer to the client's prompt. A session can't end it itself.
   setting and put it back before release; list it in the handoff note.
 - **Leave the unit on its rest OS** at the end (stock, or the base build the unit's `rest` names),
   and say which in the handoff note. If the restore can't run, release with a note that the unit
-  is not on its rest OS and what it is on, ask for the restore at once, and nobody else takes the
-  unit until its rest OS is back or the owner clears it.
+  is not on its rest OS and what it is on, and ask for the restore at once. The unit is then locked: only the
+  session that left it so may claim it, and only for the restore, until the rest OS is read back or
+  the owner clears the lock. After a stall it ends the same way, once the unit has been power cycled
+  by hand and its rest OS read back.
 - **Remove what the run put on the +Drive.** At release, a run removes every sample folder or
   file it created there, the way the test slots are emptied, and the go request and the handoff
   note list them. There are no shared +Drive fixtures: a run that needs samples uploads its own
@@ -374,7 +409,8 @@ policy, `examples/write-policy/policy.py` (tests beside it).
 
 *elkbench enforces*: writes on a unit go through analoghealth's runner, which asks a **local
 write policy** before every write, rename, clear, dump and key-driven save; a refusal stops the
-step before anything is sent. The policy is a Python file on your computer (the hooks are in
+step before anything is sent. With `restore_lock = true` the claim tool keeps a unit that a flash left off its
+rest OS for its restore; flashes run by hand outside elkbench are not seen. The policy is a Python file on your computer (the hooks are in
 analoghealth's `tools/writepolicy.py`): use the example as it is, change its prefix and slots,
 or write your own. With `require_write_policy = true` in `config.toml`, hardware tools stay off
 while no policy is installed.
@@ -435,7 +471,9 @@ refused on them, since their channel has no stats command.
   its own, outside any public repo. Captures that show the owner's own project names or samples
   are never published.
 - Every hardware run gets a row in the unit's test log the same day: the date, each build and
-  its sha256, what was checked, and the result.
+  its sha256, what was checked, and the result. The result is one of PASS, PASS AFTER RECOVERY (with the cause and
+  the steps sent), PASS ON THE SECOND TRY (with the first failure) or FAIL. Only the first is a pass
+  without a remark.
 - The handoff note names the active project the unit is left with (its name, and whether it is a
   test project); the next session checks that on the unit before writing to the active project.
 - What a session learns about a unit or a tool (a stuck reboot, a timing, an odd behaviour)
