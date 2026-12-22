@@ -35,6 +35,11 @@ person = "the person at this PC"
 # an addition. Off: a stopped run ends as always, such a go and `hold` are refused.
 # second_try_on_units = false
 
+# Let plans with independent, always and recover sections run on a unit (plansections.py): a run may then go on
+# after a failed independent check, and cleanup runs after a failure. Off: such a plan runs in the emulator only,
+# and a go for it is refused.
+# plan_sections_on_units = false
+
 # Whether a flash whose flasher gave up passes once the flashed OS has been read back twice. false: it
 # stays failed, with the OS on record.
 # late_flash_passes = true

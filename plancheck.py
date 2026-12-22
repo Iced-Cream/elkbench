@@ -31,6 +31,7 @@ What a plan must carry (see docs/testing-practices.md, "Plan checker and templat
   come last and hold only read-only steps (dump, peek-set, stats, ping, shot, wait, say). The
   runner runs them only when an earlier section failed, at once, and they never change the
   verdict, so they need no `say proves` line. A passing emulator run never runs them: a failing control does.
+- **Optional sections** (`[independent NAME]`, `[always NAME]`, `[recover NAME]`): plansections.py.
 - **A scripted host in the emulator (`runtime-start SCRIPT [ARGS]` ... `runtime-wait SECS`).**
   elkbench runs SCRIPT (a .py file in the plan's folder or below it) as the host on the emulator's
   USB MIDI port, through a proxy that hands it the box's SysEx with the runtime head (F0 7D 45 58)
@@ -47,6 +48,7 @@ import os
 import shlex
 
 import modsteps
+import plansections
 
 PROVES = ('setup', 'set-and-kept', 'works', 'evidence')
 # steps whose failure stops the run: machine assertions
@@ -391,6 +393,10 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
     errors, flags, proves = [], [], []
     contrasts = contrasts_of(steps)
     errors += arg_errors(steps)
+    e, f = plansections.check(steps, unit, here)
+    errors += e
+    flags += f
+    steps = plansections.flow(steps)     # the rules below follow a run, and recover sections are no part of one
     errors += drive_put_rules(steps)
     errors += read_loop_rules(steps)
     e, f = noreply_rules(steps, unit)
@@ -470,6 +476,9 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
             continue
         if i in readouts:
             proves.append((name, 'readout'))
+            continue
+        if plansections.kind(name) == 'always':
+            proves.append((name, 'cleanup'))
             continue
         kind = proves_of(lines)
         if flash_only and not kind:

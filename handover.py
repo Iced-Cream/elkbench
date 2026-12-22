@@ -132,7 +132,8 @@ def story(summs):
     out = ['read repeated in [%s]: %s' % (r['section'], r['line']) for x in summs for r in x.get('repeated_reads') or []]
     for x in summs:
         for h in x.get('handovers') or []:
-            sent = '; '.join(s.get('step', '') for s in h.get('steps') or [])
+            sent = '; '.join(s.get('step', '') + (' (from [%s])' % s['recover'] if s.get('recover') else '')
+                             for s in h.get('steps') or [])
             out.append('handover %d in [%s], %s: %s; cause: %s; sent: %s' % (
                 h['n'], h['section'], (h.get('failure') or {}).get('type', '?'), h.get('action', 'ended'),
                 h.get('cause') or 'not said', sent or 'nothing'))

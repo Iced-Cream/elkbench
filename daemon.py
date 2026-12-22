@@ -49,6 +49,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import batch
 import handover
+import plansections
 import secondtry
 import headroom
 import plancheck
@@ -74,7 +75,7 @@ CONFIG = os.environ.get('ELKBENCH_CONFIG') or (os.path.join(STATE, 'config.toml'
     os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'elkbench', 'config.toml'))
 NOWIN = {'creationflags': 0x08000000} if WINDOWS else {}     # CREATE_NO_WINDOW
 EXE = '.exe' if WINDOWS else ''
-PLAN_FORMATS = ('1',)                   # `format = N` in a plan; none means 1
+PLAN_FORMATS = ('1', plansections.FORMAT)   # `format = N` in a plan; none means 1, 2 has optional sections
 APPROVAL_TTL = 2 * 3600
 UNDRIVEN_LINE = 'nothing was sent to it under this claim (no step, plan, flash, data call or screenshot), so it is left as found'
 # how a go request is put to the person in a chat (decided 2026-12-21): never the full text
@@ -1132,6 +1133,7 @@ def load_config(path=CONFIG):
         write_policy=(policy or '(ANALOGHEALTH_POLICY is empty)') if c.get('require_write_policy') else None,
         handover_on_units=c.get('handover_on_units') is True,
         second_try_on_units=c.get('second_try_on_units') is True,
+        plan_sections_on_units=c.get('plan_sections_on_units') is True,
         late_flash_passes=c.get('late_flash_passes', True) is not False,
         starts=c.get('starts') or os.path.join(HERE, 'starts'),
         keep_awake=c.get('keep_awake', True) is not False,
@@ -1145,6 +1147,7 @@ UNITS = CFG['units']
 PERSON = CFG['person']
 HANDOVER_ON_UNITS = CFG['handover_on_units']     # a go may allow handovers (handover.py); off: a unit run stops as always
 SECOND_TRY_ON_UNITS = CFG['second_try_on_units']   # second tries, holds and the rescue of failed flashes (secondtry.py)
+PLAN_SECTIONS_ON_UNITS = CFG['plan_sections_on_units']   # independent, always and recover sections (plansections.py)
 LATE_FLASH_PASSES = CFG['late_flash_passes']     # a flash that timed out passes once the flashed OS is read back twice
 # what the person does at a hardware run's replug-usb step: unit, then ' (n of m)' or ''
 REPLUG_HAND = ('replug the %s\'s USB cable by hand%s (a USB replug, not a power cycle: leave the unit '
@@ -1243,6 +1246,15 @@ def handover_refusal(target):
         return 'handovers on a unit are switched off here (handover_on_units in config.toml): a run stops at its ' \
             'first failure'
     return None
+
+
+def sections_refusal(info):
+    """Why a plan with optional sections (plansections.py) may not run on a unit here, or None."""
+    if not plansections.used(info['steps']) or PLAN_SECTIONS_ON_UNITS:
+        return None
+    return '%s has %s: these sections are switched off on units here (plan_sections_on_units in config.toml), and the ' \
+        'plan would not run as its emulator pass did' % (info['name'], ', '.join(
+            '[%s]' % n for n, _ in info['steps'] if plansections.kind(n)))
 
 
 def reads_only(steps):
@@ -1478,7 +1490,7 @@ class Session:
         # Both names, so tools that read Claude Code's (and scripts written for it) still see them
         e = dict(os.environ, ELKBENCH_SESSION_ID=self.sid, CLAUDE_CODE_SESSION_ID=self.sid,
                  PYTHONIOENCODING='utf-8', ELKBENCH_FAILTYPES=FAILTYPES)
-        for k in ('ELKBENCH_CLIENT_PID', 'CLAUDE_PID', handover.ENV):     # not the daemon's own; a handover is per job
+        for k in ('ELKBENCH_CLIENT_PID', 'CLAUDE_PID', handover.ENV, plansections.AFTER_ENV, plansections.CLAIM_ENV):   # not the daemon's own; a handover is per job
             e.pop(k, None)
         if self.pid:
             e['ELKBENCH_CLIENT_PID'] = e['CLAUDE_PID'] = str(self.pid)
@@ -1726,6 +1738,7 @@ class Job:
         # set only by the jobs it types (plans and flashes); None: not typed
         self.failure_ctx = None
         self.failure = None               # a failed run's type (failtypes.FailureType as a dict)
+        self.cleanup = []                 # cleanups elkbench itself saw fail (always sections with mods steps)
         self.handovers = None             # {'verdict', 'story', 'handovers', 'repeated_reads'} of a run that had any
         self.failure_line = None          # ... as the one line its result shows
         self.nonce = None                 # the claim it runs under (hardware)
@@ -1741,7 +1754,11 @@ class Job:
 
     def env(self):
         """The environment of this run's commands: its session's, and where to pause, if it may."""
-        return dict(self.sess.env(), **({handover.ENV: self.handover_file} if self.handover_on else {}))
+        env = dict(self.sess.env(), **({handover.ENV: self.handover_file} if self.handover_on else {}))
+        if self.target == 'hardware' and plansections.used((self.plan_info or {}).get('steps') or []):
+            env[plansections.CLAIM_ENV] = json.dumps([sys.executable, ELKLOCK, 'run', self.unit, '--', sys.executable,
+                                                      '-c', 'pass'])    # exit 0: the claim is held
+        return env
 
     def paused(self):
         """The handover this run waits in (runpause.py's record), or None."""
@@ -2428,6 +2445,13 @@ class Daemon:
         fmt = settings.get('format', '1')
         if fmt not in PLAN_FORMATS:
             raise Refused('plan format %s; this server reads format %s' % (fmt, ', '.join(PLAN_FORMATS)))
+        if plansections.used(steps):
+            if fmt != plansections.FORMAT:
+                raise Refused('independent, always and recover sections need `format = %s` in the plan, so that an '
+                              'elkbench that does not know them refuses it' % plansections.FORMAT)
+            if not getattr(testplan, 'PLAN_SECTIONS', None):
+                raise Refused('this analoghealth does not know independent, always and recover sections (no '
+                              'tools/runsections.py): it would run them as any other section')
         here = os.path.dirname(path)
         rel = lambda p: os.path.normpath(p if os.path.isabs(p) else os.path.join(here, p))
         unit = settings.get('unit', 'rytm')
@@ -2556,9 +2580,13 @@ class Daemon:
             if after not in names:
                 raise Refused('snapshot-after names no section of the plan: %r' % after)
             setup = names.index(after) + 1
+            odd = [n for n in names[:setup] if plansections.kind(n)]
+            if odd:
+                raise Refused('snapshot-after = %r: the setup holds [%s], and an independent, always or recover section '
+                              'builds no state' % (after, odd[0]))
             # the emulator skips (hardware) sections: with nothing else after the setup, every
             # run that resumes the snapshot (and the setup run's second part) has no step and fails
-            if not any(ls for n, ls in steps[setup:] if not n.endswith('(hardware)')):
+            if not any(ls for n, ls in plansections.before_cleanup(steps[setup:]) if not n.endswith('(hardware)')):
                 raise Refused('snapshot-after = %r leaves no section the emulator runs after it (only '
                               '(hardware) ones or none): name an earlier section, so steps the emulator '
                               'can check run after each resume' % after)
@@ -2615,7 +2643,7 @@ class Daemon:
                 if setup and i < setup:
                     raise Refused('[%s] power-cycle in the setup (snapshot-after): a setup snapshot cannot '
                                   'hold a power cycle; put it after the setup' % name)
-        for n, part in enumerate(power_cycle_parts(steps)[1:], 1):
+        for n, part in enumerate(power_cycle_parts(plansections.before_cleanup(steps))[1:], 1):
             if not any(plancheck.is_assert(plancheck.words(l)) for _, ls in part for l in ls):
                 raise Refused('power cycle %d has no machine assertion after it (an expect-screen of what it '
                               'had to keep, before the next power cycle or the end): a readback judged by eye '
@@ -2644,7 +2672,7 @@ class Daemon:
                     raise Refused('[%s] replug-usb in the setup (snapshot-after): a setup snapshot cannot '
                                   'hold a replug; put it after the setup' % name)
         between, n = stage_steps(steps), 0
-        for i, part in enumerate(stage_parts(steps)[1:]):
+        for i, part in enumerate(stage_parts(plansections.before_cleanup(steps))[1:]):
             if not is_replug_usb(between[i]):
                 continue
             n += 1
@@ -2796,6 +2824,9 @@ class Daemon:
         if not owner_clear:
             raise Refused('[%s] owner-mods put-back in a plan without owner-mods = clear-for-run: there is no '
                           'owner store cleared for it to put back' % lines[at[0]][0])
+        if plansections.of(steps, 'always'):
+            raise Refused('[%s] owner-mods put-back in a plan with an always section: the cleanup would run after it, '
+                          'on the store it puts back' % lines[at[0]][0])
         if len(at) > 1 or at[0] != len(lines) - 1:
             raise Refused('[%s] owner-mods put-back is the plan\'s last step, once: nothing after it runs on '
                           'the store it puts back' % lines[at[0]][0])
@@ -3060,7 +3091,7 @@ class Daemon:
             'build': sha256(build), 'card': sha256(card) if card and os.path.isfile(card) else None,
             'setup': setup, 'refs': ref_sums}, sort_keys=True).encode()).hexdigest()
 
-    def twin(self, info, record_refs, sid, emulator_run=None, sections=None, tag='', hardware=False):
+    def twin(self, info, record_refs, sid, emulator_run=None, sections=None, tag='', hardware=False, flash=True):
         """An emulator twin of a hardware plan, with every path setting made absolute. Its runs
         go in a folder of the session's own (emulator runs of several sessions may start in the
         same second, and testplan names a run folder by the second). With emulator_run, a
@@ -3084,7 +3115,7 @@ class Daemon:
                      'out = %s' % os.path.join(rel(g('out', 'runs')), 'emu-%s' % sid[:8])]
         for k in ('flash', 'os', 'audio-tools', 'elkflash'):
             if g(k):
-                lines.append('%s = %s' % (k, rel(g(k))))
+                lines.append('%s = %s' % (k, rel(g(k)) if flash or k != 'flash' else ''))
         if g('flash') and not g('elkflash') and ELKFLASH:       # the plan names none: config's checkout
             lines.append('elkflash = %s' % ELKFLASH)
         if not hardware:                               # `wait N audio` is short in the emulator
@@ -3314,6 +3345,9 @@ class Daemon:
         that the second would meet, but the test slots (emptied before it)."""
         what, unit = 'plan ' + info['name'], info['unit']
         it = self.second_item(s, token, item, what, unit)
+        if it['first'].get('cleanup'):
+            raise Refused('no second try of %s: a cleanup of the first try failed, so the unit is not as this go assumed: '
+                          '%s. A new go is needed' % (what, '; '.join(it['first']['cleanup'])))
         diff = secondtry.differences(it['second_try'], self.pinned(info, ep))
         if diff:
             raise Refused('no second try of %s, it is not what the go listed: %s. A new go is needed' % (
@@ -3353,6 +3387,8 @@ class Daemon:
             it['first'] = {'run': job.id, 'type': (job.failure or {}).get('type'), 'line': job.failure_line,
                            'evidence': job.run_dir or job.log, 'nonce': job.nonce, 'time': time.time(),
                            'os_left': (job.began or {}).get('os'), 'left': job.began, 'flash': kind}
+            if job.cleanup:
+                it['first']['cleanup'] = [plansections.told(c) for c in job.cleanup]
             self.save_approvals()
         if not flashes or kind == 'nothing sent':
             job.lines.append('the go allows one second try (second_try true with this approval), while the claim is held '
@@ -3529,11 +3565,16 @@ class Daemon:
                         threading.Thread(target=self.watch_listen, args=(job,), daemon=True).start()
                     # cmd is one command, or stages: commands and callables (rc, out) -> (rc,
                     # out), run in order until one fails (a setup run, its snapshot, the rest)
-                    rc, out, recovered = 0, '', False
+                    # an always section's stage (plansections.py) runs whatever failed before it, but not
+                    # after a cancel; kept: the exit code of a part in which only independent sections failed
+                    rc, out, recovered, kept = 0, '', False, 0
                     for stage in (cmd if cmd and isinstance(cmd[0], (list, tuple)) or callable(cmd[0])
                                   else [cmd]):
+                        late, was = getattr(stage, 'always', False), rc
+                        if rc and not late or late and job.cancelled:
+                            continue
                         if callable(stage):
-                            rc, more = stage(rc, out)
+                            rc, more = stage(rc or kept if late else rc, out)
                         elif job.limit:
                             rc, more, killed = run_limited(stage, cwd, env, job.limit)
                             if killed:
@@ -3554,10 +3595,13 @@ class Daemon:
                         out += more
                         if rc == handover.RECOVERED_EXIT and job.handover_on and handover.said_recovered(more):
                             rc, recovered = 0, True      # the plan goes on; its result stays "recovered"
+                        elif rc == plansections.WENT_ON_EXIT and plansections.said_went_on(more):
+                            rc, kept = 0, rc             # the plan goes on; its result stays FAIL
                         if job.cancelled:         # no later stage runs, whatever this one returned
                             rc = rc or 1
-                        if rc:
-                            break
+                        if late:
+                            rc = was or rc
+                    rc = rc or kept
                     if recovered and not rc:
                         rc = handover.RECOVERED_EXIT
                 done(job, rc, out)
@@ -4421,7 +4465,9 @@ class Daemon:
                 time.sleep(0.5)
             pause = j.paused()
             if pause and not pause.get('resuming'):
-                return j.summary() + handover.lines(pause, j.id, max(0, int(pause['until'] - time.time())))
+                return j.summary() + handover.lines(pause, j.id, max(0, int(pause['until'] - time.time()))) + [
+                    'written for a known case, to send with recover: [%s]: %s' % (n, '; '.join(plansections.parts(ls)))
+                    for n, ls in plansections.of((j.plan_info or {}).get('steps') or [], 'recover')]
             if j.state == 'running' and j.listening and j.usb_audio:
                 return j.summary() + [
                     'USB audio play: the run waits for audio played by hand: %s. Ask %s in your thread to '
@@ -4529,6 +4575,9 @@ class Daemon:
             if info['flash_sha']:
                 gate_line = self.gate_line(info['unit'], info['key'], info['flash_sha'], info['os_sha'],
                                            ep, boot, info['name'])
+            why = sections_refusal(info)
+            if why:
+                raise Refused(why)
             left, by = boot.get(info['unit'], ([], None))
             now = plancheck.boot_state(info['steps'], left)
             boot[info['unit']] = (now, info['name'] if set(now) - set(left) else by if now else None)
@@ -4545,7 +4594,8 @@ class Daemon:
                 ep.get('run_dir') or stamp(ep['time']),
                 (' (from %s)' % ep['start'] if ep.get('start') else '') + gate_line,
                 '\n  ran after: ' + ', '.join(ep['after']) if ep.get('after') else '',
-                ''.join('\n' + l for l in start_lines + plancheck.go_lines(info['check'])),
+                ''.join('\n' + l for l in start_lines + plancheck.go_lines(info['check']) +
+                        self.section_lines(info, ep, bool(a.get('handover')))),
                 ''.join('\n  NOT TESTED IN THE EMULATOR: ' + h for h in hand) +
                 ('\n  ' + self.din_go_line(info['unit']) if info['din'] else '') +
                 ''.join('\n  POWER CYCLE BY HAND (the run waits until you say it is done; the emulator pass '
@@ -4808,7 +4858,9 @@ class Daemon:
             bad += head == 'refused'
             out.append('%s: %s (%s)%s' % (head, info['name'], info['path'],
                                           ': the plan checker would refuse it' if c['errors'] else ''))
-            out += ['  ERROR: ' + e for e in c['errors']] + plancheck.go_lines(c) + ['  gate: ' + g for g in gate]
+            why = sections_refusal(info)
+            out += ['  ERROR: ' + e for e in c['errors']] + plancheck.go_lines(c) + self.section_lines(
+                info, None if info['emulator'] else ep, True) + ['  gate: ' + g for g in gate + ([why] if why else [])]
             if not info['emulator'] and out_owner:
                 out.append(out_owner)
             if info['din'] and not info['emulator']:
@@ -5958,15 +6010,48 @@ class Daemon:
 
     # -- a stopped plan handed to its session (handover.py; the runner's side is runpause.py) --
 
+    def recover_runs(self):
+        return os.path.join(STATE, 'recover-runs.json')
+
+    def section_lines(self, info, ep, handed_over):
+        """plansections.go_lines, with the emulator run that sent each recover section."""
+        runs = read_json(self.recover_runs(), {}) if plansections.of(info['steps'], 'recover') else {}
+
+        def ran(name):
+            e = runs.get('%s|%s' % (info['key'], name))
+            return e and '%s, %s%s' % (e['run'], stamp(e['time']), '' if not ep or e.get('os') == ep.get('os')
+                                       else ' (on another build than the plan\'s pass)')
+        return plansections.go_lines(info['steps'], handed_over, ran)
+
+    def note_recover(self, job, name):
+        """A recover section whose every step went through in an emulator handover: the go says so."""
+        with self.lock:
+            runs = read_json(self.recover_runs(), {})
+            runs['%s|%s' % (job.plan_info['key'], name)] = {
+                'run': job.id, 'time': time.time(),
+                'os': (self.emulators.get((job.sess.sid, job.unit)) or {}).get('sha')}
+            write_json(self.recover_runs(), runs)
+
+    @staticmethod
+    def recover_section(job, name):
+        """-> (the section's full name, its lines) for the name a session gives, with or without `recover`."""
+        have = plansections.of(job.plan_info['steps'], 'recover')
+        for n, ls in have:
+            if name.strip().strip('[]').lower() in (n.lower(), n.split(None, 1)[1].lower()):
+                return n, ls
+        raise Refused('this plan has no recover section %r (it has: %s)' % (
+            name, ', '.join('[%s]' % n for n, _ in have) or 'none'))
+
     def t_handover(self, s, a):
         """Look, fix and go on, while a plan of this session is paused at an unexpected state."""
         job = self.jobs.get(a.get('run_id'))
         if not job or job.sess is not s:
             raise Refused('no run %s of this session: only the session that started a run may take its handover'
                           % a.get('run_id'))
-        action, text = a.get('action'), a.get('steps') or ''
-        if bool(action) == bool(text.strip()):
-            raise Refused('give steps (a few), or an action (retry, skip, end) with the cause')
+        action, text, named = a.get('action'), a.get('steps') or '', a.get('recover') or ''
+        if [bool(action), bool(text.strip()), bool(named.strip())].count(True) != 1:
+            raise Refused('give steps (a few), or recover (a recover section of the plan), or an action (retry, skip, '
+                          'end) with the cause')
         if not job.hand.acquire(blocking=False):
             raise Refused('another handover call of %s is still going' % job.id)
         try:
@@ -5980,6 +6065,9 @@ class Daemon:
                 self.check_hardware(s, [job.unit], restore=True)
             if action:
                 return self.handover_go_on(job, rec, action, (a.get('cause') or '').strip())
+            if named:
+                name, lines = self.recover_section(job, named)
+                return self.handover_steps(job, rec, plansections.parts(lines), name)
             return self.handover_steps(job, rec, [p.strip() for l in text.splitlines() for p in l.split(';')
                                                   if p.strip() and not p.strip().startswith('#')])
         finally:
@@ -6004,10 +6092,13 @@ class Daemon:
             time.sleep(0.2)
         return ['running: %s took no notice yet; status says where it is' % job.id]
 
-    def handover_steps(self, job, rec, parts):
+    def handover_steps(self, job, rec, parts, name=None):
+        """Send `parts` by hand. name: the recover section they are; its lines, and only then, count as the
+        plan's own."""
         info = job.plan_info
         try:
-            proof = handover.check_steps(parts, [l for _, ls in info['steps'] for l in ls], read_step,
+            proof = handover.check_steps(parts, [l for n, ls in info['steps'] for l in ls
+                                                 if plansections.kind(n) != 'recover' or n == name], read_step,
                                          job.reads_only or rec.get('reads_only'))
         except handover.Refused as e:
             raise Refused(str(e))
@@ -6039,7 +6130,7 @@ class Daemon:
                                   next((l.strip() for l in said.splitlines() if 'active project:' in l), last)))
         sent = read_json(job.handover_file + '.steps', [])
         first, out, fail = len(sent), [], None
-        sent += [{'step': p, 'ok': None} for p in parts]          # None: not known to have run
+        sent += [dict({'step': p, 'ok': None}, **({'recover': name} if name else {})) for p in parts]          # None: not known to have run
         write_json(job.handover_file + '.steps', sent)
         if proof and tgt == 'emulator':           # state from outside any gated plan: no later pass on it counts
             self.note_emu(s, unit, 'steps by hand in a handover of %s' % info.get('name'), True)
@@ -6088,11 +6179,14 @@ class Daemon:
                     self.handover_go_on(job, rec, 'end', ended)
                 else:
                     out.append('  CPU %.1f %% after the missed key' % cpu)
+        if name and tgt == 'emulator' and not fail:
+            self.note_recover(job, name)
         if ended:
             return ['fail: %s (%g %% or more ends the run): the run ends' % (ended, handover.CPU_END)] + out
         shot = 'after-%d.png' % (len(sent) if len(sent) > first else first + 1)
         seen, _, last = run('do', 'shot ' + shot, '--out', folder)
-        return ['fail: %s' % fail if fail else 'ok: %d step(s) sent' % len(parts)] + out + [
+        return ['fail: %s' % fail if fail else 'ok: %d step(s) sent%s' % (
+            len(parts), ' from [%s]' % name if name else '')] + out + [
             'screenshot: %s' % (os.path.join(folder, shot) if seen else 'none: ' + last),
             '%d s left in this handover' % max(0, rec['until'] - time.time())]
 
@@ -6146,6 +6240,7 @@ class Daemon:
         person has power cycled it by hand and said so (listen_done), as at a listen step. A
         `replug-usb` splits the same way (replug_stage); so do mods steps (mods_stage)."""
         unit, stages = info['unit'], []
+        always, steps = plansections.of(steps, 'always'), plansections.before_cleanup(steps)
         if tgt == 'hardware' and any(emuruntime.is_runtime_step(l) for _, ls in steps for l in ls):
             raise Refused('runtime-start and runtime-wait run in the emulator only, never on a unit')
         parts = stage_parts(steps)
@@ -6181,7 +6276,65 @@ class Daemon:
                     '--', sys.executable, RUNNER] + port_args(unit) + din + ['--quiet', 'run', plan])
             else:
                 stages.append(self.emulator_part(s, unit, plan, lines, i + 1, job))
-        return stages
+        return stages + [self.always_stage(s, info, job, tgt, name, ls, here, record_refs) for name, ls in always]
+
+    def always_stage(self, s, info, job, tgt, name, lines, here, record_refs=False):
+        """An always section (plansections.py) of a plan that runs in parts: a part of its own at the end, run
+        after a failure too (start() looks for `.always`). analoghealth's runner says whether it may start; it
+        is told what went before. Its mods steps run between its pieces, each of which starts with a screen
+        check of its own. A section that stops halfway has failed."""
+        unit, what = info['unit'], plansections.cleans(lines)
+        pieces, between = stage_parts([(name, lines)]), stage_steps([(name, lines)])
+
+        def always(rc, out):
+            more, began = '', False
+            told = json.dumps(self.went_before(rc, out))
+            for i, piece in enumerate(pieces):
+                if i:
+                    rc2, said = self.mods_stage(s, unit, tgt, between[i - 1], here)(0, '')
+                    more, began = more + said, True
+                elif not piece:
+                    continue
+                if (not i or not rc2) and piece:
+                    body = [(n, ['say cleans: ' + what] + [l for l in ls if not plansections.cleans([l])]) for n, ls in piece]
+                    plan = self.twin(info, record_refs and tgt == 'emulator', s.sid, sections=body, hardware=tgt == 'hardware',
+                                     tag=' cleanup %s %d' % (name.split(None, 1)[1], i + 1), flash=False)
+                    env = dict(job.env(), **{plansections.AFTER_ENV: told})
+                    env.pop(handover.ENV, None)
+                    if tgt == 'hardware':
+                        cmd = [sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, RUNNER] + port_args(unit)
+                    else:
+                        cmd = [sys.executable, RUNNER, '--port', self.emu_port(s, unit)]
+                    rc2, said = run_held(job, cmd + ['--quiet', 'run', plan], ANALOGHEALTH, env)
+                    more += said
+                    # skipped after an earlier failure is no failure of its own, but nothing may follow it
+                    if not rc2 and re.search(r'^cleanup \[.*\] skipped: ', said, re.M):
+                        rc2 = 1
+                if rc2:
+                    if began:
+                        why = next((l.strip() for l in reversed(said.splitlines()) if l.startswith(('fail', 'cleanup ['))),
+                                   'exit %d' % rc2)
+                        job.cleanup.append({'section': name, 'result': 'failed', 'why': 'stopped halfway: ' + why, 'cleans': what})
+                        more += 'cleanup %s\n' % plansections.told(job.cleanup[-1])
+                    return rc2, more
+            return 0, more
+        always.always, always.__name__ = True, 'cleanup [%s]' % name
+        return always
+
+    def went_before(self, rc, out):
+        """What the runner of an always section has to know of the run so far, from its output."""
+        dirs = [m.group(1).strip() for m in (re.search(r' - (.+)$', l) for l in out.splitlines()
+                                             if handover.VERDICT.search(l)) if m]
+        summs = [read_json(os.path.join(d, 'summary.json'), {}) for d in dirs]
+        before = {'failed': bool(rc), 'sent': any(x.get('sent') for x in summs) or
+                  bool(re.search(r'^(ok|fail) (mods-|telos )', out, re.M))}
+        if rc:
+            stop = next((x['stop'] for x in reversed(summs) if x.get('stop')), None)
+            if not stop:
+                typed, _ = failure_of(out)
+                stop = {k: typed.get(k) for k in ('type', 'actor')}
+            before.update(stop)
+        return before
 
     def emulator_part(self, s, unit, plan, lines, n, job=None):
         """A stage running one part of a plan on this session's emulator where it is now."""
@@ -7394,6 +7547,9 @@ class Daemon:
                 raise Refused('this plan has runtime-start steps: a scripted runtime runs in the emulator only')
             if a.get('record_refs'):
                 raise Refused('references are recorded in the emulator only')
+            why = sections_refusal(info)
+            if why:
+                raise Refused(why)
             self.check_hardware(s, [unit], restore=bool(info['flash']) and self.rests(unit, info['flash_sha']), run=True)
             ep = self.plan_pass(info)
             if not ep:
@@ -7548,7 +7704,8 @@ class Daemon:
             # no verdict line on a pass): counted on the whole plan, a rest that starts with a
             # stage step has one part fewer and its pass would read as a fail
             ran = info['steps'][info['setup']:] if snap else info['steps']
-            parts = sum(1 for p in stage_parts(ran) if p) if staged else 1
+            parts = sum(1 for p in stage_parts(plansections.before_cleanup(ran)) if p) + sum(
+                1 for sec in plansections.of(ran, 'always') for p in stage_parts([sec]) if p) if staged else 1
             ok = rc == 0 and len(summs) >= parts and all(x.get('pass') for x in summs)
             handed = handover.has(summs)           # such a run vouches for nothing, whatever its end
             recovered = not ok and handover.recovered(rc, summs, parts)
@@ -7570,6 +7727,10 @@ class Daemon:
                 job.failure_ctx['record'] = rec
                 if rec and recovered:
                     job.failure, job.failure_line = rec, failure_line(rec)
+            elif plansections.used(info['steps']):    # the runner typed the first one before any cleanup
+                job.failure_ctx['record'] = next((x['failure'] for x in summs if x.get('failure')), None)
+            halfway = list(job.cleanup)       # between its parts: no summary has it
+            job.cleanup += [c for x in summs for c in x.get('cleanup') or [] if c.get('result') == 'failed']
             kept = [l for l in lines if not l.startswith(('claimed', 'already yours', 'last handoff',
                                                           'released', 'not yours', '  os:', 'os:'))]
             # Verdict line, then only what did not pass: a cap on all lines once cut off the
@@ -7584,7 +7745,8 @@ class Daemon:
             rest = [l for l in kept[1:] if not l.startswith('ok ') and not art(l)]
             pic = [l for l in kept[1:] if art(l)]
             pic = pic[:12] + (['(%d more rows)' % (len(pic) - 12)] if len(pic) > 12 else [])
-            tale = [l for l in rest if l.startswith(('handover ', 'repeated by elkbench, ', 'not handed over: '))]
+            tale = [l for l in rest if l.startswith(('handover ', 'repeated by elkbench, ', 'not handed over: ',
+                                                          'cleanup [', 'independent ['))]
             rest = [l for l in rest if l not in tale]
             job.lines = kept[:1] + (['%d step(s) ok' % oks] if oks else []) + rest[:12] + pic + tale
             job.lines += screen_wait_lines(summs)
@@ -7624,6 +7786,9 @@ class Daemon:
             if job.went_on:
                 verdict += ', its flash settled late'
                 job.lines.insert(1, job.went_on)
+            sections = plansections.story(summs + [{'cleanup': halfway}])
+            if sections:
+                verdict += '; ' + sections
             if handed:
                 verdict += ': ' + handover.story(summs)
                 job.handovers = {'verdict': word, 'story': handover.story(summs),
@@ -10006,6 +10171,8 @@ TOOLS = [
                  'only as the plan has it; no flash. ' + handover.KEYS_NOTE[0].upper() + handover.KEYS_NOTE[1:] + '.',
      S(run_id={'type': 'string', 'req': True},
        steps={'type': 'string', 'description': 'analogrun steps, ; or one a line: at most %d' % handover.STEPS_MOST},
+       recover={'type': 'string', 'description': 'instead of steps: the name of a [recover NAME] section of the plan, '
+                                                 'sent as one set of steps under the same limits'},
        action={'type': 'string', 'enum': ['retry', 'skip', 'end'],
                'description': 'retry the stopped section (from the setup if it wrote to a slot), skip it (it stays '
                               'FAIL), or end the run. The next section\'s first screen check has to match first'},
@@ -10136,7 +10303,7 @@ SECRET = None
 STARTED = time.time()                     # main() sets it again
 GATE = threading.Lock()                   # one hello at a time decides on a restart
 CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, emuruntime.__file__,
-                                       ownerclear.__file__, headroom.__file__, handover.__file__, secondtry.__file__, failtypes.__file__, flashsettle.__file__,
+                                       ownerclear.__file__, headroom.__file__, handover.__file__, secondtry.__file__, plansections.__file__, failtypes.__file__, flashsettle.__file__,
                                        elklock.__file__)]
 
 

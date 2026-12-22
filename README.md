@@ -17,7 +17,7 @@ the Overbridge Engine).
 - **One daemon per PC** (`daemon.py`): owns the units' MIDI ports, ASIO and the Overbridge
   Engine connection, one user per port at a time. It listens on 127.0.0.1 (port and secret in
   `%LOCALAPPDATA%\elkbench\daemon.json`), holds `daemon.lock` so a second copy exits, restarts
-  itself for newer code on disk (`daemon.py`, `batch.py`, `plancheck.py`, `handover.py`, `secondtry.py`, `flashsettle.py`, `elklock.py`) only once elklock has
+  itself for newer code on disk (`daemon.py`, `batch.py`, `plancheck.py`, `handover.py`, `secondtry.py`, `plansections.py`, `flashsettle.py`, `elklock.py`) only once elklock has
   every unit free (no claim, queued claim or listening test), no go is open and nothing of its own
   is going (run, approval, emulator, another call), so sessions land elkbench code without
   checking claims; code that does not import stays unused (`status` says why), and it exits after
@@ -73,7 +73,7 @@ above 90 %). See [docs/emulator-timing.md](docs/emulator-timing.md).
 | listen / listen_done | a listening test: the person listens to the unit; until listen_done the claim cannot time out and nothing may drive the unit. A plan's `listen TEXT` step does the same mid-run (the run waits; `status` says so); an emulator run skips it and names it in its result, and the go request lists it as not tested in the emulator. Tried on Digitone hardware through a plan's `listen` step; not yet on Digitakt hardware | claim; listen_done: the id of the person's "finished" reply in the thread, else Claude asks them |
 | hold | after a hardware run that stopped: keeps the claim up to 30 min to ask for an addition (below, "A second try, and a hold") | the claim, `second_try_on_units`; one a stop |
 | cancel | ends your own hardware plan while it waits for the person at a listen, power-cycle, replug-usb or USB audio step: no later step runs (the plan's cleanup neither), no key is held and the claim stays. Refused at any other moment, so never into a step or a flash, and at a stalled flash's power cycle. The unit stays held for the person until `listen_done`, or give `cancel` the id of their message |
-| handover | takes over a plan of yours that paused at an unexpected state (`status` shows `handover:`): a few `steps` at a time, each set answered with a new screenshot, then `action` retry, skip or end with the `cause` ([Handovers](#handovers)) | a run started with `handover: true`; on hardware the claim and a go with the handover line |
+| handover | takes over a plan of yours that paused at an unexpected state (`status` shows `handover:`): a few `steps` at a time, each set answered with a new screenshot, or a `recover` section of the plan by name, then `action` retry, skip or end with the `cause` ([Handovers](#handovers)) | a run started with `handover: true`; on hardware the claim and a go with the handover line |
 | clear_slots | between two plans of a go: copies the unit's test project slots (`clear_at_release`) to the run folder, erases them and lists them empty. Needs the claim and a `clear_slots` item for the unit in the go (`clear_slots: ["rytm"]` in `approval_text` and `approve_plan`; the go text lists it); each item clears once |
 | run_plan | `analogrun --quiet run PLAN` in the background, returns a run id; its result names the run's log and screenshots. In the emulator (every unit) it reads every saved project before and after the plan and fails the run if one outside the slots the plan saves into changed | emulator: nothing (a twin with absolute paths is written for you); hardware: claim, emulator pass, approval token |
 | flash | `elkflash upgrade --no-confirm --wait` in the background; its result keeps the sent, Committed and "back after" lines from elkflash's log | hardware: claim, a passing emulator flash of the same file over the same OS (`over`, else the file this session flashed last), token |
@@ -148,6 +148,32 @@ result, the job record, the call log and the test log. The same recovery in two 
 reported as a finding about the build.
 
 The Digitone's and Digitakt's runner has no pause: their plans stop at the first failure.
+
+## Optional plan sections
+A section's name may say what the run does with it (`plansections.py`; the runner's side is analoghealth's
+`tools/runsections.py`). A plan that uses one says `format = 2`, so that an elkbench without these rules
+refuses it. Rytm and A4 only; `check_plan` explains every refusal. Off on units unless config.toml has
+`plan_sections_on_units = true`; the emulator may always use them.
+
+| section | runs | may hold |
+| --- | --- | --- |
+| `[independent NAME]` | in its place. A failure there is recorded, every key is let go and the run goes on; the plan still ends in FAIL. No handover | looks, reads, audio, keys but not GLOBAL, YES or RECORD. No write, load, flash or setup |
+| `[always NAME]` | at the end, after a pass or a failure | a first `expect-screen`, `say cleans: WHAT`, keys, turns, values, `mods-remove`, `mods-active restore`, taking telos items away. No flash, save, SETTINGS or step for the person |
+| `[recover NAME]` | never by itself: in a handover, `handover` with `recover: "NAME"` sends its steps | what a handover's steps may hold |
+
+In the file they come in this order: the plan's own and independent sections, always and recover, `[on fail]`.
+
+- **After an independent failure** the run goes on only if the unit answers, the failure needs nobody's hands and
+  the CPU is known and under 98 % after a missed key. The next section has to start with an `expect-screen`; if
+  that fails, the run stops there. That its keys change nothing later sections need is the plan's word (flagged).
+- **A cleanup starts** only on its own first screen, with a test project read as active, the claim held, the unit
+  answering and the CPU under 98 %; not after a failed flash, a failure that needs hands, or a cancel. Skipped, the
+  result says why and what may have been left on. It runs after the `[on fail]` readouts. A cleanup that failed, or
+  was skipped in a run without another failure, makes the run FAIL; a clean one never improves a result.
+- **A key such as RECORD is a toggle**: let the first `expect-screen` show the thing still on, or the cleanup turns
+  it on.
+- **The go** lists every always section with what it sends, and every recover section with the emulator run that has
+  sent it, or that none has. A second try is refused after a cleanup that failed.
 
 ## Practices
 How to run hardware tests safely, what elkbench enforces and what is left to the session:
