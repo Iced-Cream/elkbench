@@ -90,8 +90,14 @@ DIGI_PARALLEL_MAX = 3                          # digiemu runs one batch may have
 # An emulator's working copies in a batch or session emulator folder (its SD card, ~0.9 GB, its
 # flash, the snapshot it resumed or saved): they go once the emulator is done with them and, from a
 # run that did not pass, after EMU_COPY_DAYS; logs, screenshots and recordings beside them stay
-EMU_COPIES = ('card.img', 'flash.img', 'start.snap', 'setup.snap', 'start.snap.tmp', 'setup.snap.tmp')
+EMU_COPIES = ('card.img', 'card.img.bak', 'flash.img', 'start.snap', 'setup.snap', 'start.snap.tmp',
+              'setup.snap.tmp')
 EMU_COPY_DAYS = 2
+# Session emulator folders (one per session and unit) go whole once no emulator runs in them and their
+# session's client has exited, or when more than EMU_KEEP of them are idle (the newest stay, so a
+# session can restart from its flash or card as left); emulator flash logs are copied to the evidence
+EMU_KEEP = 4
+EMU_SWEEP_SECS = 600                            # how often the daemon sweeps them
 DIGI_SNAPSHOT_MAX = 10                          # digiemu setup snapshots kept (a machine and its +Drive)
 DIGI_SAVE_WAIT = 180                            # s digiemu has to save and store a setup snapshot
 AUDIO_WAIT_EMULATOR = 0.5                       # s an emulator twin waits for `wait N audio`
@@ -1139,11 +1145,16 @@ def load_config(path=CONFIG):
         keep_awake=c.get('keep_awake', True) is not False,
         midi_clients=tuple(c['midi_clients']) if 'midi_clients' in c else MIDI_CLIENTS,
         emulator=dict(c.get('emulator') or {}),
+        # where the bulky folders go (the emulators' card copies, setup snapshots); default in STATE
+        emulators_dir=c.get('emulators_dir') or os.path.join(STATE, 'emulators'),
+        snapshots_dir=c.get('snapshots_dir') or os.path.join(STATE, 'snapshots'),
+        emulator_keep=max(int(c['emulator_keep']), 0) if 'emulator_keep' in c else EMU_KEEP,
         units=units)
 
 
 CFG = load_config()
 UNITS = CFG['units']
+EMUS, SNAPS = CFG['emulators_dir'], CFG['snapshots_dir']
 PERSON = CFG['person']
 HANDOVER_ON_UNITS = CFG['handover_on_units']     # a go may allow handovers (handover.py); off: a unit run stops as always
 SECOND_TRY_ON_UNITS = CFG['second_try_on_units']   # second tries, holds and the rescue of failed flashes (secondtry.py)
@@ -1447,6 +1458,27 @@ def drop_emu_copies(work, older_than=None):
         except OSError:
             pass
     return freed
+
+
+def folder_bytes_newest(work):
+    """(bytes, newest mtime) of the files in folder `work` and its subfolders."""
+    size, newest = 0, 0.0
+    for root, _, files in os.walk(work):
+        for f in files:
+            try:
+                st = os.stat(os.path.join(root, f))
+            except OSError:
+                continue
+            size, newest = size + st.st_size, max(newest, st.st_mtime)
+    return size, newest or os.path.getmtime(work)
+
+
+def drop_emu_folder(work):
+    """Remove the emulator folder `work` whole -> bytes freed. A file still open (Windows) stays,
+    with its folder, for the next sweep."""
+    before = folder_bytes_newest(work)[0]
+    shutil.rmtree(work, ignore_errors=True)
+    return before - (folder_bytes_newest(work)[0] if os.path.isdir(work) else 0)
 
 
 # ---- sessions, jobs, approvals ------------------------------------------------------------
@@ -5291,8 +5323,9 @@ class Daemon:
                 raise Refused('power_off needs a digiemu whose tools/usbrun.py has --power-off')
             return self.digiemu_start(s, a['unit'], a.get('build'), minutes, snapshot, power_off) + replaced
         exe =os.path.join(need(ANALOG_EMU, 'analog_emu', 'the analog-emu emulators'), u['emu_exe'])
-        work =os.path.join(STATE, 'emulators', '%s-%s' % (a['unit'], s.sid[:8]))
+        work =os.path.join(EMUS, '%s-%s' % (a['unit'], s.sid[:8]))
         os.makedirs(work, exist_ok=True)
+        self.prune_emu_copies_soon()                 # room for this one's copies: idle folders go
         flash = os.path.join(work, 'flash.img')
         flashed = os.path.join(work, 'flash.json')   # which OS file the flash holds
         keep = bool(a.get('keep_flash'))
@@ -5434,7 +5467,7 @@ class Daemon:
         if not os.path.isfile(build) or not build.lower().endswith('.syx'):
             raise Refused('build is the OS .syx to boot')
         tag = '%s-%s' % (unit, s.sid[:8])
-        work = os.path.join(STATE, 'emulators', tag)
+        work = os.path.join(EMUS, tag)
         os.makedirs(work, exist_ok=True)
         # OS files flashed into it: its reboot boots one. In the evidence folder, not under STATE:
         # the Claude app's LocalAppData is virtualized, so WSL would not see them there
@@ -5572,10 +5605,10 @@ class Daemon:
             # digiemu keeps the pair (machine, +Drive) in its own home, where WSL sees it: `live`
             # is the key it is stored by, `have` is known once it has started (resumed or not),
             # and `store` here holds only what the snapshot's .json says
-            return dict(key=key, store=os.path.join(STATE, 'snapshots', key + '.digi'), live=key,
+            return dict(key=key, store=os.path.join(SNAPS, key + '.digi'), live=key,
                         have=False, digi=True)
-        store = os.path.join(STATE, 'snapshots', key + '.snap')
-        work = os.path.join(STATE, 'emulators', '%s-%s' % (info['unit'], s.sid[:8]))
+        store = os.path.join(SNAPS, key + '.snap')
+        work = os.path.join(EMUS, '%s-%s' % (info['unit'], s.sid[:8]))
         os.makedirs(work, exist_ok=True)
         live = os.path.join(work, 'setup.snap')
         if os.path.exists(live):
@@ -5590,7 +5623,7 @@ class Daemon:
     def prune_snapshots(self, keep=None):
         """Setup snapshots go when unused for SNAPSHOT_DAYS, and beyond SNAPSHOT_MAX the least
         recently used go first (about 13 MB each). A snapshot's .json is touched on every use."""
-        folder = os.path.join(STATE, 'snapshots')
+        folder = SNAPS
         if not os.path.isdir(folder):
             return
         snaps = []
@@ -5613,8 +5646,11 @@ class Daemon:
     def prune_emu_copies(self):
         """Emulator working copies (EMU_COPIES) last written over EMU_COPY_DAYS ago go: from the
         work folders of batch and gate folders in each unit's evidence folder (mostly runs that
-        did not pass, which keep theirs for a look at the emulator's state), and from session
-        emulator folders no running emulator uses. Logs, screenshots and recordings stay.
+        did not pass, which keep theirs for a look at the emulator's state); logs, screenshots and
+        recordings there stay. Session emulator folders (EMUS) no running emulator uses go whole
+        when their session's client has exited, or when last written over EMU_COPY_DAYS ago; of
+        those whose session has not been seen since the daemon started (a restart), the newest
+        emulator_keep stay. A live session's idle folder keeps all but copies over EMU_COPY_DAYS.
         -> bytes freed. One sweep at a time; another call meanwhile returns 0 at once."""
         if not self.prune_guard.acquire(blocking=False):
             return 0
@@ -5635,16 +5671,28 @@ class Daemon:
                         for w in os.listdir(bdir):
                             if os.path.isdir(os.path.join(bdir, w)):
                                 freed += drop_emu_copies(os.path.join(bdir, w), age)
-            emus = os.path.join(STATE, 'emulators')
+            emus = EMUS
             busy = {'%s-%s' % (unit, sid[:8]) for (sid, unit), e in list(self.emulators.items())
                     if e.get('proc') is not None and e['proc'].poll() is None}
-            if os.path.isdir(emus):
-                for w in os.listdir(emus):
-                    if w not in busy and os.path.isdir(os.path.join(emus, w)):
-                        freed += drop_emu_copies(os.path.join(emus, w), age)
+            known = {sid[:8]: elklock.pid_alive(sess.pid) for sid, sess in list(self.sessions.items()) if sess.pid}
+            unknown = []
+            for w in (os.listdir(emus) if os.path.isdir(emus) else []):
+                p = os.path.join(emus, w)
+                if w in busy or not os.path.isdir(p):
+                    continue
+                newest = folder_bytes_newest(p)[1]
+                alive = known.get(w.rsplit('-', 1)[-1])
+                if newest < time.time() - age or alive is False:
+                    freed += drop_emu_folder(p)
+                elif alive:
+                    freed += drop_emu_copies(p, age)
+                else:
+                    unknown.append((newest, p))
+            for _, p in sorted(unknown, reverse=True)[CFG['emulator_keep']:]:
+                freed += drop_emu_folder(p)
             if freed:
-                self.log_line({'session': 'daemon', 'daemon': 'removed emulator copies over %d days old: %.1f GB'
-                               % (EMU_COPY_DAYS, freed / 1e9)})
+                self.log_line({'session': 'daemon', 'daemon': 'removed emulator copies and folders: %.1f GB'
+                               % (freed / 1e9)})
             return freed
         except OSError:
             return 0
@@ -5654,6 +5702,14 @@ class Daemon:
     def prune_emu_copies_soon(self):
         """prune_emu_copies in a thread of its own: a sweep over the evidence folders takes a while."""
         threading.Thread(target=self.prune_emu_copies, daemon=True).start()
+
+    def prune_emu_copies_every(self, secs=EMU_SWEEP_SECS):
+        """prune_emu_copies every `secs`, from a thread of its own."""
+        def loop():
+            while True:
+                time.sleep(secs)
+                self.prune_emu_copies()
+        threading.Thread(target=loop, daemon=True).start()
 
     def emu_help(self, unit):
         """This unit's analog-emu --help text ('' without one), read once per binary."""
@@ -9653,7 +9709,7 @@ class Daemon:
         key = self.snapshot_key(info, v['build'])
         digi = UNITS[unit].get('emulator') == 'digiemu'
         # digiemu stores the pair (machine, +Drive) in its own home by key: here only its .json
-        v['store'] = store = os.path.join(STATE, 'snapshots', key + ('.digi' if digi else '.snap'))
+        v['store'] = store = os.path.join(SNAPS, key + ('.digi' if digi else '.snap'))
         if digi:
             v['digi_key'] = key
         if (digi or os.path.isfile(store)) and os.path.isfile(store + '.json'):
@@ -9784,7 +9840,7 @@ class Daemon:
         st = v.get('start') or v['home']
         v['start_chain'] = v.get('start_chain') or start_chain(unit, st)
         key = self.start_key(unit, v['build'], v['start_chain'])
-        v['start_store'] = store = os.path.join(STATE, 'snapshots', 'start-%s-%s.snap' % (st, key[:32]))
+        v['start_store'] = store = os.path.join(SNAPS, 'start-%s-%s.snap' % (st, key[:32]))
         if os.path.isfile(store) and os.path.isfile(store + '.json'):
             os.utime(store + '.json')
             return None
@@ -10454,6 +10510,7 @@ def main():
                 'approvals_kept': len(D.open_goes())})
     threading.Thread(target=idle_watch, daemon=True).start()
     D.prune_emu_copies_soon()
+    D.prune_emu_copies_every()
     if CFG['keep_awake']:
         threading.Thread(target=awake_watch, daemon=True).start()
     try:

@@ -14,6 +14,14 @@ person = "the person at this PC"
 # How many emulators batches (the batch tool) may run at once on this PC, across sessions.
 # batch_max_emulators = 8
 
+# The bulky folders, for a drive with room: each session's emulator folder (a card copy of ~1 GB, its
+# flash) and the setup snapshots. Default: emulators and snapshots in the data folder (ELKBENCH_DIR).
+# A session's emulator folder goes once its emulator stops and its client has exited; of those whose
+# session the daemon has not seen since it started, the newest emulator_keep (default 4) stay.
+# emulators_dir = 'D:\elkbench\emulators'
+# snapshots_dir = 'D:\elkbench\snapshots'
+# emulator_keep = 4
+
 # Where evidence goes when a unit sets no `evidence` of its own: <root>\<unit>\runs.
 # Default: Documents\elkbench.
 # evidence_root = 'C:\Users\me\Documents\elkbench'

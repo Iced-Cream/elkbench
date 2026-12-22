@@ -3146,6 +3146,36 @@ class InProcess(unittest.TestCase):
         for p in stay + [busy]:
             self.assertTrue(os.path.exists(p), p)
 
+    def test_idle_emulator_folders_go(self):
+        emus, now = daemon.EMUS, time.time()
+
+        def folder(name, age_s, *files):
+            d = os.path.join(emus, name)
+            os.makedirs(d, exist_ok=True)
+            for f in files:
+                with open(os.path.join(d, f), 'wb') as fh:
+                    fh.write(b'x' * 10)
+                os.utime(os.path.join(d, f), (now - age_s,) * 2)
+            return d
+        ended = daemon.Session('e' * 36, 99999999, '')            # its client has exited
+        alive = daemon.Session('f' * 36, os.getpid(), '')
+        self.d.sessions.update({ended.sid: ended, alive.sid: alive})
+        gone = folder('rytm-' + 'e' * 8, 60, 'card.img', 'card.img.bak', 'emulator.log')
+        live = folder('a4-' + 'f' * 8, 60, 'card.img', 'flash.img', 'emulator.log')
+        # sessions not seen since the daemon started: the newest emulator_keep stay
+        unseen = [folder('rytm-%08d' % i, 60 * (i + 2), 'card.img') for i in range(daemon.CFG['emulator_keep'] + 2)]
+        try:
+            self.assertEqual(self.d.prune_emu_copies(), 50)
+        finally:
+            for sid in (ended.sid, alive.sid):
+                self.d.sessions.pop(sid, None)
+        self.assertFalse(os.path.exists(gone))
+        self.assertTrue(os.path.isfile(os.path.join(live, 'flash.img')))    # it may restart from its flash
+        self.assertTrue(all(os.path.isdir(d) for d in unseen[:daemon.CFG['emulator_keep']]))
+        self.assertFalse(any(os.path.exists(d) for d in unseen[daemon.CFG['emulator_keep']:]))
+        for d in [live] + unseen:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_a_saved_start_leaves_no_emulator_copies(self):
         folder = tempfile.mkdtemp(dir=TMP)
         saved = self.d.batch_emulator, self.d.start_steps, self.d.start_key, self.d.end_emulator
