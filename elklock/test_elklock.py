@@ -264,6 +264,120 @@ class Lock(unittest.TestCase):
         self.assertFalse(elklock.pid_alive(p.pid))
 
 
+class HoldAndRestore(unittest.TestCase):
+    """A hold after a stopped run (idle exempt until its end) and the restore lock. Scratch lock folder;
+    `restore_lock = true` comes from a config of the test's own."""
+
+    def setUp(self):
+        self.assertEqual(elklock.DIR, TMP)                 # never the real lock folder
+        self.cfg = os.path.join(TMP, 'restore.toml')
+        with open(self.cfg, 'w', encoding='utf-8') as fh:
+            fh.write('restore_lock = true\n')
+        self.was, elklock.RESTORE_LOCK = getattr(elklock, 'RESTORE_LOCK', None), True
+
+    def tearDown(self):
+        for s in ('test-a', 'test-b'):
+            self.go(s, 'release', '--all', '--no-snapshot')
+        self.assertTrue(free('a4'))
+        for x in ('.restore.json', '.restores.jsonl', '.handoff.json'):
+            if os.path.exists(elklock.path('a4', x)):
+                os.remove(elklock.path('a4', x))
+        elklock.RESTORE_LOCK = self.was
+
+    def go(self, session, *args, cfg=True, wait=True):
+        env = dict(ENV, CLAUDE_CODE_SESSION_ID=session, **({'ELKBENCH_CONFIG': self.cfg} if cfg else {}))
+        kw = dict(env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if not wait:
+            return subprocess.Popen([sys.executable, ELKLOCK, *args], **kw)
+        return subprocess.run([sys.executable, ELKLOCK, *args], timeout=60, **kw)
+
+    def hold(self, seconds, idle='2s', **more):
+        self.assertEqual(self.go('test-a', 'claim', 'a4', '--for', 'hold test', '--idle', idle).returncode, 0)
+        t = time.time()
+        elklock.update_info('a4', lambda i: i.update(hold={'since': t, 'until': t + seconds}, **more))
+        return t
+
+    def test_a_hold_outlasts_idle_and_runs_out(self):
+        t = self.hold(6, end_note='run r-1 stopped; OS: X')
+        time.sleep(4)
+        self.assertIsNotNone(elklock.holder('a4'))         # twice the idle time: still held
+        self.assertIn('ON HOLD until', elklock.describe('a4', elklock.holder('a4')))
+        self.assertTrue(free('a4', 6))                     # its end: idle counts again
+        self.assertLess(time.time() - t, 10)
+        h = elklock.read_json(elklock.path('a4', '.handoff.json'))
+        self.assertEqual(h['ended'], 'idle')
+        self.assertIn('run r-1 stopped; OS: X', h['note'])
+
+    def test_a_hold_never_moves_the_max_time(self):
+        self.hold(60, idle='1m', expires=time.time() + 2)
+        self.assertTrue(free('a4', 6))
+        self.assertEqual(elklock.read_json(elklock.path('a4', '.handoff.json'))['ended'], 'max time reached')
+
+    def test_only_a_claim_that_waits_ends_a_hold(self):
+        self.hold(60)
+        self.assertEqual(self.go('test-b', 'claim', 'a4', '--for', 'no wait').returncode, 3)
+        self.assertEqual(elklock.waiting('a4'), [])
+        p = self.go('test-b', 'claim', 'a4', '--for', 'queued', '--wait', '--timeout', '20s', wait=False)
+        try:
+            end = time.time() + 10
+            while not elklock.waiting('a4') and time.time() < end:
+                time.sleep(0.1)
+            t = elklock.waiting('a4')[0]
+            info = elklock.holder('a4')
+            self.assertTrue(elklock.on_hold('a4', info))   # elkbench has QUEUE_GRACE to release it properly
+            t['since'] -= elklock.QUEUE_GRACE + 1          # without elkbench, the holder lets go after that
+            elklock.write_json(t.pop('_path'), t)
+            self.assertFalse(elklock.on_hold('a4', info))
+            self.assertEqual(p.wait(timeout=20), 0)        # the queued claim got it
+        finally:
+            p.kill()
+            p.communicate()
+        self.assertTrue(elklock.mine(elklock.holder('a4'), session='test-b'))
+
+    def lock(self, **more):
+        elklock.set_restore_lock('a4', dict({'since': time.time(), 'os': 'build X', 'session': 'test-a',
+                                             'nonce': 'n1'}, **more))
+
+    def test_only_the_session_that_left_it_claims(self):
+        self.lock()
+        for args in (('a4',), ('a4', '--wait'), ('rytm', 'a4'), ('a4', '--manual', 'someone')):
+            r = self.go('test-b', 'claim', *args, '--for', 'x')
+            self.assertEqual(r.returncode, 3, r.stdout)
+            self.assertIn('NOT ON REST OS', r.stdout)
+            self.assertIn('Who can clear this: the person', r.stdout)
+        self.assertIsNone(elklock.holder('rytm'))          # all or nothing
+        self.assertEqual(elklock.tickets('a4'), [])
+        r = self.go('test-a', 'claim', 'a4', '--for', 'restore')
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn('for the restore only', r.stdout)
+        # while its owner holds it, others queue as for any claim
+        self.assertIn('BUSY', self.go('test-b', 'claim', 'a4', '--for', 'x').stdout)
+        self.assertIn('NOT ON REST OS', self.go('test-b', 'status').stdout)
+
+    def test_the_way_out_by_the_person(self):
+        self.lock(stalled=True)
+        self.assertNotEqual(self.go('test-b', 'unreserve', 'a4', '--by', 'x').returncode, 0)
+        self.assertNotEqual(self.go('test-b', 'unreserve', 'a4', '--yes').returncode, 0)
+        self.assertIsNotNone(elklock.restore_lock('a4'))
+        r = subprocess.run([sys.executable, ELKLOCK, 'hook'], env=ENV, capture_output=True, text=True, timeout=30,
+                           input=json.dumps({'tool_name': 'Bash', 'session_id': 'test-a', 'tool_input': {
+                               'command': 'python elklock.py unreserve a4 --by x --yes'}}))
+        self.assertIn('Only the person clears a restore lock', r.stdout)
+        self.assertEqual(self.go('test-b', 'unreserve', 'a4', '--by', 'the person', '--yes').returncode, 0)
+        self.assertEqual(self.go('test-b', 'claim', 'a4', '--for', 'x').returncode, 0)
+
+    def test_a_claim_that_ends_by_itself_says_so(self):
+        self.assertEqual(self.go('test-a', 'claim', 'a4', '--for', 'x', '--idle', '1s').returncode, 0)
+        self.lock()
+        self.assertTrue(free('a4', 6))
+        self.assertIn('NOT ON REST OS', elklock.read_json(elklock.path('a4', '.handoff.json'))['note'])
+        self.assertEqual(self.go('test-b', 'claim', 'a4', '--for', 'x').returncode, 3)
+
+    def test_off_by_default(self):
+        self.lock()
+        self.assertEqual(self.go('test-b', 'claim', 'a4', '--for', 'x', cfg=False).returncode, 0)
+
+
 class HandoffOs(unittest.TestCase):
     """The `os` line a handoff note (release, or a claim that ended by itself) records from the
     unit info read. 2026-11-26 run VA1: a lapsed claim's note gave the Rytm 'OS: 1.56' (the A4's
