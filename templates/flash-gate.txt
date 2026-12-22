@@ -4,8 +4,8 @@
 #
 # The gate (docs/testing-practices.md, section 1): the emulator flashes this file over what the unit
 # will have on it at that point (run_plan target emulator build = THAT OS), and the transition passes
-# when the upgrade completes: erase, write, reboot, the new OS answering. A stalled flash ends the run,
-# with no recovery flash.
+# when the upgrade completes: erase, write, reboot, the new OS answering. What a
+# flash that fails leads to is in section 3 there: nothing is flashed again unless it provably sent nothing.
 #
 # A pre-check in an emulator by hand (not the gate): a stock OS takes an upgrade only with its OS
 # UPGRADE page open. On the Rytm MKII: GLOBAL, DOWN x10, YES, DOWN x2, YES, then send the .syx.

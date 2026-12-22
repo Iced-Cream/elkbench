@@ -4,8 +4,8 @@
 #
 # The gate (docs/testing-practices.md, section 1): the emulator flashes this file over what the unit
 # will have on it at that point (run_plan target emulator build = THAT OS), and the transition passes
-# when the upgrade completes: erase, write, reboot, the new OS answering. A stalled flash ends the run,
-# with no recovery flash. An A4 flash answers again after about 15-20 s; the boot screen ends a few seconds later.
+# when the upgrade completes: erase, write, reboot, the new OS answering. What a
+# flash that fails leads to is in section 3 there: nothing is flashed again unless it provably sent nothing. An A4 flash answers again after about 15-20 s; the boot screen ends a few seconds later.
 format = 1
 name = flash BUILD over PREVIOUS
 unit = a4

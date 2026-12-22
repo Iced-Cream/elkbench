@@ -4,7 +4,7 @@
 #
 # The new project comes from CREATE NEW (the LOAD PROJECT list's last row), which starts from nothing.
 # SAVE PROJECT AS puts it into 121 and makes the saved copy active; loading 121 then proves it is
-# active, and its home screen proves it is new. The active project comes from 121 afterwards, so a
+# active, and its home screen proves it is the new project, kit 1 named `~T K1` (the marker). The active project comes from 121 afterwards, so a
 # later run's LOAD asks only PROCEED, and the start check needs no active-project marker.
 #
 # The test slot must be empty when this plan starts. With `clear_at_release` covering it in
@@ -21,7 +21,7 @@ name = setup test project in 121
 unit = rytm
 refs = refs/setup-test-project        # this plan's own references: never share them with another plan
 out = runs
-note = ~T SETUP (slot 121, CREATE NEW) active, unsaved changes none
+note = ~T SETUP (slot 121, CREATE NEW, kit 1 ~T K1) active, unsaved changes none
 
 [start]
 # Boot prompts away, then MANAGE PROJECTS from its top, cursor on 121. Known navigation: the menu is
@@ -120,6 +120,56 @@ wait 0.1
 expect-screen new-home 3 settle
 shot new-home.png
 
+[setup: kit 1 named ~T K1]
+say proves setup: the working project carries the test marker, kit 1 named ~T, before it is saved into 121
+# The marker of the example write policy: a project whose stored kit 1 is named `~T ...` is a test project.
+# The policy asks for it before any kit or sound dump and before save-kit, and so do the steps of a handover
+# and a cleanup section: without it a handover can only read. Named here, in the new project just proven
+# on screen, the name is part of what SAVE PROJECT AS stores, so it survives every later load of 121.
+# KIT menu = FUNC+PLAYMODE; it keeps its last cursor, so UP x10 to its top, DOWN x2 = SAVE KIT, YES =
+# the slot list on 01, YES = the name editor on 'KIT 1', the cursor on the first character. UP/DOWN step
+# the character (... 0-9 ~ space A-Z ...), RIGHT moves on: K->~ DOWN x12, I->T UP x11, T->space
+# DOWN x20, space->K UP x11, the 1 stays.
+keys FUNC(PLAYMODE)
+wait 1
+keys UP,UP,UP,UP,UP,UP,UP,UP,UP,UP
+wait 0.3
+keys DOWN,DOWN
+wait 0.5
+tap YES
+wait 1.5
+tap YES
+wait 1.5
+keys DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN
+wait 0.3
+tap RIGHT
+wait 0.3
+keys UP,UP,UP,UP,UP,UP,UP,UP,UP,UP,UP
+wait 0.3
+tap RIGHT
+wait 0.3
+keys DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN,DOWN
+wait 0.3
+tap RIGHT
+wait 0.3
+keys UP,UP,UP,UP,UP,UP,UP,UP,UP,UP,UP
+wait 0.5
+shot kit-name.png
+# the editor reads ~T K1 before the save
+expect-screen kit-name-editor 2
+tap YES
+wait 2
+wait 0.1
+tap NO
+wait 0.6
+tap NO
+wait 0.6
+wait 0.1
+# home, the title row now K001:~T K1
+expect-screen named-home 5 settle
+shot named-home.png
+
+
 [setup: SAVE PROJECT AS 121]
 say proves setup: the new project saved into 121 (proven active in the next section)
 # GLOBAL > PROJECT > SAVE PROJECT AS (second row) > slot 121 (end of the list by page downs, then up 7)
@@ -138,7 +188,7 @@ expect-screen sv-no-1 3 settle
 tap NO
 wait 0.6
 wait 0.1
-expect-screen new-home 3 settle
+expect-screen named-home 3 settle
 shot saved.png
 
 [setup: 121 is the active project]
@@ -196,6 +246,6 @@ expect-screen ld-no-3 3 settle
 tap NO
 wait 0.6
 wait 0.1
-expect-screen new-home 3 settle
+expect-screen named-home 3 settle
 shot loaded.png
 
