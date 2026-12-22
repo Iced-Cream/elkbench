@@ -3147,7 +3147,9 @@ class InProcess(unittest.TestCase):
             self.assertTrue(os.path.exists(p), p)
 
     def test_idle_emulator_folders_go(self):
-        emus, now = daemon.EMUS, time.time()
+        emus, now = tempfile.mkdtemp(dir=TMP), time.time()        # no other test's emulator folders
+        self.addCleanup(setattr, daemon, 'EMUS', daemon.EMUS)
+        daemon.EMUS = emus
 
         def folder(name, age_s, *files):
             d = os.path.join(emus, name)
@@ -3173,8 +3175,6 @@ class InProcess(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(live, 'flash.img')))    # it may restart from its flash
         self.assertTrue(all(os.path.isdir(d) for d in unseen[:daemon.CFG['emulator_keep']]))
         self.assertFalse(any(os.path.exists(d) for d in unseen[daemon.CFG['emulator_keep']:]))
-        for d in [live] + unseen:
-            shutil.rmtree(d, ignore_errors=True)
 
     def test_a_saved_start_leaves_no_emulator_copies(self):
         folder = tempfile.mkdtemp(dir=TMP)
