@@ -239,6 +239,22 @@ class Daemon(Plan):
         self.assertEqual(job.cleanup[0]['result'], 'failed')
         self.assertIn('may be left as it was: the file', said)
 
+    def test_what_went_before(self):
+        def told(*summs, rc=1, more=''):
+            out = ''
+            for n, x in enumerate(summs):
+                d = os.path.join(tb.TMP, 'went-%d-%d' % (time.time_ns(), n))
+                daemon.write_json(os.path.join(d, 'summary.json'), x)
+                out += 'p on the emulator: FAIL (1 steps, 1 s) - %s\n' % d
+            return self.d.went_before(rc, out + more)
+        ok, skip = {'steps': [{'step': 'a', 'result': 'ok'}]}, {'steps': [{'step': 'a', 'result': 'skip'}]}
+        self.assertTrue(told(ok, skip)['sent'])          # a part with no such section does not say so itself
+        self.assertFalse(told(skip)['sent'])
+        self.assertFalse(told(dict(ok, sent=False))['sent'])
+        self.assertTrue(told(skip, more='ok mods-remove x\n')['sent'])
+        self.assertEqual(told(dict(ok, stop={'type': 'flash', 'actor': 'owner'}))['type'], 'flash')
+        self.assertFalse(told(ok, rc=0)['failed'])
+
     def test_the_claim_check_on_a_unit(self):
         _, _, _, envs, _ = self.stage(self.MODS[:2], [(0, '')], target='hardware')
         cmd, env, _ = envs[0]
@@ -316,6 +332,7 @@ for cls, base in ((Handover, th.Run), (Hands, th.Hands)):      # their helpers, 
     for name in dir(base):
         if name.startswith('test'):
             setattr(cls, name, None)
+del base, cls
 
 
 @needs_sections

@@ -6326,7 +6326,9 @@ class Daemon:
         dirs = [m.group(1).strip() for m in (re.search(r' - (.+)$', l) for l in out.splitlines()
                                              if handover.VERDICT.search(l)) if m]
         summs = [read_json(os.path.join(d, 'summary.json'), {}) for d in dirs]
-        before = {'failed': bool(rc), 'sent': any(x.get('sent') for x in summs) or
+        # a part without such sections does not say whether it sent anything: then it did, if it ran a step
+        ran = lambda x: any(st.get('result') in ('ok', 'FAIL') for st in x.get('steps') or [])
+        before = {'failed': bool(rc), 'sent': any(x.get('sent', ran(x)) for x in summs) or
                   bool(re.search(r'^(ok|fail) (mods-|telos )', out, re.M))}
         if rc:
             stop = next((x['stop'] for x in reversed(summs) if x.get('stop')), None)
