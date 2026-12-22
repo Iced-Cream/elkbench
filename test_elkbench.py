@@ -825,7 +825,8 @@ class OverMcp(unittest.TestCase):
             self.assertEqual(init['result']['serverInfo']['name'], 'elkbench')
             names = [t['name'] for t in L.rpc('tools/list')['result']['tools']]
             self.assertIn('approve_plan', names)
-            self.assertEqual(len(names), 24)
+            self.assertEqual(len(names), 26)
+            self.assertTrue({'cancel', 'clear_slots'} <= set(names), names)
             self.assertIn('stall_cycle', names)
             text, err = L.call('status')
             self.assertTrue(text.startswith('ok: 0 claim'), text)
