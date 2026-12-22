@@ -187,6 +187,10 @@ slot saved before a set-changing TELOS restart and not saved again before a proj
   pass, on the same claim, with the test slots emptied first. Work out why it failed before using it. Both
   results are reported, the first failure with its type; a pass on the second try never replaces it.
   Without that line in the go, each item runs once. Failed flashes have their own rule (section 3).
+- **Say whether a cleanup was shown after a failure.** An emulator pass shows a plan's cleanup only after a
+  pass. `run_plan` with `fail_on_purpose: "NAME"` (emulator only) counts one section as failed, and the go then
+  says whether the cleanup ran clean. It is information for the owner, not a condition, and such a run is
+  never an emulator pass.
 - **Say what each check proves.** For every new feature, the go says whether its steps prove
   only that a setting is made and kept, or that the feature works (its effect measured: a data
   read, a value moving on screen, a recording, or the ear where the feature makes sound), and
@@ -255,6 +259,14 @@ after one second try.
   - The best result is PASS AFTER RECOVERY, reported with its cause and every step sent, and never as a
     pass. A failed check of what the plan tests stays FAIL.
   - The same recovery in two runs of one build is a finding about the build. Report it as one.
+- **A check that stands alone doesn't stop the run** (`[independent NAME]` in a plan with `format = 2`, with
+  `plan_sections_on_units` on). If it fails, elkbench records it, lets go of every key and goes on with the
+  next section; the plan still ends in FAIL. It goes on only if the unit answers, nothing needs the owner's
+  hands, the CPU is under 98 % after a missed key and the next section's first screen check matches.
+  - Mark a check independent only when nothing later relies on it. elkbench goes by the plan's word there,
+    and flags the section's keys for you to look at.
+  - Its keys leave the screen the next section starts from, also when it fails halfway. If they may not,
+    the next section's first check stops the run.
 - **The owner's hands stay the owner's**: a power cycle, the start-up menu, and anything the go doesn't
   list. Hold the unit and ask (section 4).
 - **After a flash that failed, read the OS before judging it.** A unit can answer with its old OS
