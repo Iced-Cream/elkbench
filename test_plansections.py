@@ -295,6 +295,91 @@ class Daemon(Plan):
 
 
 @needs_sections
+class OnPurpose(th.Run):
+    RAN = {'section': 'always record off', 'result': 'ran', 'why': '', 'cleans': 'RECORD'}
+
+    def setUp(self):
+        super().setUp()
+        self.plan = Plan.write(self)
+        self.info = self.d.plan_info(self.plan)
+        self.stub_start()
+        self.emu()
+        self.addCleanup(lambda: os.path.exists(self.d.cleanup_runs()) and os.remove(self.d.cleanup_runs()))
+
+    def forced(self, summ=None, **a):
+        self.d.t_run_plan(self.s, dict({'plan': self.plan, 'target': 'emulator', 'fail_on_purpose': 'look'}, **a))
+        job = self.started[-1][0]
+        if summ is not None:
+            d = self.folder(dict({'pass': False, 'on_purpose': 'look', 'cleanup': [self.RAN],
+                                  'steps': [{'step': 'look', 'result': 'FAIL'}]}, **summ))
+            self.done(job, 1, 'sections on the emulator: FAIL (2 steps, 1 s) - %s\n' % d)
+        return job
+
+    def go(self):
+        return '\n'.join(self.d.section_lines(self.info, None, False))
+
+    def test_the_go_says_what_it_showed(self):
+        self.assertIn('After a failure: NOT SHOWN IN THE EMULATOR', self.go())
+        job = self.forced({})
+        self.assertEqual(job.env()['ANALOGRUN_FAIL_ON_PURPOSE'], 'look')
+        self.assertEqual(job.state, 'fail')
+        self.assertIsNone(self.d.plan_pass(self.info))
+        self.assertIn('After a failure: shown in the emulator ([look] failed on purpose, ' + job.id, self.go())
+        self.assertIn('shown, and the go says so', '\n'.join(job.lines))
+
+    def test_only_a_clean_cleanup_counts(self):
+        for summ in ({'cleanup': []}, {'cleanup': [dict(self.RAN, result='skipped', why='x')]},
+                     {'cleanup': [dict(self.RAN, result='failed', why='x')]},
+                     {'steps': [{'step': 'look', 'result': 'FAIL'}, {'step': 'b', 'result': 'FAIL'}]}):
+            self.forced({})
+            self.assertIn('NOT SHOWN: ', '\n'.join(self.forced(summ).lines))
+            self.assertIn('NOT SHOWN IN THE EMULATOR', self.go(), summ)     # an earlier clean run counts no more
+        self.forced({})
+        self.assertIn('NOT SHOWN: the run did not get', '\n'.join(self.forced({'on_purpose': None}).lines))
+        self.assertIn('shown in the emulator', self.go())     # that run says nothing about the cleanup
+
+    def test_halfway_is_not_clean(self):
+        job = self.forced()
+        job.cleanup = [dict(self.RAN, result='failed', why='stopped halfway')]
+        d = self.folder({'pass': False, 'on_purpose': 'look', 'cleanup': [self.RAN], 'steps': []})
+        self.done(job, 1, 'sections on the emulator: FAIL (2 steps, 1 s) - %s\n' % d)
+        self.assertIn('NOT SHOWN IN THE EMULATOR', self.go())
+
+    def test_no_pass_even_from_a_runner_that_ignored_it(self):
+        kept = []
+        self.d.record_pass = lambda key, rec: kept.append(key)
+        for name, n in (('look', 0), (None, 1)):         # the same run without it is recorded
+            job = self.forced(fail_on_purpose=name)
+            d = self.folder({'pass': True, 'steps': [{'step': 'look', 'result': 'ok'}]})
+            self.done(job, 0, 'sections on the emulator: PASS (2 steps, 1 s) - %s\n' % d)
+            self.assertEqual(len(kept), n, job.lines)
+
+    def test_refused(self):
+        def no(why, **a):
+            with self.assertRaisesRegex(Refused, why):
+                self.forced(**a)
+        no('emulator runs', target='hardware')
+        no('not together with handover', handover=True)
+        no('not together with start', start='dirty')
+        no('not together with record_refs', record_refs=True)
+        for name in ('other', 'always record off', 'recover popup'):
+            no('own sections that run in the emulator: .start., .look.', fail_on_purpose=name)
+        no('no always section', plan=Plan.write(self, '', ''))
+        swap(self, sys.modules['testplan'], 'FAIL_ON_PURPOSE', None)
+        no('cannot fail a section on purpose')
+
+    def test_the_section_in_parts(self):
+        steps = [('up', ['expect-screen home 1', 'mods-put "~T A" "a.elemod"', 'expect-screen home 1']),
+                 ('end', ['tap UP', 'power-cycle']), ('always x', ['tap NO'])]
+        info, a = {'name': 'p', 'steps': steps, 'setup': 0}, {'target': 'emulator'}
+        self.assertRegex(self.d.fail_on_purpose(info, 'up', a), '^up, after mods-put')
+        with self.assertRaisesRegex(Refused, 'ends with a step elkbench runs itself'):
+            self.d.fail_on_purpose(info, 'end', a)
+        with self.assertRaisesRegex(Refused, 'kept as a snapshot'):
+            self.d.fail_on_purpose(dict(info, setup=1), 'up', a)
+
+
+@needs_sections
 class Handover(th.Run):
     def setUp(self):
         super().setUp()
@@ -369,7 +454,7 @@ class Hands(th.Hands):
         self.assertIn('tap NO (from [recover popup])', daemon.handover.story([summ]))
 
 
-for cls, base in ((Handover, th.Run), (Hands, th.Hands)):      # their helpers, not their tests again
+for cls, base in ((OnPurpose, th.Run), (Handover, th.Run), (Hands, th.Hands)):      # their helpers, not their tests again
     for name in dir(base):
         if name.startswith('test'):
             setattr(cls, name, None)

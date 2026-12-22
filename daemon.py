@@ -1771,6 +1771,7 @@ class Job:
         self.failure_ctx = None
         self.failure = None               # a failed run's type (failtypes.FailureType as a dict)
         self.cleanup = []                 # cleanups elkbench itself saw fail (always sections with mods steps)
+        self.fail_at = None               # the section an emulator run fails on purpose (run_plan fail_on_purpose)
         self.handovers = None             # {'verdict', 'story', 'handovers', 'repeated_reads'} of a run that had any
         self.failure_line = None          # ... as the one line its result shows
         self.nonce = None                 # the claim it runs under (hardware)
@@ -1790,6 +1791,8 @@ class Job:
         if self.target == 'hardware' and plansections.used((self.plan_info or {}).get('steps') or []):
             env[plansections.CLAIM_ENV] = json.dumps([sys.executable, ELKLOCK, 'run', self.unit, '--', sys.executable,
                                                       '-c', 'pass'])    # exit 0: the claim is held
+        if self.fail_at and self.target == 'emulator':
+            env['ANALOGRUN_FAIL_ON_PURPOSE'] = self.fail_at
         return env
 
     def paused(self):
@@ -6076,7 +6079,52 @@ class Daemon:
             e = runs.get('%s|%s' % (info['key'], name))
             return e and '%s, %s%s' % (e['run'], stamp(e['time']), '' if not ep or e.get('os') == ep.get('os')
                                        else ' (on another build than the plan\'s pass)')
-        return plansections.go_lines(info['steps'], handed_over, ran)
+        on = lambda e: '' if not ep or e.get('os') == ep.get('os') else ', on another build than the plan\'s pass'
+        e = read_json(self.cleanup_runs(), {}).get(info['key']) if plansections.of(info['steps'], 'always') else None
+        return plansections.go_lines(info['steps'], handed_over, ran, e and '[%s] failed on purpose, %s, %s%s' % (
+            e['section'], e['run'], stamp(e['time']), on(e)))
+
+    def cleanup_runs(self):
+        return os.path.join(STATE, 'cleanup-runs.json')
+
+    def fail_on_purpose(self, info, name, a):
+        """The section, as the runner of its last part knows it, that an emulator run fails on purpose to show
+        the cleanup after a failure."""
+        if self.target(a.get('target')) != 'emulator':
+            raise Refused('fail_on_purpose is for emulator runs: a unit run never fails on purpose')
+        for k in ('start', 'handover', 'record_refs'):
+            if a.get(k):
+                raise Refused('fail_on_purpose shows the cleanup after a failure: not together with %s' % k)
+        if not plansections.of(info['steps'], 'always'):
+            raise Refused('%s has no always section: there is no cleanup to show' % info['name'])
+        if not getattr(sys.modules.get('testplan'), 'FAIL_ON_PURPOSE', None):
+            raise Refused('this analoghealth cannot fail a section on purpose: it would run the plan as usual')
+        at = next((i for i, (n, _) in enumerate(info['steps']) if n == name), None)
+        if at is None or plansections.kind(name) or plancheck.on_fail(name) or name.endswith('(hardware)'):
+            raise Refused('fail_on_purpose names one of the plan\'s own sections that run in the emulator: %s' % ', '.join(
+                '[%s]' % n for n, _ in plansections.before_cleanup(info['steps'])
+                if not plansections.kind(n) and not plancheck.on_fail(n) and not n.endswith('(hardware)')))
+        if at < (info['setup'] or 0):
+            raise Refused('[%s] is in the setup kept as a snapshot: no cleanup runs after a failure there' % name)
+        lines = [l for l in info['steps'][at][1] if l.split('#')[0].strip()]
+        if lines and is_stage_step(lines[-1]):
+            raise Refused('[%s] ends with a step elkbench runs itself (%s): name a section that ends with a step of the '
+                          'runner, such as a screen check' % (name, lines[-1].strip()))
+        return stage_parts([info['steps'][at]])[-1][-1][0]
+
+    def note_cleanup(self, job, info, summs, halfway, booted):
+        """What a run that failed on purpose showed: kept for the go when clean; a cleanup that was not takes back
+        what an earlier run showed. -> the line of its result."""
+        clean, why = plansections.shown_clean(info['steps'], summs, halfway)
+        with self.lock:
+            runs = read_json(self.cleanup_runs(), {})
+            if clean:
+                runs[info['key']] = {'run': job.id, 'time': time.time(), 'section': job.fail_section, 'os': booted}
+            elif clean is False:
+                runs.pop(info['key'], None)
+            write_json(self.cleanup_runs(), runs)
+        return 'failed on purpose at [%s], so no emulator pass; cleanup after a failure: %s' % (
+            job.fail_section, 'shown, and the go says so' if clean else 'NOT SHOWN: ' + why)
 
     def note_recover(self, job, name):
         """A recover section whose every step went through in an emulator handover: the go says so."""
@@ -7548,6 +7596,9 @@ class Daemon:
         unit = info['unit']
         job = Job(s, 'plan', unit, tgt, 'plan ' + info['name'])
         job.plan_info = info
+        if a.get('fail_on_purpose'):
+            job.fail_section = a['fail_on_purpose'].strip().strip('[]')
+            job.fail_at = self.fail_on_purpose(info, job.fail_section, a)
         cycles = info['power_cycles']
         # in parts, elkbench's own steps between (runtime-start / runtime-wait too: the runner knows none of them)
         staged = bool(cycles or info['replugs'] or info['usb_audio'] or info['mods_steps'] or info.get('runtime')
@@ -7734,7 +7785,7 @@ class Daemon:
                 stages = list(cmd) if cmd and (isinstance(cmd[0], (list, tuple)) or callable(cmd[0])) else [cmd]
                 cmd = stages + [self.cpu_gate_stage(s, unit, info, timing, job)]
         record = not info['emulator'] or info['settings'].get('record-refs', 'no') != 'yes'
-        record = record and not a.get('record_refs')
+        record = record and not a.get('record_refs') and not job.fail_at
         tainted = [h['what'] for h in before if h['taints']] if tgt == 'emulator' else []
         # a failure is typed from the job log and, for a plan's flash, the flasher log in its run folder
         job.failure_ctx = {'kind': None, 'flash_log': None,
@@ -7860,6 +7911,8 @@ class Daemon:
                         info['flash_sha'] or info['os_sha'] or (left[2] if len(left) > 2 else None))
                 except Exception as e:            # noqa: BLE001 - the run's own records below matter more
                     job.lines.append('not compared with earlier recoveries: %s: %s' % (type(e).__name__, e))
+            if job.fail_at and not job.cancelled:
+                job.lines.append(self.note_cleanup(job, info, summs, halfway, booted))
             if after:
                 job.lines.insert(1, after['line'])
             runs_it = bool(after and (after.get('read') or {}).get('proven'))
@@ -10215,6 +10268,10 @@ TOOLS = [
                                                    'a run, for the handover tool, instead of ending. On hardware only '
                                                    'under a go with the handover line (then the default). Such a run '
                                                    'ends as PASS AFTER RECOVERY at best, which records no pass'},
+       fail_on_purpose={'type': 'string', 'description': 'emulator only: the name of one of the plan\'s own sections, '
+                                                          'which then counts as failed after its steps passed, so that '
+                                                          'the run shows the always sections after a failure. The run '
+                                                          'is a FAIL and no emulator pass; the go says what it showed'},
        start={'type': 'string', 'description': 'emulator only: record this run as the plan\'s run from built-in '
                                                'start START (or fresh), for a plan whose start runs a gate batch '
                                                'cannot run (power-cycle or mods steps). With build, a fresh emulator '

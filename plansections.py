@@ -248,9 +248,9 @@ def check(steps, unit, here=None):
     return errors, flags
 
 
-def go_lines(steps, handed_over=False, ran=lambda name: None):
+def go_lines(steps, handed_over=False, ran=lambda name: None, shown=None):
     """What a go says of a plan's optional sections. ran(name): the emulator run that sent a recover
-    section, or None."""
+    section, or None; shown: the one that showed the cleanup after a failure made on purpose, or None."""
     out = []
     names = ['[%s]' % n for n, _ in of(steps, 'independent')]
     if names:
@@ -260,14 +260,35 @@ def go_lines(steps, handed_over=False, ran=lambda name: None):
         does = [l for l in body(ls) if words(l)[0].lower() not in READS]
         out.append('  ALWAYS [%s], at the end of the run, after a failure too: %s. Cleans: %s. Only with a test project read '
                    'as active, on its first screen, under 98 %% CPU, with the claim held; not after a failed flash or a '
-                   'cancel. Skipped or failed, it is reported and the run is no pass' % (
-                       n, '; '.join(does) or 'sends nothing', cleans(ls)))
+                   'cancel. Skipped or failed, it is reported and the run is no pass. After a failure: %s' % (
+                       n, '; '.join(does) or 'sends nothing', cleans(ls),
+                       'shown in the emulator (%s)' % shown if shown else 'NOT SHOWN IN THE EMULATOR (its pass shows it after '
+                       'a pass only)'))
     for n, ls in of(steps, 'recover'):
         run = ran(n)
         out.append('  RECOVER [%s], only if the session sends it by name in a handover%s: %s. %s' % (
             n, '' if handed_over else ' (this go allows none, so it is not used)', '; '.join(parts(ls)),
             'Ran in the emulator: %s' % run if run else 'NEVER RUN IN THE EMULATOR'))
     return out
+
+
+def shown_clean(steps, summs, halfway):
+    """What a run that failed on purpose shows of the cleanup, from its parts' summaries and the cleanups that
+    stopped between parts. -> (True or False, or None when it never got there; why not)."""
+    at = next((x['on_purpose'] for x in summs if x.get('on_purpose')), None)
+    if not at:
+        return None, 'the run did not get to the end of that section'
+    bad = [t['step'] for x in summs for t in x.get('steps') or [] if t.get('result') == 'FAIL' and t['step'] != at]
+    did = [c for x in summs for c in x.get('cleanup') or []] + list(halfway)
+    for c in did:
+        if c['result'] != 'ran':
+            return False, 'cleanup %s' % told(c)
+    if bad:
+        return False, '[%s] failed too' % bad[0]
+    for n, _ in of(steps, 'always'):
+        if not any(c['section'] == n for c in did):
+            return False, '[%s] did not run' % n
+    return True, ''
 
 
 def said_went_on(said):

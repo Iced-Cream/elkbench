@@ -175,6 +175,11 @@ In the file they come in this order: the plan's own and independent sections, al
 - **The go** lists every always section with what it sends, and every recover section with the emulator run that has
   sent it, or that none has. A second try is refused after a cleanup that failed.
 
+- **The cleanup after a failure**: an emulator pass shows it after a pass only. `run_plan` with `fail_on_purpose:
+  "NAME"` (emulator only) counts that section as failed once its steps passed; pick the one that leaves the thing on.
+  Such a run is a FAIL and no emulator pass. When nothing else failed and every always section ran clean, the go says
+  so; if not, it says `NOT SHOWN IN THE EMULATOR`. The last such run counts. That is information: the go is not refused for it.
+
 ## Practices
 How to run hardware tests safely, what elkbench enforces and what is left to the session:
 [docs/testing-practices.md](docs/testing-practices.md). An example write policy that keeps
