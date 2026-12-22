@@ -256,6 +256,9 @@ after one second try.
   - Only targets the go lists. No flash, no settings change and no start-up menu. elkbench can't tell what a
     key does on an unexpected screen, so a key whose effect isn't known isn't sent.
   - 15 minutes a handover and three a run. After that, the run ends.
+  - A screen that differs from its reference isn't the session's to accept: that needs the owner's typed yes.
+  - A key missed while the CPU is at 98 % or more ends the run.
+  - An emulator run that needed a handover is not an emulator pass.
   - The best result is PASS AFTER RECOVERY, reported with its cause and every step sent, and never as a
     pass. A failed check of what the plan tests stays FAIL.
   - The same recovery in two runs of one build is a finding about the build. Report it as one.
