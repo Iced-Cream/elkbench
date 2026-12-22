@@ -270,6 +270,14 @@ after one second try.
     and flags the section's keys for you to look at.
   - Its keys leave the screen the next section starts from, also when it fails halfway. If they may not,
     the next section's first check stops the run.
+- **A plan may clean up after itself, also after a failure** (`[always NAME]` in a plan with `format = 2`,
+  with `plan_sections_on_units` on). The section runs at the end, after a pass or a failure, and only with
+  a test project active, the unit answering, the CPU under 98 % and its own first screen check matching;
+  never after a failed flash. It doesn't flash, save or change settings.
+  - Its first check shows the thing still on, and its last one shows it off: a record key is a toggle, so
+    without that first check the cleanup could turn it on. `say cleans: WHAT` names it for the owner.
+  - A failed cleanup makes the run FAIL, and a clean one never improves a result. The release still empties
+    the test slots.
 - **The owner's hands stay the owner's**: a power cycle, the start-up menu, and anything the go doesn't
   list. Hold the unit and ask (section 4).
 - **After a flash that failed, read the OS before judging it.** A unit can answer with its old OS
