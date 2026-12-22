@@ -277,8 +277,9 @@ after one second try.
   after the restart settle it; one early read doesn't, and "nothing was sent" needs proof.
 - **What happened to a failed flash decides what comes next:**
   - **Nothing was sent, with proof:** one more try, under a go with the second try.
-  - **All of it was sent, but the restart isn't confirmed:** wait and read the OS again. If the unit still
-    doesn't answer, a go with the second try lets the run ask for a power cycle by hand, and the OS is then
+  - **All of it was sent, but the restart isn't confirmed:** wait and read the OS again. Two equal reads of
+    the new OS are a pass, reported as late; for a flash inside a plan, only under a go with the second try.
+    If the unit still doesn't answer, a go with the second try lets the run ask for a power cycle by hand, and the OS is then
     read twice. The run goes on only on the OS it expects.
   - **Anything else** (it hangs on PREPARING, the upload stopped before the unit accepted the file, another OS
     than expected): the run ends. Don't flash again, not even stock; the owner decides what happens next.
