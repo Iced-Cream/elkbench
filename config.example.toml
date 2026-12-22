@@ -28,6 +28,22 @@ person = "the person at this PC"
 # its first failure, and such a go is refused. Emulator runs take run_plan's handover without this.
 # handover_on_units = false
 
+# Let a stopped unit run cost no new go (secondtry.py): `second_try: true` in approve_plan adds the lines
+# that a plan ending in FAIL may run once more under the same go (its test slots emptied first), that a
+# flash proven to have sent nothing is tried once more, and that a flash sent whole with no OS after it
+# is settled by a power cycle by hand; and `hold` keeps the claim up to 30 min after a stop, to ask for
+# an addition. Off: a stopped run ends as always, such a go and `hold` are refused.
+# second_try_on_units = false
+
+# Whether a flash whose flasher gave up passes once the flashed OS has been read back twice. false: it
+# stays failed, with the OS on record.
+# late_flash_passes = true
+
+# The restore lock: a unit that a flash left on another OS than stock or its `rest` file can be claimed
+# only by the session that left it so, and only for the restore, until its rest OS is back or the person
+# clears it (elklock/README.md). elklock reads this too.
+# restore_lock = false
+
 # The built-in emulator starts (<folder>\<unit>\<start>.txt, emulator-only plans): a hardware
 # plan is also gated from these. Default: starts\ in this folder, which follows the example write
 # policy's names and slots (examples\write-policy); point it at your own copies for other rules.

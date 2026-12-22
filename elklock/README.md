@@ -47,6 +47,21 @@ python %D% break rytm --yes                               # the person frees a s
 A claim that ends by itself (idle, max time, session gone) records the OS and the screen in
 its handoff note, as `release` does.
 
+## A unit left off its rest OS
+
+With `restore_lock = true` in config.toml, elkbench writes `DEVICE.restore.json` when a flash leaves a unit
+on another OS than stock or the config's `rest` file. While it is there and the unit is free, `claim` refuses
+every session but the one that left it so (a `--manual` claim too), at once and with no place in the queue;
+that session's next claim is for the restore only, which elkbench enforces. It ends when elkbench has read
+the rest OS back, or when the person clears it: `unreserve DEVICE --by "..." --yes` (the hook denies it to
+sessions), or their message passed to elkbench's `claim` as `clear_restore_lock`. After a stall only the
+person ends it, whatever OS is on the unit. A flash run by hand under `elklock run` is not seen by the lock.
+
+## Hold
+
+A claim whose label has `hold` does not end by idling until `hold.until`; `--max` stays as it is. A queued
+`claim --wait` ends it: elkbench releases the unit, and without elkbench the holder lets go 2 min after.
+
 ## A unit that stalled on its restart
 
 When `elkflash upgrade` exits 5 under `run`, the unit hung on its restart after writing the new

@@ -17,7 +17,7 @@ the Overbridge Engine).
 - **One daemon per PC** (`daemon.py`): owns the units' MIDI ports, ASIO and the Overbridge
   Engine connection, one user per port at a time. It listens on 127.0.0.1 (port and secret in
   `%LOCALAPPDATA%\elkbench\daemon.json`), holds `daemon.lock` so a second copy exits, restarts
-  itself for newer code on disk (`daemon.py`, `batch.py`, `plancheck.py`, `handover.py`, `flashsettle.py`, `elklock.py`) only once elklock has
+  itself for newer code on disk (`daemon.py`, `batch.py`, `plancheck.py`, `handover.py`, `secondtry.py`, `flashsettle.py`, `elklock.py`) only once elklock has
   every unit free (no claim, queued claim or listening test), no go is open and nothing of its own
   is going (run, approval, emulator, another call), so sessions land elkbench code without
   checking claims; code that does not import stays unused (`status` says why), and it exits after
@@ -71,6 +71,7 @@ above 90 %). See [docs/emulator-timing.md](docs/emulator-timing.md).
 | end_go | ends a go nobody will use (the session's own or one another session left), so it stops holding off a restart for newer code; with `request`, withdraws the session's own go request still waiting; with neither, lists the open gos and waiting requests. approve_plan refuses while the session has a go open or a request waiting, so one ask cannot leave two gos | refused while the go's session has a hardware run going |
 | stall_cycle | a unit elklock marks as stalled on its restart (elkflash exit 5 after a flash commit: the new OS is written, every MIDI call to it blocks): the person reads its screen and power cycles it by hand (the run waits as at a power-cycle step), `elkflash usb-cycle` watches it leave USB and come back, which clears the mark, then the readback: it answers and on which OS, a shot, and stats twice 30 s apart on an analoghealth build. A hardware `flash` that stalls runs this branch by itself (its evidence, the Kernel-PnP events and midisrv, goes to `stall-HHMMSS/` in the run folder); call it when that branch did not see the power cycle. Nothing is reflashed, and until the mark is cleared every hardware call to the unit and its release are refused. The go request names the branch once when it flashes | claim; listen_done on the person's "done" |
 | listen / listen_done | a listening test: the person listens to the unit; until listen_done the claim cannot time out and nothing may drive the unit. A plan's `listen TEXT` step does the same mid-run (the run waits; `status` says so); an emulator run skips it and names it in its result, and the go request lists it as not tested in the emulator. Tried on Digitone hardware through a plan's `listen` step; not yet on Digitakt hardware | claim; listen_done: the id of the person's "finished" reply in the thread, else Claude asks them |
+| hold | after a hardware run that stopped: keeps the claim up to 30 min to ask for an addition (below, "A second try, and a hold") | the claim, `second_try_on_units`; one a stop |
 | cancel | ends your own hardware plan while it waits for the person at a listen, power-cycle, replug-usb or USB audio step: no later step runs (the plan's cleanup neither), no key is held and the claim stays. Refused at any other moment, so never into a step or a flash, and at a stalled flash's power cycle. The unit stays held for the person until `listen_done`, or give `cancel` the id of their message |
 | handover | takes over a plan of yours that paused at an unexpected state (`status` shows `handover:`): a few `steps` at a time, each set answered with a new screenshot, then `action` retry, skip or end with the `cause` ([Handovers](#handovers)) | a run started with `handover: true`; on hardware the claim and a go with the handover line |
 | clear_slots | between two plans of a go: copies the unit's test project slots (`clear_at_release`) to the run folder, erases them and lists them empty. Needs the claim and a `clear_slots` item for the unit in the go (`clear_slots: ["rytm"]` in `approval_text` and `approve_plan`; the go text lists it); each item clears once |
@@ -83,6 +84,36 @@ above 90 %). See [docs/emulator-timing.md](docs/emulator-timing.md).
 | data | the data store: `ls PATH` (`/` gives the roots) and `get PATH` (one object as Transfer stores it), through analogrun or digirun `data`, into the evidence folder; `put FILE` into PATH, `clear PATH` and `roundtrip PATH [to]` through analogrun `data` on every unit (the data store RPC is the same on the Digitone, where `ls`, `get` and `clear` have run on the unit and `put` only in the emulator so far; on the Digitakt untried), so the local write policy is asked first, and a copy of what is replaced goes to the evidence folder; `text /mods/NAME` (Rytm, A4) reads a /mods file such as `.status` or `active` through modsgate `get` (elekloader's datarpc takes the route's container apart) and shows it as plain text, where `get` gives the stored TEXT object, compressed, so .status reads only in part | hardware: claim |
 | audio_record / audio_check | asio_tone / asio_rec into the evidence folder / audiocheck verdict | record: claim; check: offline |
 | recall_take / recall_restore | obtr.py through the running Overbridge Engine | claims on every configured unit (the Engine is shared); restore also a token: for the image (sha256), or, in the same go as the take, `{"unit": ..., "take": NAME}` for the session folder's NAME.bin that a `recall_take` under that go writes (bound at take time; a second take under that name is refused). Never starts or restarts Overbridge |
+
+## A second try, and a hold
+
+Both only with `second_try_on_units = true` in config.toml; the rules are in `secondtry.py`.
+
+**Second try.** `second_try: true` in `approval_text` and `approve_plan` adds a line to the go: a plan that
+ends in FAIL may run once more under it (`run_plan` with `second_try: true`). Refused, with what differs,
+unless the go is still valid, the session still holds the same claim, the plan file, references, build and
+emulator pass are the same, nothing else ran on the unit since, and its OS and /mods are as the first try
+found them. elkbench empties the test slots itself before it. A pass, a PASS AFTER RECOVERY and a cancelled
+run get none, nor does a plan that uploads to the +Drive or has flashed. The first FAIL stays on record: the
+second result reads PASS ON THE SECOND TRY or FAIL ON THE SECOND TRY TOO, with the first one's type and run.
+
+**Flashes under such a go.** By what the flash's messages prove:
+
+| the flash | then |
+| --- | --- |
+| provably sent nothing | one more try (`flash` or `run_plan` with `second_try: true`) |
+| sent whole, the flashed OS answers late | passes (`late_flash_passes`), and a plan's steps go on |
+| sent whole, no OS after the wait | the run waits for a power cycle by hand (`listen_done`, or `cancel`), watched on USB where the unit is on USB; its OS is read twice, and only the flashed one lets the run go on |
+| anything else (stopped upload, another OS, no proof) | the run ends |
+| stalled on its restart | its stall branch, as before |
+
+A plan with power-cycle, replug, USB audio or mods steps stays failed after a late flash.
+
+**Hold.** After a run that failed or was cancelled, `hold` keeps the claim for up to 30 minutes (never past
+the claim's own max time), so that `approval_text` and `approve_plan` can ask for an addition on that unit:
+a go of its own, which does not reopen used items. The yes ends the hold. So do a queued `claim --wait`, an
+emulator call and the end of the time: the unit is then released, slots emptied, with a note of its true
+state. One hold a stop; none while the person listens or the unit is marked stalled.
 
 ## Handovers
 A plan stops at its first failure. With a handover it pauses there instead: the runner lets go of every
