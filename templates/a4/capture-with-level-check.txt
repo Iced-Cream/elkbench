@@ -31,7 +31,7 @@ wait 0.5
 tap NO
 wait 1.0
 # The start check: the run's own test project is active (the setup plan ran first in this run).
-# The home title row (rows 0-7) of a new project reads K001:KIT 1 and BPM:120.0. The contrast: a
+# The home title row (rows 0-7) of the setup's project reads K001:~T K1 and BPM:120.0. The contrast: a
 # fresh card, and the built-in dirty and occupied starts, have another project or kit active, so this
 # check stops the run there; this plan's
 # own pass comes from run_plan after the setup plan.
@@ -83,7 +83,7 @@ tap NO
 wait 0.5
 tap NO
 wait 1.0
-# a new project's home screen, compared whole
+# the setup project's home screen, compared whole
 expect-screen new-home 3
 
 [setup: oscillator retrig on]

@@ -4,8 +4,12 @@
     elklock.py status                              who holds what, who waits, last handoff
     elklock.py claim DEVICE... --for "why" [--wait [--timeout 10m]] [--max 2h] [--idle 15m]
                                            [--manual NAME]
-    elklock.py run DEVICE... -- COMMAND...         run COMMAND under the claim (never times out
-                                                   while it runs)
+    elklock.py run DEVICE... [--timeout 10m] -- COMMAND...
+                                                   run COMMAND under the claim (never times out
+                                                   while it runs); --timeout kills COMMAND with
+                                                   every process it started after that long
+                                                   (exit 124). On Windows COMMAND runs in a job
+                                                   object: it ends when elklock is killed.
     elklock.py renew DEVICE... [--max 2h]
     elklock.py listen DEVICE... --for "what"       the person listens now: the claim cannot
                                                    time out, nothing may drive the unit
@@ -14,6 +18,7 @@
     elklock.py check DEVICE                        exit 0 if this session holds it
     elklock.py stalled DEVICE                      exit 3 (and why) if the unit stalled on a restart
     elklock.py unstall DEVICE --by "where" --yes   the person says they power-cycled it by hand
+    elklock.py unreserve DEVICE --by "where" --yes  the person clears a restore lock (below)
     elklock.py break DEVICE --yes                  the person frees a stuck claim
     elklock.py hook                                PreToolUse hook (reads JSON on stdin)
 
@@ -51,6 +56,16 @@ DEVICE.stalled.json, whoever holds it. Until it has been power-cycled by hand, `
 hook refuse every device command on it except `elkflash usb-cycle` (which watches its USB node
 and opens no port; its exit 0 under `run` clears the mark), and no handoff snapshot reads it.
 `unstall` is the person's way out when the power cycle happened unwatched.
+
+Hold after a stopped run: a claim's label may carry `hold` (elkbench's hold tool), which keeps the
+idle end away until a fixed time, at most 30 min on, so the session can ask for an addition. It never
+moves --max, and it ends early when a `claim --wait` queues.
+
+Restore lock (config restore_lock = true; off by default): elkbench writes DEVICE.restore.json when a
+flash leaves a unit on another OS than its rest OS (stock, or a base build config names), and removes it
+once the rest OS is back. While it is there and the unit is free, only the session that left the unit so
+can claim it, for the restore; every other claim, a --manual one too, is refused at once. The person ends
+it with `unreserve`.
 
 DEVICE.json beside the lock says who holds it; it is only a label, the lock is the handle.
 Exit codes: 0 ok, 3 held by someone else (or wait timed out), 2 usage; `run` returns the
@@ -96,6 +111,8 @@ def load_config():
 
 
 CFG = load_config()
+RESTORE_LOCK = CFG.get('restore_lock') is True
+QUEUE_GRACE = 120          # s a hold still covers after a claim queued: elkbench releases properly meanwhile
 DIN_PREFIX = 'din-'
 
 
@@ -424,6 +441,56 @@ def stall_line(dev, rec=None):
             % (dev, time.strftime('%H:%M', time.localtime(rec.get('since', 0))), rec.get('why', '')))
 
 
+def restore_lock(dev):
+    """The restore lock of `dev` ({'since', 'os', 'session', 'nonce'}), or None: none is there, or
+    this PC has them off."""
+    return (read_json(path(dev, '.restore.json')) or None) if RESTORE_LOCK else None
+
+
+def set_restore_lock(dev, rec):
+    write_json(path(dev, '.restore.json'), rec)
+
+
+def clear_restore_lock(dev, by):
+    """Ends the restore lock; the record goes to DEVICE.restores.jsonl with how it ended."""
+    rec = read_json(path(dev, '.restore.json'))
+    if not rec:
+        return False
+    rec.update(cleared=now(), by=by)
+    with open(path(dev, '.restores.jsonl'), 'a', encoding='utf-8') as fh:
+        fh.write(json.dumps(rec) + '\n')
+    try:
+        os.remove(path(dev, '.restore.json'))
+    except FileNotFoundError:
+        pass
+    return True
+
+
+def restore_line(dev, rec=None):
+    rec = rec or restore_lock(dev)
+    if not rec:
+        return ''
+    return ('%s NOT ON REST OS since %s: %s. Only session %s, which left it so, can claim it, and only to put its '
+            'rest OS back. Who can clear this: the person at this PC only (`unreserve %s --by "where they said '
+            'it" --yes`).' % (
+                dev, time.strftime('%Y-%m-%d %H:%M', time.localtime(rec.get('since', 0))), rec.get('os', 'unknown OS'),
+                rec.get('session'), dev))
+
+
+def locked_out(dev, session):
+    """The restore lock that keeps `session` (None: a --manual claim) off a free `dev`, or None."""
+    rec = restore_lock(dev)
+    return rec if rec and (not session or rec.get('session') != session) else None
+
+
+def on_hold(dev, info, t=None):
+    """Whether a hold keeps the claim from ending idle now. A queued claim ends it after QUEUE_GRACE."""
+    t = now() if t is None else t
+    h = (info or {}).get('hold')
+    return bool(h) and t < h.get('until', 0) and not any(
+        t - w.get('since', t) > QUEUE_GRACE for w in waiting(dev))
+
+
 def live_runs(info):
     return [r for r in info.get('runs', []) if pid_alive(r.get('pid'))]
 
@@ -438,6 +505,10 @@ def describe(dev, info):
                                        for r in runs) if runs else ''
     idle = int((now() - info.get('used', now())) // 60)
     left = int((info.get('expires', now()) - now()) // 60)
+    hold = info.get('hold')
+    if hold and now() < hold.get('until', 0):
+        busy += ', ON HOLD until %s after a stopped run (a queued claim, claim --wait, ends the hold)' % (
+            time.strftime('%H:%M', time.localtime(hold['until'])))
     listening = ', LISTENING (the person is listening: %s)' % info['listening'].get('what', '') \
         if info.get('listening') else ''
     return '%-9s held by %s (%s), for "%s", since %s, idle %d min, %d min max left%s%s%s' % (
@@ -553,7 +624,7 @@ def run_holder(dev, nonce, info_json):
             if t > cur.get('expires', 0):
                 reason = 'max time reached'
                 break
-            if t - cur.get('used', t) > cur.get('idle', 900):
+            if t - cur.get('used', t) > cur.get('idle', 900) and not on_hold(dev, cur, t):
                 reason = 'idle'
                 break
     finally:
@@ -562,7 +633,8 @@ def run_holder(dev, nonce, info_json):
             # An automatic end: record the unit's state (OS, screen) while the lock is still
             # ours, so the next holder knows what was left on it. A scratch ELKLOCK_DIR is a
             # test: no device reads then.
-            rec = snapshot(dev, '(no release: the claim ended by itself (%s))' % reason,
+            left = '; '.join(x for x in (read_json(path(dev, '.json')).get('end_note'), restore_line(dev)) if x)
+            rec = snapshot(dev, '(no release: the claim ended by itself (%s))%s' % (reason, left and ' ' + left),
                            bool(os.environ.get('ELKLOCK_DIR')))
         with Mutex():
             cur = read_json(path(dev, '.json'))
@@ -634,6 +706,11 @@ def tickets(dev):
     return out
 
 
+def waiting(dev):
+    """The queued claims that wait (`claim --wait`), oldest first: a plain claim's ticket lives for a moment only."""
+    return [t for t in tickets(dev) if t.get('wait')]
+
+
 def ahead_of_me(dev, my_ticket):
     for t in tickets(dev):
         if t['_path'] == my_ticket:
@@ -641,10 +718,10 @@ def ahead_of_me(dev, my_ticket):
         yield t
 
 
-def take_ticket(dev, info, until):
+def take_ticket(dev, info, until, wait=False):
     p = os.path.join(queue_dir(dev), '%019d-%s.json' % (time.time_ns(), secrets.token_hex(4)))
     write_json(p, {'who': who_of(info), 'purpose': info['purpose'], 'pid': info.get('pid'),
-                   'waiter': os.getpid(), 'since': now(), 'until': until})
+                   'waiter': os.getpid(), 'since': now(), 'until': until, 'wait': wait})
     return p
 
 
@@ -685,11 +762,24 @@ def cmd_claim(args):
             print('already yours: ' + describe(d, holder(d)))
     if not todo:
         return 0
-    my = {d: take_ticket(d, info0, now() + (timeout if wait else 30)) for d in todo}
+    def refused():
+        """A free unit under another session's restore lock: refused now, since waiting could last for hours."""
+        out = [d for d in todo if locked_out(d, info0['session']) and not holder(d)]
+        for d in out:
+            print('LOCKED ' + restore_line(d))
+        if out:
+            print('Nothing claimed.')
+        return bool(out)
+
+    if refused():
+        return 3
+    my = {d: take_ticket(d, info0, now() + (timeout if wait else 30), wait) for d in todo}
     deadline = now() + (timeout if wait else 0)
     shown = False
     try:
         while True:
+            if refused():
+                return 3
             blockers = []
             for d in todo:
                 cur = holder(d)
@@ -708,6 +798,8 @@ def cmd_claim(args):
                 if len(taken) == len(todo):
                     for d in todo:
                         print('claimed ' + describe(d, holder(d)))
+                        if restore_lock(d):
+                            print('  for the restore only: ' + restore_line(d))
                         show_handoff(d)
                     return 0
                 for d in taken:                   # lost a race: give back, try again
@@ -741,6 +833,27 @@ def release(dev, reason):
     return False
 
 
+def os_from_info(dev, port, out, err=''):
+    """The handoff's `os` line from `elkflash info` output. Only a version read from the unit
+    itself counts: when the port answered as another device (a moved or re-enumerated port, a
+    MIDI host relaying a different box), or gave no version, the OS is recorded as unknown with
+    what did answer, never as a bare version that reads like the unit's (stock) OS. A version
+    alone does not tell stock from a build on that OS, so the line says it is the version only."""
+    field = {}
+    for l in out.splitlines():
+        m = re.match(r'\s*(port|device|OS)\s*:\s*(.*\S)', l)
+        if m and m.group(1) not in field:
+            field[m.group(1)] = m.group(2)
+    ver, device = field.get('OS'), field.get('device')
+    if not ver or ver == '?':
+        why = ((err.strip() or out.strip() or 'no output').splitlines() or [''])[-1][:160]
+        return 'unknown: no OS version came back on port %s (%s)' % (port, why)
+    if not device or not re.search(DEVICES[dev][0], device, re.I):
+        return ('unknown: port %s answered as %s (OS %s), not the %s; the %s\'s OS was not read'
+                % (field.get('port', port), device or 'no device name', ver, dev, dev))
+    return 'OS %s on %s (version only: it does not tell stock from a build)' % (ver, device)
+
+
 def snapshot(dev, note, skip, port=None):
     """The handoff record: OS version, a screenshot and the note. Best-effort, read-only.
     `port`: the MIDI port to read them on (default: port_of)."""
@@ -764,8 +877,7 @@ def snapshot(dev, note, skip, port=None):
         r = subprocess.run([sys.executable, '-m', 'elkflash', 'info', '--port', port,
                             '--screenshot', png],
                            cwd=ELKFLASH_REPO, capture_output=True, text=True, timeout=30)
-        line = [l for l in r.stdout.splitlines() if re.search(r'\bOS\b|version', l, re.I)]
-        rec['os'] = (line[0].strip() if line else (r.stdout.strip() or r.stderr.strip())[:200])
+        rec['os'] = os_from_info(dev, port, r.stdout, r.stderr)
         rec['screen_file'] = png if os.path.exists(png) else 'no screen came back'
     except Exception as e:                       # noqa: BLE001 - record and go on
         rec['os'] = 'elkflash info failed: %s' % e
@@ -822,11 +934,87 @@ def cmd_release(args):
     return rc
 
 
+RUN_TIMED_OUT = 124          # cmd_run's exit code when --timeout killed the command
+
+
+def kill_on_close_job():
+    """A Windows job object for the command: killed when the job's last handle closes, which is
+    when elklock ends however it ends (killed by elkbench, by taskkill, at its own end), so a tool
+    stuck in a call can't outlive the run that started it. Only the command itself is in it:
+    silent breakaway leaves out what the command starts (a claim's holder, an Overbridge Engine),
+    which may be meant to outlive it. None elsewhere, or when Windows refuses one."""
+    if not WINDOWS:
+        return None
+    try:
+        class LIMITS(C.Structure):
+            _fields_ = [('PerProcessUserTimeLimit', C.c_int64), ('PerJobUserTimeLimit', C.c_int64),
+                        ('LimitFlags', W.DWORD), ('MinimumWorkingSetSize', C.c_size_t),
+                        ('MaximumWorkingSetSize', C.c_size_t), ('ActiveProcessLimit', W.DWORD),
+                        ('Affinity', C.c_size_t), ('PriorityClass', W.DWORD), ('SchedulingClass', W.DWORD)]
+
+        class IO(C.Structure):
+            _fields_ = [(n, C.c_uint64) for n in ('ReadOperationCount', 'WriteOperationCount',
+                        'OtherOperationCount', 'ReadTransferCount', 'WriteTransferCount', 'OtherTransferCount')]
+
+        class EXTENDED(C.Structure):
+            _fields_ = [('BasicLimitInformation', LIMITS), ('IoInfo', IO), ('ProcessMemoryLimit', C.c_size_t),
+                        ('JobMemoryLimit', C.c_size_t), ('PeakProcessMemoryUsed', C.c_size_t),
+                        ('PeakJobMemoryUsed', C.c_size_t)]
+        k32.CreateJobObjectW.restype = W.HANDLE
+        k32.CreateJobObjectW.argtypes = [C.c_void_p, W.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD]
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = EXTENDED()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x1000
+        if not k32.SetInformationJobObject(job, 9, C.byref(info), C.sizeof(info)):  # ExtendedLimitInformation
+            k32.CloseHandle(job)
+            return None
+        return job
+    except Exception:                       # noqa: BLE001 - the run goes on without it
+        return None
+
+
+def put_in_job(job, p):
+    """p (a Popen) into the job; False when Windows refuses (the run goes on without it)."""
+    if not job:
+        return False
+    try:
+        k32.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+        return bool(k32.AssignProcessToJobObject(job, W.HANDLE(int(p._handle))))
+    except Exception:                       # noqa: BLE001
+        return False
+
+
+def kill_tree(p):
+    """p with every process it started: taskkill /T on Windows, its process group elsewhere."""
+    if WINDOWS:
+        try:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        import signal
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
 def cmd_run(args):
     if '--' not in args:
-        raise SystemExit('elklock: run DEVICE... -- COMMAND...')
+        raise SystemExit('elklock: run DEVICE... [--timeout 10m] -- COMMAND...')
     i = args.index('--')
-    devs, command = devices(args[:i]), args[i + 1:]
+    head, command = args[:i], args[i + 1:]
+    limit = opt(head, '--timeout')
+    limit = duration(limit) if limit is not None else None
+    devs = devices(head)
     if not command:
         raise SystemExit('elklock: run needs a command after --')
     for d in devs:
@@ -839,13 +1027,25 @@ def cmd_run(args):
         if stalled(d) and not safe:
             print('elklock: refused: ' + stall_line(d))
             return 3
-    p = subprocess.Popen(command)
+    job = kill_on_close_job()
+    p = subprocess.Popen(command, **({} if WINDOWS else {'start_new_session': limit is not None}))
+    put_in_job(job, p)
     entry = {'pid': p.pid, 'cmd': ' '.join(command), 'since': now()}
     for d in devs:
         update_info(d, lambda inf: (inf.setdefault('runs', []).append(entry),
                                     inf.update(used=now())))
     try:
-        rc = p.wait()
+        try:
+            rc = p.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            kill_tree(p)
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+            print('elklock: %s ran over --timeout %s: killed with every process it started'
+                  % (command[0], human(limit)), file=sys.stderr, flush=True)
+            rc = RUN_TIMED_OUT
     except KeyboardInterrupt:
         p.terminate()
         rc = p.wait()
@@ -882,6 +1082,17 @@ def cmd_unstall(args):
                          '(the person only, after a power cycle by hand)')
     for d in devices(args):
         print('%s: %s' % (d, 'no longer stalled' if clear_stalled(d, 'unstall: ' + by) else 'was not stalled'))
+    return 0
+
+
+def cmd_unreserve(args):
+    """The person ends a restore lock: the unit may be claimed by anyone, whatever OS is on it."""
+    by = (opt(args, '--by') or '').strip()
+    if not flag(args, '--yes') or not by:
+        raise SystemExit('elklock: unreserve DEVICE --by "where the person said so" --yes (the person only)')
+    for d in devices(args):
+        print('%s: %s' % (d, 'restore lock cleared' if clear_restore_lock(d, 'unreserve: ' + by)
+                          else 'had no restore lock'))
     return 0
 
 
@@ -1014,6 +1225,8 @@ def cmd_status(args):
                         'expires': cur.get('expires') if cur else None,
                         'listening': cur.get('listening') if cur else None,
                         'stalled': stalled(d),
+                        'restore_lock': restore_lock(d),
+                        'hold': (cur or {}).get('hold'),
                         'running': [r['cmd'] for r in live_runs(cur)] if cur else [],
                         'running_since': [r.get('since') for r in live_runs(cur)] if cur else [],
                         'waiting': [{'who': t['who'], 'purpose': t['purpose'], 'since': t['since']}
@@ -1026,6 +1239,8 @@ def cmd_status(args):
         print(describe(d, holder(d)))
         if stalled(d):
             print('  ' + stall_line(d))
+        if restore_lock(d):
+            print('  ' + restore_line(d))
         for t in tickets(d):
             print('  waiting: %s, for "%s", since %s' % (
                 t['who'], t['purpose'], time.strftime('%H:%M', time.localtime(t['since']))))
@@ -1051,6 +1266,12 @@ def hook():
             'permissionDecisionReason': 'Only the person clears a stall, after they have power-cycled the '
                                         'unit by hand. Watch the power cycle with elkflash usb-cycle under '
                                         '`elklock run` instead (its pass clears the mark).'}}))
+        return 0
+    if re.search(r'(?:elk|dev)lock(\.py)?"?\s+unreserve\b', cmd, re.I):
+        print(json.dumps({'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+            'permissionDecisionReason': 'Only the person clears a restore lock. Ask them in the thread; with their '
+                                        'yes, elkbench\'s claim takes clear_restore_lock (their message id).'}}))
         return 0
     if re.search(r'(?:elk|dev)lock(\.py)?"?\s+heard\b', cmd, re.I):
         # Only the person ends a listening test: elkbench's listen_done asks them, or they run
@@ -1142,7 +1363,7 @@ def main(argv):
         return hook()
     fn = {'claim': cmd_claim, 'run': cmd_run, 'renew': cmd_renew, 'release': cmd_release,
           'break': cmd_break, 'check': cmd_check, 'status': cmd_status, 'listen': cmd_listen,
-          'heard': cmd_heard, 'stalled': cmd_stalled, 'unstall': cmd_unstall}.get(argv[0] if argv else None)
+          'heard': cmd_heard, 'stalled': cmd_stalled, 'unstall': cmd_unstall, 'unreserve': cmd_unreserve}.get(argv[0] if argv else None)
     if not fn:
         print(__doc__)
         return 2

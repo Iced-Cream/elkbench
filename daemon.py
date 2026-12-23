@@ -48,9 +48,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import batch
+import handover
+import plansections
+import secondtry
 import headroom
 import plancheck
 import modsteps
+import ownerclear
+import emuruntime
+import failtypes
+import flashsettle
 
 WINDOWS = os.name == 'nt'
 if WINDOWS:
@@ -58,6 +65,8 @@ if WINDOWS:
 
 VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
+FLASHSETTLE = os.path.join(HERE, 'flashsettle.py')
+FAILTYPES = os.path.join(HERE, 'failtypes.py')   # testplan types a failed plan with it (summary.json)
 # Windows: %LOCALAPPDATA%\elkbench holds both; Linux: XDG state and config folders
 STATE = os.environ.get('ELKBENCH_DIR') or os.path.join(
     os.environ.get('LOCALAPPDATA') if WINDOWS else
@@ -66,8 +75,13 @@ CONFIG = os.environ.get('ELKBENCH_CONFIG') or (os.path.join(STATE, 'config.toml'
     os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'elkbench', 'config.toml'))
 NOWIN = {'creationflags': 0x08000000} if WINDOWS else {}     # CREATE_NO_WINDOW
 EXE = '.exe' if WINDOWS else ''
-PLAN_FORMATS = ('1',)                   # `format = N` in a plan; none means 1
+PLAN_FORMATS = ('1', plansections.FORMAT)   # `format = N` in a plan; none means 1, 2 has optional sections
 APPROVAL_TTL = 2 * 3600
+UNDRIVEN_LINE = 'nothing was sent to it under this claim (no step, plan, flash, data call or screenshot), so it is left as found'
+# how a go request is put to the person in a chat (decided 2026-12-21): never the full text
+SHORT_REQUEST = ('a short request (the unit, each flash with its build and sha256, the write targets, '
+                 'SETTINGS changes, anything done by hand and the named gaps), with the full text at most '
+                 'as a linked file saved unchanged in the run folder, never printed into the chat')
 DIALOG_TIMEOUT = 30 * 60
 SNAPSHOT_DAYS, SNAPSHOT_MAX = 7, 20             # setup snapshots: unused days, how many at most
 OB_CHANNELS = ('Main L', 'Main R', 'Track 1 L', 'Track 1 R', 'Track 2 L', 'Track 2 R', 'Track 3 L',
@@ -76,8 +90,14 @@ DIGI_PARALLEL_MAX = 3                          # digiemu runs one batch may have
 # An emulator's working copies in a batch or session emulator folder (its SD card, ~0.9 GB, its
 # flash, the snapshot it resumed or saved): they go once the emulator is done with them and, from a
 # run that did not pass, after EMU_COPY_DAYS; logs, screenshots and recordings beside them stay
-EMU_COPIES = ('card.img', 'flash.img', 'start.snap', 'setup.snap', 'start.snap.tmp', 'setup.snap.tmp')
+EMU_COPIES = ('card.img', 'card.img.bak', 'flash.img', 'start.snap', 'setup.snap', 'start.snap.tmp',
+              'setup.snap.tmp')
 EMU_COPY_DAYS = 2
+# Session emulator folders (one per session and unit) go whole once no emulator runs in them and their
+# session's client has exited, or when more than EMU_KEEP of them are idle (the newest stay, so a
+# session can restart from its flash or card as left); emulator flash logs are copied to the evidence
+EMU_KEEP = 4
+EMU_SWEEP_SECS = 600                            # how often the daemon sweeps them
 DIGI_SNAPSHOT_MAX = 10                          # digiemu setup snapshots kept (a machine and its +Drive)
 DIGI_SAVE_WAIT = 180                            # s digiemu has to save and store a setup snapshot
 AUDIO_WAIT_EMULATOR = 0.5                       # s an emulator twin waits for `wait N audio`
@@ -246,6 +266,9 @@ FLASH_JOB_LIMIT = {'hardware': 600, 'emulator': 900}
 # elkflash usb-cycle; the flash's stall branch asks for a power cycle by hand, watches the unit
 # leave USB and come back, and reads it back. Nothing is reflashed.
 STALL_EXIT = 5
+# s after the commit elkbench waits for a unit whose flash did not end cleanly, before it reads the OS at the
+# end of the wait (flashsettle.py); the emulator restarts sooner
+FLASH_SETTLE = {'hardware': flashsettle.LIMIT, 'emulator': 180.0}
 STALL_SEEN_WAIT = 90        # s after the person's "done" for usb-cycle to see the unit back on USB
 STALL_WATCH_LIMIT = 4 * 3600  # s usb-cycle watches at most (the person may be away)
 STALL_STATS_GAP = 30        # s between the two stats reads of an analoghealth build (TSG 3c)
@@ -260,10 +283,12 @@ IDLE_EXIT = 30 * 60
 UNIT_FACTS = {
     'rytm': dict(port='Analog Rytm', emu='rytm-emu usb out,rytm-emu usb in', emu_exe='rytm' + EXE,
                  asio='Elektron Analog Rytm MKII', engine='Analog Rytm', runner=True, stock=[], no_stats=[],
-                 din=None, drive=True),           # drive: its +Drive sample store by samplegate (drive_items)
+                 din=None, drive=True, mods=True),  # drive: its +Drive sample store by samplegate (drive_items);
+                                                     # mods: the Drive Loader's /mods route (modsgate, modsteps.py)
     'a4': dict(port='Analog Four', emu='a4-emu usb out,a4-emu usb in', emu_exe='a4' + EXE,
                asio='Elektron Analog Four MKII', engine='Analog Four', runner=True, stock=[], no_stats=[],
-               din=None),
+               din=None, mods=True),             # mods: no +Drive file system; the A4 Drive Loader keeps
+                                                 # /mods in its own sector store, served by the same route
     'digitone': dict(port='Digitone', emu='digiemu', asio='Elektron Digitone', engine='Digitone',
                      runner='digirun', stock=[], no_stats=[], din=None,   # digirun: steps and screens, no plans
                      emulator='digiemu'),              # digiemu over TCP; without a build, emu.fwcheck
@@ -278,13 +303,13 @@ UNIT_FACTS = {
                      no_emu_audio='its digiemu stream was silent with notes playing, and its Overbridge '
                                   'channels are not the Digitone\'s twelve'),
 }
-DATA_OPS = ('ls', 'get', 'put', 'clear', 'roundtrip')
+DATA_OPS = ('ls', 'get', 'put', 'clear', 'roundtrip', 'text')
 # Digitone (digirun) steps that do not exist: no key-driven kit save, as a test project there is
 # marked by its pattern A01, not a kit. send and save-project ask the write policy as analogrun does.
 # capture and ping need a digirun that has them (digihealth's runner-capture-ping, merged with the
 # key-session reopen in branch digirun-reopen-capture-ping); an older one lacks them, and then they
 # are refused here too. din is its --din option (send/capture ... din).
-DIGI_NO_STEPS = {'save-kit'}
+DIGI_NO_STEPS = {'save-kit', 'spp'}       # digirun has no spp
 DIGI_NEWER_STEPS = {'capture': '    capture FILE', 'ping': '    ping ',    # step -> its line in digirun's help
                     'din': "'--din'"}                                       # option -> its argparse name
 
@@ -318,6 +343,19 @@ def port_args(unit):
     return ['--port', port] if port and port != UNIT_FACTS[unit]['port'] else []
 
 
+def unit_where(unit):
+    """elkflash's port arguments for the unit on USB."""
+    return ['--port', UNITS[unit]['port']]
+
+
+def where_args(addr):
+    """elkflash's port arguments for an emulator address: tcp:HOST:PORT, or its loopback pair 'in,out'."""
+    if addr.startswith('tcp:') or ',' not in addr:
+        return ['--port', addr]
+    i, o = addr.split(',', 1)
+    return ['--in-port', i.strip(), '--out-port', o.strip()]
+
+
 def no_steps(unit):
     """The steps `unit`'s runner lacks: digirun's gaps, and any the unit's facts add."""
     u = UNITS.get(unit) or {}
@@ -343,11 +381,31 @@ def din_refusal(unit):
     return 'DIN steps (send/capture ... din) have no runner on the %s' % unit
 
 
-STEP_OPS = {'tap', 'hold', 'release', 'keys', 'turn', 'shot', 'cc', 'nrpn', 'note', 'bend', 'at', 'wait', 'stats',
-            'dump', 'send', 'capture', 'ping', 'save-project', 'save-kit', 'say'}
+STEP_OPS = {'tap', 'hold', 'release', 'keys', 'turn', 'shot', 'cc', 'nrpn', 'note', 'bend', 'at', 'pc', 'spp',
+            'wait', 'stats', 'dump', 'send', 'capture', 'ping', 'save-project', 'save-kit', 'say'}
 
 
-SHORT_SEND_OPS = ('cc', 'nrpn', 'note', 'bend', 'at')     # analogrun's short-message steps
+SHORT_SEND_OPS = ('cc', 'nrpn', 'note', 'bend', 'at', 'pc')     # analogrun's short-message steps
+# reads the steps tool runs besides analogrun's own steps (each read-only on the unit): `version` is
+# analogrun's ping (product and OS), `data ls PATH` the data tool's ls, the rest Drive Loader steps
+# (modsteps) run through modsgate as in a plan. Every other mods, telos or data step stays refused.
+READ_TELOS = ('info', 'list')
+READ_MODS_OPS = ('expect-mods', 'expect-status', 'expect-mods-file')
+READ_STEPS = ('version', 'data ls PATH', 'telos info', 'telos list') + READ_MODS_OPS
+
+
+def read_step(w):
+    """A steps line's words -> 'version', 'data' or 'mods' when it is one of READ_STEPS, else None."""
+    op = w[0].lower() if w else ''
+    if op == 'version' and len(w) == 1:
+        return 'version'
+    if op == 'data' and len(w) == 3 and w[1].lower() == 'ls':
+        return 'data'
+    if op == 'telos' and len(w) > 1 and w[1].lower() in READ_TELOS:
+        return 'mods'
+    if op in READ_MODS_OPS:
+        return 'mods'
+    return None
 
 
 def din_steps(lines):
@@ -364,8 +422,9 @@ def din_steps(lines):
 
 
 def hand_steps(steps):
-    """What an emulator run of a plan leaves untested: its `listen` steps (the person, by hand)
-    and its `(hardware)` sections -> lines naming them, for run results and the go request."""
+    """What an emulator run of a plan leaves untested: its `listen` and `replug-usb` steps (the
+    person, by hand) and its `(hardware)` sections -> lines naming them, for run results and the
+    go request."""
     out = []
     for name, lines in steps:
         if name.endswith('(hardware)'):
@@ -375,6 +434,8 @@ def hand_steps(steps):
             w = shlex.split(l, comments=True)
             if w and w[0].lower() == 'listen':
                 out.append('[%s] listen %s' % (name, ' '.join(w[1:])))
+            elif is_replug_usb(l):
+                out.append('[%s] replug-usb (%s)' % (name, REPLUG_EMULATOR))
     return out
 
 
@@ -414,6 +475,93 @@ def power_cycles(steps):
     return ['[%s] power-cycle' % name for name, lines in steps for l in lines if is_power_cycle(l)]
 
 
+# what an emulator run does at a `replug-usb` step (analog-emu has no USB detach while it runs)
+REPLUG_EMULATOR = ('USB replug by hand; not tested in the emulator: its run only reconnects to the same '
+                   'emulator, not restarted')
+
+
+def is_replug_usb(line):
+    """`replug-usb`: the person unplugs the unit's USB cable and plugs it in again, by hand; the
+    unit keeps running (not a power cycle: nothing is assumed lost from its RAM). elkbench runs the
+    plan in parts around it: the part before ends (its runner process, so the MIDI port is
+    closed), the run waits until the person says it is done (listen_done), then waits for the
+    port to answer a ping and starts the next part on a fresh connection. In the emulator there
+    is no replug (analog-emu has no USB detach while it runs): the next part reconnects to the
+    same emulator, which goes on running. testplan never sees the step. A line that starts with
+    it and goes on after ';' counts too, so the plan check refuses it (not a line of its own)."""
+    w = shlex.split(line.split(';')[0], comments=True)
+    return bool(w) and w[0].lower() == 'replug-usb'
+
+
+def replugs(steps):
+    """-> lines naming every `replug-usb` step of a plan, for run results and the go request."""
+    return ['[%s] replug-usb' % name for name, lines in steps for l in lines if is_replug_usb(l)]
+
+
+USB_AUDIO_MAX = 600                     # s: the longest `usb-audio play`
+USB_AUDIO_LOG = ('usb audio: play', 'usb audio: stop', 'usb audio: streaming', 'usb audio: not played')
+
+
+def is_usb_audio_play(line):
+    """`usb-audio play SECS`: a computer plays SECS s of audio to the unit's class-compliant USB
+    audio device (USB CONFIG = USB AUDIO/MIDI; the Rytm's "Speakers", interface 1 alternate setting
+    1, OUT 0x03 with feedback 0x82), then closes it (alternate setting 0). elkbench runs the plan in
+    parts around it, as at a replug. In the emulator, analog-emu's class-compliant host plays silence
+    for SECS s of emulated time (stdin `usb-audio play SECS`; the emulator starts with
+    --usb-audio-idle, so nothing plays outside these steps); on the unit, the person plays audio from
+    the computer by hand and says when it is done. The plan switches USB CONFIG itself (keys, as on
+    the unit); the emulator's host follows the switch. A line that starts with it counts too, so the
+    plan check refuses a malformed one."""
+    w = shlex.split(line.split(';')[0], comments=True)
+    return len(w) >= 2 and w[0].lower() == 'usb-audio' and w[1].lower() == 'play'
+
+
+def usb_audio_secs(line):
+    """`usb-audio play SECS` -> SECS (a number 1..USB_AUDIO_MAX), or None when it does not read so."""
+    w = shlex.split(line, comments=True)
+    try:
+        v = float(w[2]) if len(w) == 3 else None
+    except ValueError:
+        return None
+    return v if v is not None and 1 <= v <= USB_AUDIO_MAX else None
+
+
+def usb_audio_plays(steps):
+    """-> lines naming every `usb-audio play` step of a plan, for run results and the go request."""
+    return ['[%s] %s' % (name, l.split('#')[0].strip()) for name, lines in steps for l in lines
+            if is_usb_audio_play(l)]
+
+
+def flash_expected_os(image):
+    """The OS version `image` reports once it runs: the `version` an elekloader build writes
+    beside it (X.syx.json), else the OSn.nn in a stock file's name; None when unknown."""
+    try:
+        with open(image + '.json', encoding='utf-8') as fh:
+            v = json.load(fh).get('version')
+        if v:
+            return str(v)
+    except (OSError, ValueError, AttributeError):
+        pass
+    m = re.search(r'OS[ _-]?(\d+\.\d+)', os.path.basename(image), re.I)
+    return m.group(1) if m else None
+
+
+def flash_os_check(lines, image):
+    """After elkflash passed: its `back after N s: NAME, OS X` line against the version `image`
+    should report. elkflash passes when the device answers again, on whatever OS, so a new OS
+    that does not boot (an analog-emu that refuses the image keeps the old one) passed as a
+    flash (URB1, 2026-11-23). -> (0 or 1, a line for the result)."""
+    want = flash_expected_os(image)
+    back = next((l for l in reversed(lines) if re.search(r'back after .*, OS \S+\s*$', l)), None)
+    got = re.search(r', OS (\S+)\s*$', back).group(1) if back else None
+    if not want:
+        return 0, 'OS version not checked: no %s.json version or OSn.nn in its name' % os.path.basename(image)
+    if got != want:
+        return 1, 'fail: the flash came back on OS %s, not %s: the flashed OS is not running' % (
+            got or '(none reported)', want)
+    return 0, 'OS %s after the flash, as expected' % want
+
+
 def boot_from_flash(e):
     """After a flash into an analog-emu: its command line drops the OS file it was started with.
     analog-emu boots a FIRMWARE it is given and the OS in --flash only when given none, so a
@@ -433,9 +581,13 @@ def boot_from_flash(e):
 
 
 def is_stage_step(line):
-    """A step elkbench runs itself between parts of a plan: `power-cycle`, or a Drive Loader
-    step (modsteps.py: mods-put, mods-active, expect-mods)."""
-    return is_power_cycle(line) or modsteps.is_mods_step(line)
+    """A step elkbench runs itself between parts of a plan: `power-cycle`, `replug-usb`,
+    `usb-audio play SECS`, or a
+    Drive Loader step (modsteps.py: mods-put, mods-active, expect-mods, expect-status, mods-remove,
+    mods-clear-refused, mods-backup, telos, mods-plant-armed, expect-mods-file), or a scripted
+    runtime step in the emulator (emuruntime.py: runtime-start, runtime-wait)."""
+    return is_power_cycle(line) or is_replug_usb(line) or is_usb_audio_play(line) or \
+        modsteps.is_mods_step(line) or emuruntime.is_runtime_step(line)
 
 
 def stage_steps(steps):
@@ -444,7 +596,7 @@ def stage_steps(steps):
 
 
 def stage_parts(steps):
-    """power_cycle_parts, split at every stage step (power cycles and mods steps)."""
+    """power_cycle_parts, split at every stage step (power cycles, USB replugs and mods steps)."""
     return power_cycle_parts(steps, is_stage_step)
 
 
@@ -463,6 +615,7 @@ def power_cycle_parts(steps, split=None):
                     cur.append((piece, body))
                 parts.append(cur)
                 cur, body, piece = [], [], name + (', after the power cycle' if is_power_cycle(l) else
+                                                   ', after the USB replug' if is_replug_usb(l) else
                                                    ', after %s' % l.split('#')[0].strip()[:40])
             else:
                 body.append(l)
@@ -482,6 +635,34 @@ def saved_slots(steps):
             if len(w) > 1 and w[0].lower() == 'save-project' and w[1].isdigit():
                 out.add(int(w[1]))
     return out
+
+
+TEST_SLOTS = range(121, 129)            # the project slots tests may write (TSG 3)
+
+
+def stock_write_slots(spec):
+    """A plan's `writes = SLOTS` header (decided 2026-11-11) -> the set of test slots (121-128)
+    stock itself may write during the plan, such as the slot a load job saves a new project
+    into; ValueError for anything else."""
+    out = set()
+    for part in str(spec or '').split(','):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r'(\d+)(?:\s*-\s*(\d+))?', part)
+        if not m:
+            raise ValueError('writes = takes slot numbers or ranges such as 128 or 121-124, not %r' % part)
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        if lo > hi or lo not in TEST_SLOTS or hi not in TEST_SLOTS:
+            raise ValueError('writes = %s: only the test slots %d-%d' % (part, TEST_SLOTS[0], TEST_SLOTS[-1]))
+        out.update(range(lo, hi + 1))
+    return out
+
+
+def plan_slots(info):
+    """The saved projects an emulator run of a plan may change: the slots it saves into
+    (save-project N) and the ones its `writes =` header lets stock write."""
+    return saved_slots(info['steps']) | set(info.get('stock_writes') or ())
 
 
 def guards_projects(unit):
@@ -536,6 +717,19 @@ def mods_item(path):
     return '/'.join(below)
 
 
+def clear_items(a):
+    """approval_text / approve_plan `clear_slots` -> {unit: how many clears}: a unit named twice may have
+    its test slots emptied twice. Refused for a unit whose config names no test slots."""
+    out = {}
+    for u in a.get('clear_slots') or []:
+        if u not in UNITS:
+            raise Refused('clear_slots: unknown unit %r' % (u,))
+        if not clears_at_release(u):
+            raise Refused('clear_slots: the %s has no clear_at_release slots in config.toml' % u)
+        out[u] = out.get(u, 0) + 1
+    return out
+
+
 def drive_items(a):
     """approval_text / approve_plan `drive_items` -> {unit: [path, ...]}: the +Drive folders and
     files a run creates on each unit and its release removes (owner, 2026-11-07: no shared +Drive
@@ -547,9 +741,9 @@ def drive_items(a):
         u, path = (d or {}).get('unit'), ((d or {}).get('path') or '').rstrip('/')
         if u not in UNITS:
             raise Refused('drive_items: unknown unit %r' % u)
-        if not UNITS[u].get('drive'):
-            raise Refused('drive_items: the %s has no +Drive sample tool here (only the Rytm)' % u)
         if path.startswith('/mods/') or path == '/mods':
+            if not UNITS[u].get('mods'):
+                raise Refused('drive_items: the %s has no Drive Loader /mods here (the Rytm and the A4 do)' % u)
             if not MODSGATE:
                 raise Refused('drive_items: tools.modsgate is not set in config.toml, so the release '
                               'could not remove /mods items')
@@ -559,6 +753,9 @@ def drive_items(a):
                               '"~T name.elemod" file; the release removes it with the ~T items it holds'
                               % (path, MODS_DEPTH))
         else:
+            if not UNITS[u].get('drive'):
+                raise Refused('drive_items: %r: the %s has no +Drive sample tool here (only the Rytm); its '
+                              'Drive Loader items are /mods items' % (path, u))
             if not SAMPLEGATE:
                 raise Refused('drive_items: tools.samplegate is not set in config.toml, so the release '
                               'could not remove them')
@@ -601,6 +798,105 @@ def mods_rows(ls_text):
         if len(w) == 2 and w[1].isdigit() and w[0]:
             out.append((w[0][:-1], True) if w[0].endswith('/') else (w[0], False))
     return out
+
+
+TELOS_ENTRY = re.compile(r'ENTRY \d+ flags=(\d+) state=(\d+) code=(\d+) size=(\d+) crc=\w+ name=(.*)\|title=')
+# mods steps with no TELOS equivalent on a protocol-2 loader (no /mods route), and what to use instead
+NO_TELOS = {
+    'mods-put': 'telos put FILE [on] (the library is flat: no ~T folders)',
+    'mods-remove': 'telos delete NAME',
+    'mods-active': 'telos set NAME on|off (SET checks and writes /mods/active itself, in no order of yours)',
+    'mods-clear-refused': 'telos delete NAME expect=IN_USE (there is no Data RPC Clear)',
+    'mods-plant-armed': 'nothing: no TELOS command writes /mods/.armed',
+}
+
+
+def telos_rows(out):
+    """modsgate `telos list` output -> {name: (flags, state, code, size)} (strings)."""
+    ents = {}
+    for l in (out or '').splitlines():
+        m = TELOS_ENTRY.match(l.strip())
+        if m:
+            ents[m.group(5)] = m.group(1, 2, 3, 4)
+    return ents
+
+
+def active_lines(body):
+    """/mods/active's mod lines (not blank, not a # comment), in order."""
+    text = (body or b'').decode('latin-1')
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith('#')]
+
+
+def active_name(line):
+    """An active line's entry name: `<path> CRC` (LIBRARY.md: `.lib/<name>.elemod CRC`; a route-era line
+    may name a pointer path) -> its last path part, the CRC dropped."""
+    head = line.rsplit(' ', 1)[0] if re.search(r' [0-9A-Fa-f]{1,8}$', line) else line
+    return head.rsplit('/', 1)[-1]
+
+
+def route_saved(path):
+    """A /mods/active saved over the route (a file, or None when there was none) -> the dict
+    telos_restore takes: the ~T entries its lines name are the ones to have on; the owner's lines are
+    kept to report against, never set."""
+    body = b''
+    if path:
+        with open(path, 'rb') as fh:
+            body = fh.read()
+    names = [active_name(l) for l in active_lines(body)]
+    return dict(active=path, on=[n for n in names if n.startswith('~T ')], route=True,
+                owner_on=[n for n in names if not n.startswith('~T ')])
+
+
+def route_saved_check(saved, now, back, set_text, missing, ents):
+    """telos_restore's verdict for an active saved over the route, read now by TELOS READ: the ~T
+    names in it, in order, must be the saved file's (no byte compare: the loader rewrites active on
+    its move off ekFS and on each SET). The owner's lines may differ; they are reported, not failed.
+    -> (ok, line)"""
+    names = [active_name(l) for l in active_lines(now)]
+    t_now = [n for n in names if n.startswith('~T ')]
+    o_now = [n for n in names if not n.startswith('~T ')]
+    t_want, o_want = saved.get('on') or [], saved.get('owner_on') or []
+    head = ('/mods/active was saved over the route (%s) and set back over TELOS (protocol 2): %s'
+            % (saved.get('active') or 'there was none', set_text))
+    if t_now != t_want or missing:
+        return False, ('%s, but its ~T lines read back %s, not %s%s (%s)' % (
+            head, ', '.join(t_now) or 'none', ', '.join(t_want) or 'none',
+            '; on before and no longer listed: %s' % ', '.join(missing) if missing else '', back))
+    owner = ''
+    if o_now != o_want:
+        owner = ('; the owner\'s lines differ, left as the loader has them (never set by a run): saved %s, now %s'
+                 % (', '.join(o_want) or 'none', ', '.join(o_now) or 'none'))
+    return True, '%s; read back: ~T lines as saved (%s)%s (%s)' % (head, ', '.join(t_want) or 'none', owner, back)
+
+
+def claim_mods_files_under(u, folder):
+    """The live files the current claim's manifest holds below /mods/<folder> (rel paths)."""
+    nonce = (elklock.holder(u) or {}).get('nonce')
+    if not nonce:
+        return []
+    try:
+        with open(os.path.join(elklock.DIR, 'manifests', '%s.json' % nonce), encoding='utf-8') as fh:
+            m = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return sorted(k for k, v in (m.get('files') or {}).items()
+                  if k.startswith(folder + '/') and not (v or {}).get('removed'))
+
+
+def modsgate_args(gate, u, port):
+    """-> modsgate's command line up to the op: the unit's port and, for a unit other than the
+    Rytm (modsgate's default), --unit, so the write policy records in the manifest of the claim of
+    THAT unit (an A4 run's /mods items are released with the A4's claim)."""
+    return [sys.executable, gate] + (['--unit', u] if u != 'rytm' else []) + ['--port', port]
+
+
+def drive_put_args(w):
+    """`drive-put WAV PATH [gap=MS]` (analogrun's background +Drive upload) -> (WAV, PATH)."""
+    a = [x for x in w[1:] if '=' not in x]
+    if len(a) != 2 or not a[1].startswith('/'):
+        raise Refused('drive-put WAV PATH [gap=MS]: a WAV and an absolute +Drive file path, not %r'
+                      % ' '.join(w))
+    return a[0], a[1]
 
 
 def drive_rows(ls_text):
@@ -726,6 +1022,19 @@ def starts_needed(info):
     return want
 
 
+def screen_wait_lines(summs, most=20):
+    """-> one line per timed expect-screen match in a plan run's summaries (analoghealth's
+    summary.json `screen_waits`: ms from the check's start, and from the end of the step
+    before it, such as a save's YES tap), at most `most`; none from an older analoghealth."""
+    waits = [w for sm in summs for w in sm.get('screen_waits') or []]
+    lines = ['screen wait [%s] %s: %d ms%s' % (
+        w.get('step'), w.get('ref'), w.get('ms', 0), '' if w.get('since_step_before_ms') is None
+        else ' (%d ms after the step before ended)' % w['since_step_before_ms']) for w in waits[:most]]
+    if len(waits) > most:
+        lines.append('(%d more screen waits in summary.json)' % (len(waits) - most))
+    return lines
+
+
 def start_verdict(expect, rc, run_dir):
     """-> (as expected, line) for a run from a start: it passes, or it stops in the section
     `expect` (its first failure there, not earlier)."""
@@ -828,17 +1137,38 @@ def load_config(path=CONFIG):
         headroom=headroom.Limits.from_config(c),
         headroom_wait=float((c.get('emulator_headroom') or {}).get('start_wait_secs', 120)),
         write_policy=(policy or '(ANALOGHEALTH_POLICY is empty)') if c.get('require_write_policy') else None,
+        handover_on_units=c.get('handover_on_units') is True,
+        second_try_on_units=c.get('second_try_on_units') is True,
+        plan_sections_on_units=c.get('plan_sections_on_units') is True,
+        late_flash_passes=c.get('late_flash_passes', True) is not False,
         starts=c.get('starts') or os.path.join(HERE, 'starts'),
         keep_awake=c.get('keep_awake', True) is not False,
         midi_clients=tuple(c['midi_clients']) if 'midi_clients' in c else MIDI_CLIENTS,
         emulator=dict(c.get('emulator') or {}),
+        # where the bulky folders go (the emulators' card copies, setup snapshots); default in STATE
+        emulators_dir=c.get('emulators_dir') or os.path.join(STATE, 'emulators'),
+        snapshots_dir=c.get('snapshots_dir') or os.path.join(STATE, 'snapshots'),
+        emulator_keep=max(int(c['emulator_keep']), 0) if 'emulator_keep' in c else EMU_KEEP,
         units=units)
 
 
 CFG = load_config()
 UNITS = CFG['units']
+EMUS, SNAPS = CFG['emulators_dir'], CFG['snapshots_dir']
 PERSON = CFG['person']
+HANDOVER_ON_UNITS = CFG['handover_on_units']     # a go may allow handovers (handover.py); off: a unit run stops as always
+SECOND_TRY_ON_UNITS = CFG['second_try_on_units']   # second tries, holds and the rescue of failed flashes (secondtry.py)
+PLAN_SECTIONS_ON_UNITS = CFG['plan_sections_on_units']   # independent, always and recover sections (plansections.py)
+LATE_FLASH_PASSES = CFG['late_flash_passes']     # a flash that timed out passes once the flashed OS is read back twice
+# what the person does at a hardware run's replug-usb step: unit, then ' (n of m)' or ''
+REPLUG_HAND = ('replug the %s\'s USB cable by hand%s (a USB replug, not a power cycle: leave the unit '
+               'switched on): unplug the USB cable, wait 5 s, plug it in again')
+REPLUG_WAIT = 90                                # s for the port to answer a ping after a replug
 # what the person does at a hardware run's power-cycle step: unit, then ' (n of m)' or ''
+# what the person does at a hardware run's usb-audio play step: unit, seconds, then ' (n of m)' or ''
+USB_AUDIO_HAND = ('on the computer the %s is cabled to by USB (USB CONFIG is USB AUDIO/MIDI now), play about %g s '
+                  'of audio to its playback device (the Rytm\'s "Speakers" / Analog Rytm MKII output)%s, then stop '
+                  'and close the player; touch nothing on the unit')
 POWER_CYCLE_HAND = ('power cycle the %s%s by hand: switch it off, wait 10 s, switch it on, and let it '
                     'boot to its start screen; nothing is sent to it meanwhile')
 # what the person does at a flash's stall branch: unit, then the file flashed
@@ -846,6 +1176,10 @@ STALL_HAND = ('the %s stalled on its restart after flashing %s: the new OS is wr
               'it over MIDI now. First read its screen by eye and say in the thread what it shows (expected: '
               'SUCCESS! REBOOTING) and the time. Then power cycle it by hand: switch it off, wait 10 s, switch '
               'it on, and let it boot to its start screen. Nothing is reflashed')
+# what the person does after a flash that was sent whole, when the unit gives no OS: unit, then the file
+CYCLE_HAND = ('the %s was sent all of %s and gives no OS since: power cycle it by hand (switch it off, wait 10 s, switch '
+              'it on, let it boot to its start screen). Say in the thread what its screen showed before. Its OS is '
+              'then read twice; nothing is reflashed')
 FALLBACK = CFG['approval_fallback']       # when the client cannot show the prompt: popup, thread or both
 if FALLBACK not in ('popup', 'thread', 'both'):
     raise SystemExit('config.toml: approval_fallback must be popup, thread or both, not %r' % FALLBACK)
@@ -856,7 +1190,7 @@ RUNNER = os.path.join(ANALOGHEALTH, 'tools', 'analogrun.py') if ANALOGHEALTH els
 DINPROBE = os.path.join(ANALOGHEALTH, 'tools', 'dinprobe.py') if ANALOGHEALTH else None
 DIGIHEALTH = CFG['digihealth']            # a digihealth tree with tools/digirun.py (Digitone)
 SAMPLEGATE = CFG['samplegate']            # samplegate.py: the Rytm's +Drive sample store (drive_items)
-MODSGATE = CFG['modsgate']                # modsgate.py: the Rytm's +Drive /mods folder (drive_items)
+MODSGATE = CFG['modsgate']                # modsgate.py: the Drive Loader's /mods (Rytm, A4; drive_items)
 MODSGATE_ELEKLOADER = CFG['modsgate_elekloader']   # the elekloader tree modsgate runs (ELEKLOADER)
 EMU_CONF = CFG['emulator']                # [emulator]: timing, stream, the CPU gate's numbers
 ANALOG_EMU = CFG['analog_emu']            # folder with analog-emu's rytm.exe and a4.exe
@@ -907,6 +1241,44 @@ def reply_id(mid):
     empty, spaced, or a bare word like "yes", which is an answer, not the reply's id."""
     mid = (mid or '').strip()
     return '' if not mid or re.search(r'\s', mid) or re.fullmatch(r'[A-Za-z]+', mid) else mid
+
+
+def can_pause(unit):
+    """Whether the unit's plans run in analogrun's process with runpause.py (Rytm, A4). digirun has
+    no pause: a Digitone or Digitakt plan stops at its first failure, as always."""
+    return (UNITS.get(unit) or {}).get('runner') is True
+
+
+def handover_refusal(target):
+    """Why no run on `target` may hand over here, or None."""
+    if not ANALOGHEALTH or not os.path.isfile(os.path.join(ANALOGHEALTH, 'tools', 'runpause.py')):
+        return 'handover needs an analoghealth with tools/runpause.py'
+    if target == 'hardware' and not HANDOVER_ON_UNITS:
+        return 'handovers on a unit are switched off here (handover_on_units in config.toml): a run stops at its ' \
+            'first failure'
+    return None
+
+
+def sections_refusal(info):
+    """Why a plan with optional sections (plansections.py) may not run on a unit here, or None."""
+    if not plansections.used(info['steps']) or PLAN_SECTIONS_ON_UNITS:
+        return None
+    return '%s has %s: these sections are switched off on units here (plan_sections_on_units in config.toml), and the ' \
+        'plan would not run as its emulator pass did' % (info['name'], ', '.join(
+            '[%s]' % n for n, _ in info['steps'] if plansections.kind(n)))
+
+
+def reads_only(steps):
+    """Whether every step of a `;` list only reads the unit."""
+    ops = {(p.split() or [''])[0].lower() for p in re.split(r'[;\n]', steps)} - {''}
+    return bool(ops) and ops <= {'ping', 'stats', 'shot', 'wait', 'say', 'expect-screen'}
+
+
+def second_try_refusal():
+    """Why no unit run gets a second try, a hold or a rescued flash here, or None."""
+    return None if SECOND_TRY_ON_UNITS else (
+        'second tries and holds on a unit are switched off here (second_try_on_units in config.toml): a stopped run '
+        'ends as always')
 
 
 def flash_key(unit, digest, over=None):
@@ -1088,6 +1460,27 @@ def drop_emu_copies(work, older_than=None):
     return freed
 
 
+def folder_bytes_newest(work):
+    """(bytes, newest mtime) of the files in folder `work` and its subfolders."""
+    size, newest = 0, 0.0
+    for root, _, files in os.walk(work):
+        for f in files:
+            try:
+                st = os.stat(os.path.join(root, f))
+            except OSError:
+                continue
+            size, newest = size + st.st_size, max(newest, st.st_mtime)
+    return size, newest or os.path.getmtime(work)
+
+
+def drop_emu_folder(work):
+    """Remove the emulator folder `work` whole -> bytes freed. A file still open (Windows) stays,
+    with its folder, for the next sweep."""
+    before = folder_bytes_newest(work)[0]
+    shutil.rmtree(work, ignore_errors=True)
+    return before - (folder_bytes_newest(work)[0] if os.path.isdir(work) else 0)
+
+
 # ---- sessions, jobs, approvals ------------------------------------------------------------
 
 class Session:
@@ -1098,13 +1491,26 @@ class Session:
         self.os_left = {}                 # unit -> (image name, stock?) after a hardware flash
         self.mods_saved = {}              # (unit, target) -> the /mods/active a mods-active step saved (file, or None:
                                           # there was none), until written back
+        self.store_sent = set()           # (unit, target) where a telos store-send of this session answered OK
+        self.owner_seen = {}              # (unit, target) -> TELOS protocol at this session's last owner-mods clear
+        self.owner_run = {}               # (unit, target) -> {start: cleared|found, cleared_by: plan path} of the
+                                          # last owner-mods clear stage (an emulator pass records it)
         self.mods_gone = {}               # unit -> {'/mods/~T X': (step no, time, /mods after)}: a hardware
                                           # mods-remove removed it and listed /mods without it
+        self.mods_dots = set()            # (unit, target) where a /mods listing showed a dot file (.armed): only
+                                          # a DL_TEST_ARMED 0.1 route lists them, so only then is not=.NAME shown
+        self.flash_open = {}              # unit -> a failed hardware flash whose OS is not known yet (book_flash_os)
         self.flashed_at = {}              # unit -> step no of this session's last hardware flash
+        self.telos_ev = {}                # unit -> hardware TELOS evidence for release (note_telos): {'writes':
+                                          # {name: step no}, 'seen': {name: (step no, gone?, how)}, 'list':
+                                          # (step no, {names}, how) of the last whole TELOS list}
         self.din_claims = {}              # DIN interface device (din-NAME) -> the unit it was claimed for
         self.din_pending = []             # hardware runs' DIN probes not read yet: {unit, devs, result}
         self.din_kept = set()             # interfaces a probe found a unit on (kept until its release)
         self.steps = itertools.count(1)   # orders the two above
+        self.claimed = {}                 # unit -> the elklock claim's nonce, when this session's claim tool took it
+        self.notes = []                   # what elkbench did by itself (a hold it ended), for status
+        self.driven = set()               # units a hardware call of this session passed check_hardware for
 
     def folder(self, unit):
         """This session's evidence folder in the unit's evidence folder."""
@@ -1115,8 +1521,8 @@ class Session:
     def env(self):
         # Both names, so tools that read Claude Code's (and scripts written for it) still see them
         e = dict(os.environ, ELKBENCH_SESSION_ID=self.sid, CLAUDE_CODE_SESSION_ID=self.sid,
-                 PYTHONIOENCODING='utf-8')
-        for k in ('ELKBENCH_CLIENT_PID', 'CLAUDE_PID'):     # not the daemon's own
+                 PYTHONIOENCODING='utf-8', ELKBENCH_FAILTYPES=FAILTYPES)
+        for k in ('ELKBENCH_CLIENT_PID', 'CLAUDE_PID', handover.ENV, plansections.AFTER_ENV, plansections.CLAIM_ENV):   # not the daemon's own; a handover is per job
             e.pop(k, None)
         if self.pid:
             e['ELKBENCH_CLIENT_PID'] = e['CLAUDE_PID'] = str(self.pid)
@@ -1222,6 +1628,28 @@ def midi_lines(srv, others, error, last_srv=None, flash=False):
     return warn, line
 
 
+def kill_tree(p):
+    """Kills p with every process it started (an elklock run and the tool under it): taskkill /T on
+    Windows, the process group elsewhere (p started with start_new_session)."""
+    if WINDOWS:
+        try:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], capture_output=True,
+                           timeout=30, **NOWIN)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        import signal
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+TIMED_OUT = 124             # run_tree's exit code for a command killed at its time limit
+DRAIN = 30                  # s to wait for a killed command's output; a process that cannot be
+                            # killed keeps the pipe, and its output is then given up
+
+
 def stall_refusal(unit):
     """Why nothing may drive a unit elklock marks as stalled on its restart."""
     return ('%s. Its MIDI port must stay closed: no shot, steps, data, plan, flash or restore. Run '
@@ -1239,21 +1667,62 @@ def run_limited(cmd, cwd, env, limit):
         out, _ = p.communicate(timeout=limit)
         return p.returncode, out, False
     except subprocess.TimeoutExpired:
-        if WINDOWS:
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], capture_output=True,
-                           timeout=30, **NOWIN)
-        else:
-            import signal
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        kill_tree(p)
         try:
-            out, _ = p.communicate(timeout=30)
+            out, _ = p.communicate(timeout=DRAIN)
         except subprocess.TimeoutExpired:      # a process that cannot be killed keeps the pipe
             p.kill()
             out = ''
         return (p.returncode if p.returncode is not None else -9), out or '', True
+
+
+def run_held(job, cmd, cwd, env):
+    """-> (rc, output): a hardware plan's command run to its end, with job.proc set meanwhile so that
+    cancel can end it, with every process it started, at a wait for the person."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, encoding='utf-8', errors='replace',
+                         **(NOWIN if WINDOWS else {'start_new_session': True}))
+    job.proc = p
+    try:
+        out, _ = p.communicate()
+    finally:
+        job.proc = None
+    return p.returncode, out or ''
+
+
+def run_tree(cmd, timeout, cwd=None, env=None):
+    """subprocess.run(cmd, capture_output=True, text=True, timeout=timeout) for a tool run under
+    `elklock run`, without its two holes: on timeout it kills only the direct child (elklock), and
+    then waits with no limit for the output pipe, which the tool under it still holds (2026-12-09:
+    a modsgate stuck in a winmm call held the daemon's job until it was killed by hand). Here the
+    whole tree is killed and the output waited for DRAIN s at most. -> a CompletedProcess; on
+    timeout its returncode is TIMED_OUT, `timed_out` is True and stderr ends with a line saying so."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, encoding='utf-8', errors='replace',
+                         **(NOWIN if WINDOWS else {'start_new_session': True}))
+    try:
+        out, err = p.communicate(timeout=timeout)
+        r = subprocess.CompletedProcess(cmd, p.returncode, out or '', err or '')
+        r.timed_out = False
+        return r
+    except subprocess.TimeoutExpired:
+        kill_tree(p)
+        try:
+            out, err = p.communicate(timeout=DRAIN)
+            drained = True
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err, drained = '', '', False
+        r = subprocess.CompletedProcess(cmd, TIMED_OUT, out or '', (err or '') + (
+            'elkbench: no end in %g s: killed with every process it started%s\n'
+            % (timeout, '' if drained else '; its output was given up (a process kept the pipe)')))
+        r.timed_out = True
+        return r
+
+
+# what a tool's winmm watchdog says when a Windows MIDI call hung (analoghealth winmidi, elekloader
+# winmm): the MIDI service is stuck for every program on the PC, and a retry only hangs again
+MIDI_STUCK = 'Windows MIDI did not return from'
 
 
 class Held:
@@ -1275,22 +1744,155 @@ class Job:
     def __init__(self, sess, kind, unit, target, desc):
         self.id = 'r-' + secrets.token_hex(3)
         self.sess, self.kind, self.unit, self.target, self.desc = sess, kind, unit, target, desc
-        self.state = 'running'            # running | pass | fail | approved | refused
+        self.state = 'running'            # running | pass | fail | recovered (no pass) | approved | refused
         self.lines = []
         self.started, self.ended = time.time(), None
         self.log = os.path.join(STATE, 'jobs', self.id + '.log')
         self.listen_file = os.path.join(STATE, 'jobs', self.id + '.listen.json')   # a plan's listen step
         self.listening = None             # what the person listens for while the plan waits
         self.power_cycle = False          # ... and whether it waits for a power cycle by hand
+        self.replug = False               # ... or for a USB replug by hand
+        self.usb_audio = False            # ... or for USB audio played by hand
+        self.stall_wait = False           # ... or, inside a plan's flash, for the stall branch's power cycle
+        self.handover_on = False          # whether this run may pause for its session (handover.py)
+        self.handover_file = os.path.join(STATE, 'jobs', self.id + '.handover.json')
+        self.plan_info = None             # ... the plan it runs, for the steps by hand
+        self.reads_only = None            # ... why only reads may go by hand from now on, or None
+        self.hand = threading.Lock()      # one handover call of this run at a time
+        self.cancelled = None             # why, once cancel ended it at such a wait
+        self.proc = None                  # the command a hardware plan runs now (cancel ends it), or None
         self.batch = None                 # a batch's batch.Batch: its progress while it runs
         self.limit = None                 # s before the job's commands are killed, or None
         self.midisrv = None               # the midisrv line logged when it started (hardware)
+        self.fail = []                    # a failed run's failing part and first FAIL/refused line (fail_lines)
         self.stall = None                 # a flash's stall branch: {'dir', 'lines', 'cycled', ...}
+        # what sort_failure needs to type a failure of this job ({'kind', 'expected_os', 'flash_log'}),
+        # set only by the jobs it types (plans and flashes); None: not typed
+        self.failure_ctx = None
+        self.failure = None               # a failed run's type (failtypes.FailureType as a dict)
+        self.cleanup = []                 # cleanups elkbench itself saw fail (always sections with mods steps)
+        self.fail_at = None               # the section an emulator run fails on purpose (run_plan fail_on_purpose)
+        self.handovers = None             # {'verdict', 'story', 'handovers', 'repeated_reads'} of a run that had any
+        self.failure_line = None          # ... as the one line its result shows
+        self.nonce = None                 # the claim it runs under (hardware)
+        self.go_item = None               # the go's item it runs, when that has a second-try line
+        self.token = None                 # ... and that go
+        self.began = None                 # what the unit was like when it started (unit_left)
+        self.second_of = None             # the first try's record, when this run is the second
+        self.run_dir = None               # a plan's (last) run folder
+        self.flash_after = None           # after_flash's result, when a stage of the run has it already
+        self.went_on = None               # the line on a plan's flash settled after its runner gave up
+        self.rescue = False               # whether it waits for the power cycle after a flash with no OS
+        self.held = False                 # its stop has had its hold
+
+    def env(self):
+        """The environment of this run's commands: its session's, and where to pause, if it may."""
+        env = dict(self.sess.env(), **({handover.ENV: self.handover_file} if self.handover_on else {}))
+        if self.target == 'hardware' and plansections.used((self.plan_info or {}).get('steps') or []):
+            env[plansections.CLAIM_ENV] = json.dumps([sys.executable, ELKLOCK, 'run', self.unit, '--', sys.executable,
+                                                      '-c', 'pass'])    # exit 0: the claim is held
+        if self.fail_at and self.target == 'emulator':
+            env['ANALOGRUN_FAIL_ON_PURPOSE'] = self.fail_at
+        return env
+
+    def paused(self):
+        """The handover this run waits in (runpause.py's record), or None."""
+        rec = read_json(self.handover_file, None) if self.handover_on and self.state == 'running' else None
+        return rec if rec and time.time() < rec['until'] else None
+
+    def fail_shown(self):
+        """The fail lines its summary does not hold already (a cap on the kept lines can cut them)."""
+        return [l for l in self.fail if l not in self.lines] if self.state == 'fail' else []
 
     def summary(self):
         took = (self.ended or time.time()) - self.started
-        head = '%s: %s %s (%s, %s) %.0f s' % (self.state, self.id, self.desc, self.unit, self.target, took)
-        return [head] + ([self.batch.progress()] if self.batch and self.state == 'running' else self.lines)
+        again = bool(self.second_of) and self.state in ('pass', 'fail', 'recovered')
+        head = '%s%s: %s %s (%s, %s) %.0f s' % (self.state, ' on the second try' if again else '', self.id, self.desc,
+                                                self.unit, self.target, took)
+        if self.batch and self.state == 'running':
+            return [head, self.batch.progress()]
+        typed = [self.failure_line] if self.state in ('fail', 'recovered') and self.failure_line else []
+        return [head] + ([secondtry.first_line(self.second_of)] if again else []) + typed + self.fail_shown() + self.lines
+
+
+FAIL_REASON = re.compile(r'(fail|FAIL|refused|REFUSED)\b')
+FAIL_PART = re.compile(r': FAIL \(')
+
+
+def fail_lines(out, most=600):
+    """A failed run's output -> its failing part (the first `...: FAIL (` verdict line, its run folder
+    cut) and its reason (the first line that starts with fail, FAIL or refused), each prefixed, for status:
+    the reason otherwise stood only in jobs/<run>.log once the kept lines' cap cut it."""
+    lines = [l.strip() for l in (out or '').splitlines() if l.strip()]
+    part = next((l for l in lines if FAIL_PART.search(l)), None)
+    why = next((l for l in lines if FAIL_REASON.match(l)), None)
+    cut = lambda l: l if len(l) <= most else l[:most] + ' ...'
+    res = []
+    if part:
+        res.append('failed at: ' + cut(re.sub(r' - \S.*$', '', part)))
+    if why:
+        res.append('fail line: ' + cut(why))
+    return res
+
+
+def failure_line(rec):
+    """A failure type (failtypes.FailureType as a dict) as the one line a result shows."""
+    if rec.get('error'):
+        return 'failure: not typed (%s)' % rec['error']
+    kind = rec['type'] + (' (%s)' % rec['flash_outcome'] if rec.get('flash_outcome') else '')
+    return 'failure: %s; sent: %s; first to act: %s' % (kind, rec['sent'], rec['actor'])
+
+
+def failure_of(text, kind=None, expected_os=None, flash_log=None, error=None):
+    """The failure type of a failed run -> (record, line).
+
+    text: everything the job printed, as its jobs/<run>.log holds it (the command line first);
+    error: the daemon's own error, when the run ended on one; flash_log: the flasher's log of this
+    flash only; expected_os: the OS the flash should bring. Never raises: an error in the typing
+    becomes a record {'error': ...}, and the run's result stays as it is."""
+    try:
+        whole = (text or '') + ('\n' + error if error else '')
+        rec = failtypes.classify(whole, kind=kind, expected_os=expected_os, flash_log=flash_log).as_dict()
+    except Exception as e:                # noqa: BLE001 - typing must never fail or hide a run's result
+        rec = {'error': '%s: %s' % (type(e).__name__, e)}
+    try:
+        return rec, failure_line(rec)
+    except Exception as e:                # noqa: BLE001
+        rec = {'error': '%s: %s' % (type(e).__name__, e)}
+        return rec, failure_line(rec)
+
+
+def plan_flash_booked(summ, run_dir):
+    """How a hardware plan's flash leaves the OS on record, from the summary of the part that ran it:
+    'ok', 'stalled' (not power cycled), 'failed' (the flasher ran and the flash step failed), or None
+    (the flash never started: a claim or emulator-run refusal leaves the record as it was)."""
+    step = next((st for st in summ.get('steps') or [] if st.get('step') == 'flash'), None)
+    if not step:
+        return None
+    if summ.get('stall') and not summ['stall'].get('cycled'):
+        return 'stalled'
+    if step.get('result') == 'ok' and summ.get('flash_sha256'):
+        return 'ok'
+    if step.get('result') != 'FAIL':
+        return None
+    # testplan records whether it started the flasher; an older one does not, but then its log is there
+    ran = summ['flash_ran'] if 'flash_ran' in summ else bool(run_dir) and os.path.isfile(
+        os.path.join(run_dir, 'elkflash.log'))
+    return 'failed' if ran else None
+
+
+def read_from(path, at=0):
+    """A text file from byte `at` on, or '' when it cannot be read."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            fh.seek(at)
+            return fh.read()
+    except (OSError, TypeError, ValueError):
+        return ''
+
+
+# The tool call running in this handler thread: what t_steps typed of its failure, for the call log.
+CALL = threading.local()
 
 
 class Daemon:
@@ -1302,9 +1904,16 @@ class Daemon:
         # which can fall between the two flashes of one go
         self.approvals_path = os.path.join(STATE, 'approvals.json')
         self.approvals = read_json(self.approvals_path, {})
+        # "<session> <text_id>" -> when approval_text gave that text: a typed yes to the posted text
+        # (approve_plan reply) counts only for DIALOG_TIMEOUT after it; on disk for restarts
+        self.texts_path = os.path.join(STATE, 'approval-texts.json')
+        self.texts = read_json(self.texts_path, {})
+        self.last_run = {}                # unit -> id of the last hardware run on it
+        self.touched = {}                 # unit -> what else than reads was sent to it since that run
         self.ports = {}                   # (unit, target) -> PortLock: one user per port
         self.last_midisrv = None          # midisrv's pids at the last hardware job (midi_lines)
         self.emulators = {}               # (session, unit) -> dict(proc, session, build, address)
+        self.runtimes = {}                # (session, unit) -> emuruntime.Runtime while one runs
         self.prune_guard = threading.Lock()   # one prune_emu_copies sweep at a time
         self.dialog = threading.Lock()
         self.passes_path = os.path.join(STATE, 'emulator-passes.json')
@@ -1376,8 +1985,10 @@ class Daemon:
             raise Refused('no runner for %s' % name)
         return UNITS[name]
 
-    def check_hardware(self, s, units):
-        """The session holds every claim, the required write policy is there, the units are."""
+    def check_hardware(self, s, units, restore=False, run=False):
+        """The session holds every claim, the required write policy is there, the units are. restore: the call
+        only reads, or puts a unit's rest OS back, which is all a claim under a restore lock is for. run: a
+        plan, a flash or a slot clear, on record by itself; any other call that may write is noted (touched)."""
         if WRITE_POLICY and not os.path.isfile(WRITE_POLICY):
             raise Refused('require_write_policy is set but there is no analoghealth write policy '
                           '(%s); hardware tools stay off until it is back' % WRITE_POLICY)
@@ -1391,6 +2002,26 @@ class Daemon:
                               % (PERSON, u, h['listening'].get('what', '')))
             if elklock.stalled(u):
                 raise Refused(stall_refusal(u))
+            lock = elklock.restore_lock(u)
+            if lock and lock.get('nonce') != h.get('nonce') and not restore:
+                raise Refused('this claim is for the restore only (reads, and the flash of its rest OS): '
+                              + elklock.restore_line(u, lock))
+        if not restore and not run:
+            self.touched.update((u, 'another call (%s)' % stamp()) for u in units)
+        # from here a call may send to the units: release then does every check (undriven)
+        s.driven.update(units)
+
+    def undriven(self, s, u):
+        """Whether `s` is known to have sent nothing to `u` under its claim: this session's claim tool
+        took the claim (the same elklock nonce now), no hardware call of it passed check_hardware since,
+        and elklock saw no device use of the claim (an `elklock run`, or a device command its hook let
+        through, sets `used` past `since`). Anything unknown counts as driven."""
+        nonce = s.claimed.get(u)
+        h = elklock.holder(u) or {}
+        if not nonce or h.get('nonce') != nonce or u in s.driven or u in s.os_left:
+            return False
+        since, used = h.get('since'), h.get('used')
+        return since is not None and used is not None and used - since < 1
 
     def emulator_procs(self, unit):
         """PIDs of this unit's emulator processes, ours or started by hand (a window)."""
@@ -1421,27 +2052,34 @@ class Daemon:
         someone else, and driving it would change their test."""
         e = self.emulators.get((s.sid, unit))
         if e and e['proc'].poll() is None:
+            rt = self.runtimes.get((s.sid, unit))
+            if rt and not rt.proxy.stopped:     # a runtime-start runs: the next parts go through its proxy
+                return rt.proxy.analogrun_addr
             return e['address']
         if not UNITS[unit]['emu']:
             raise Refused('there is no %s emulator with USB MIDI' % unit)
         raise Refused('this session has no %s emulator: give build (the OS .syx to boot), or start '
                       'one with the emulator tool (emulators started by hand are not used)' % unit)
 
-    def emu_ready(self, s, unit, build, snapshot=None, power_off=False, timing=None):
+    def emu_ready(self, s, unit, build, snapshot=None, power_off=False, usb_audio=False, timing=None):
         """-> (address, lines): with `build`, a fresh emulator of this session boots it first
         (any it runs is stopped), saving the separate emulator calls; else the running one.
-        power_off: it starts with --power-off, for a plan's power-cycle steps. timing: the call's
-        timing options (TIMING_OPTS) and the plan's settings, as {'call': {...}, 'plan': {...}}."""
+        power_off: it starts with --power-off, for a plan's power-cycle steps. usb_audio: with
+        --usb-audio-idle, for a plan's usb-audio play steps. timing: the call's timing options
+        (TIMING_OPTS) and the plan's settings, as {'call': {...}, 'plan': {...}}."""
         if not build:
             if power_off and not (self.emulators.get((s.sid, unit)) or {}).get('power_off'):
                 raise Refused('this plan has power-cycle steps: give build, so that its emulator starts '
                               'with the power-off save (the running one did not)')
+            if usb_audio and not (self.emulators.get((s.sid, unit)) or {}).get('usb_audio'):
+                raise Refused('this plan has usb-audio play steps: give build, so that its emulator starts '
+                              'with --usb-audio-idle (the running one did not)')
             return self.emu_port(s, unit), []
         mine = self.emulators.get((s.sid, unit))
         if mine and mine['proc'].poll() is None:
             self.stop_emulator(mine)
         lines = self.t_emulator(s, dict((timing or {}).get('call') or {}, action='start', unit=unit, build=build,
-                                        _plan=(timing or {}).get('plan')), snapshot, power_off)
+                                        _plan=(timing or {}).get('plan')), snapshot, power_off, usb_audio)
         addr = self.emu_port(s, unit)
         if UNITS[unit].get('emulator') != 'digiemu':   # digiemu_start waits for its OS itself
             exact = ((self.emulators.get((s.sid, unit)) or {}).get('timing') or {}).get('mode') == 'exact'
@@ -1587,6 +2225,14 @@ class Daemon:
         e['boots'] = e.get('boots', 1) + 1
         return 0, 'ok power-cycle: switched off (%s), boot on its card: up again at %s (%s)\n' % (
             saved[0], e['address'], e['log'])
+
+    def on_usb(self, unit):
+        """Whether the unit's MIDI port is there (check_connected, as a yes or no)."""
+        try:
+            self.check_connected(unit, 'hardware')
+            return True
+        except Refused:
+            return False
 
     def check_connected(self, unit, target):
         try:
@@ -1834,6 +2480,13 @@ class Daemon:
         fmt = settings.get('format', '1')
         if fmt not in PLAN_FORMATS:
             raise Refused('plan format %s; this server reads format %s' % (fmt, ', '.join(PLAN_FORMATS)))
+        if plansections.used(steps):
+            if fmt != plansections.FORMAT:
+                raise Refused('independent, always and recover sections need `format = %s` in the plan, so that an '
+                              'elkbench that does not know them refuses it' % plansections.FORMAT)
+            if not getattr(testplan, 'PLAN_SECTIONS', None):
+                raise Refused('this analoghealth does not know independent, always and recover sections (no '
+                              'tools/runsections.py): it would run them as any other section')
         here = os.path.dirname(path)
         rel = lambda p: os.path.normpath(p if os.path.isabs(p) else os.path.join(here, p))
         unit = settings.get('unit', 'rytm')
@@ -1861,12 +2514,17 @@ class Daemon:
         if os_file and not os.path.isfile(os_file):
             raise Refused('the plan runs on %s (os =), which does not exist' % os_file)
         os_sha = sha256(os_file) if os_file else None
+        # writes = SLOTS: test slots stock itself writes during the plan (no save-project step)
+        try:
+            stock_writes = stock_write_slots(settings.get('writes'))
+        except ValueError as e:
+            raise Refused(str(e))
         refs = rel(settings.get('refs', 'refs'))
         ref_files = sorted(f for f in os.listdir(refs) if f.endswith('.bin')) if os.path.isdir(refs) else []
         ref_sums = [(f, sha256(os.path.join(refs, f))) for f in ref_files]
         # send in a plan: a file an earlier capture step saved in the run folder, or an absolute
         # path, which must hold dumps only (as steps' send) and is part of what a pass vouches for
-        captured, send_sums = set(), []
+        captured, send_sums, drive_puts = set(), [], []
         for _, lines in steps:
             for l in lines:
                 w = shlex.split(l, comments=True)
@@ -1880,6 +2538,13 @@ class Daemon:
                                       'capture step saved' % w[1])
                     self.check_dumps(w[1], here)
                     send_sums.append((w[1], sha256(w[1])))
+                elif w[0].lower() == 'drive-put':
+                    put = drive_put_args(w)
+                    if not os.path.isabs(put[0]) or not os.path.isfile(put[0]):
+                        raise Refused('drive-put %s: a plan uploads a WAV by its absolute path, and the '
+                                      'file must exist' % put[0])
+                    drive_puts.append((l.split('#')[0].strip(), put[0], sha256(put[0]),
+                                       os.path.getsize(put[0]), put[1]))
         # start = START: the plan's own run starts from that built-in start, not a fresh emulator
         # (a plan for a state only a start leaves, such as a project loaded from a cleared slot)
         home = (settings.get('start') or '').strip().lower() or None
@@ -1898,17 +2563,41 @@ class Daemon:
         vouched = {'unit': unit, 'steps': steps, 'flash': flash_sha, 'refs': ref_sums}
         if send_sums:                 # left out otherwise, so earlier passes still count
             vouched['sends'] = send_sums
+        if drive_puts:                # likewise: the WAVs a plan's drive-put steps upload
+            vouched['drive_puts'] = [(f, d, path) for _l, f, d, _n, path in drive_puts]
         # mods-put: the files a plan uploads to /mods are part of what its pass vouches for
         mods_lines = [l for _, lines in steps for l in lines if modsteps.is_mods_step(l)]
         mods_files = []
         if mods_lines:
             try:
-                mods_files = [(f, sha256(f), os.path.getsize(f)) for f in modsteps.put_files(steps, here)]
+                mods_files = [(f, sha256(f), os.path.getsize(f)) for f in modsteps.put_files(steps, here, unit)]
             except ValueError as e:
                 raise Refused(str(e))
             vouched['mods'] = [(os.path.basename(f), d) for f, d, _n in mods_files]
+        # owner-mods = clear-for-run: the run starts from an empty owner store (ownerclear.py); the pass
+        # vouches for the setting only, nothing of the unit's store
+        try:
+            owner_clear = ownerclear.setting(settings.get(ownerclear.SETTING))
+        except ValueError as e:
+            raise Refused(str(e))
+        if owner_clear:               # left out otherwise, so earlier passes still count
+            vouched['owner_mods'] = ownerclear.VALUE
         if home:
             vouched['start'] = home
+        if stock_writes:              # left out otherwise, so earlier passes still count
+            vouched['writes'] = sorted(stock_writes)
+        # runtime-start: the scripts a plan runs as the emulator's host are part of what its pass vouches for
+        try:
+            runtimes = emuruntime.check(steps, here)
+            names = [n for n, _ in steps]
+            if runtimes and settings.get('snapshot-after') in names:
+                emuruntime.check(steps, here, names.index(settings['snapshot-after']) + 1)
+        except ValueError as e:
+            raise Refused(str(e))
+        if runtimes:
+            if UNITS[unit].get('runner') is not True or not UNITS[unit].get('emu_exe'):
+                raise Refused('runtime-start runs on the Rytm and A4 emulators (analog-emu); not on the %s' % unit)
+            vouched['runtime'] = [(os.path.relpath(p, here), sha256(p), a) for p, a in runtimes]
         old_key = hashlib.sha256(json.dumps(vouched, sort_keys=True).encode()).hexdigest()
         if os_sha:                    # left out otherwise, so earlier passes still count
             vouched['os'] = os_sha
@@ -1926,26 +2615,41 @@ class Daemon:
             if after not in names:
                 raise Refused('snapshot-after names no section of the plan: %r' % after)
             setup = names.index(after) + 1
+            odd = [n for n in names[:setup] if plansections.kind(n)]
+            if odd:
+                raise Refused('snapshot-after = %r: the setup holds [%s], and an independent, always or recover section '
+                              'builds no state' % (after, odd[0]))
             # the emulator skips (hardware) sections: with nothing else after the setup, every
             # run that resumes the snapshot (and the setup run's second part) has no step and fails
-            if not any(ls for n, ls in steps[setup:] if not n.endswith('(hardware)')):
+            if not any(ls for n, ls in plansections.before_cleanup(steps[setup:]) if not n.endswith('(hardware)')):
                 raise Refused('snapshot-after = %r leaves no section the emulator runs after it (only '
                               '(hardware) ones or none): name an earlier section, so steps the emulator '
                               'can check run after each resume' % after)
         cycles = power_cycles(steps)
         if cycles:
             self.check_power_cycles(unit, steps, flash, setup)
+        plugs = replugs(steps)
+        if plugs:
+            self.check_replugs(unit, steps, flash, setup)
+        plays = usb_audio_plays(steps)
+        if plays:
+            self.check_usb_audio(unit, steps, setup)
         if mods_lines:
             self.check_mods_steps(unit, steps, flash, setup, here)
+        if owner_clear:
+            self.check_owner_clear(unit, flash, setup, settings)
+        owner_putback = self.check_owner_putback(steps, owner_clear)
         # the plan checker's rules (plancheck.py): errors refuse the go, flags go into it
         check = plancheck.check(steps, unit=unit, refs=refs, flash=flash,
                                 stock=bool(flash_sha) and self.is_stock(unit, flash_sha), os_file=os_file,
                                 emulator=settings.get('emulator', 'no').lower() == 'yes',
                                 starts=tuple(unit_starts(unit)), here=here)
         return dict(path=path, here=here, settings=settings, steps=steps, unit=unit, key=key, check=check,
-                    old_key=old_key, os_file=os_file, os_sha=os_sha, flash=flash, flash_sha=flash_sha, refs=refs, writes=writes, setup=setup, din=bool(din),
-                    audio_waits=audio_waits(steps), power_cycles=cycles, home=home,
+                    old_key=old_key, os_file=os_file, os_sha=os_sha, flash=flash, flash_sha=flash_sha, refs=refs, writes=writes, stock_writes=stock_writes, setup=setup, din=bool(din),
+                    audio_waits=audio_waits(steps), power_cycles=cycles, replugs=plugs, usb_audio=plays, home=home,
                     mods_steps=mods_lines, mods_files=mods_files, stages=stage_steps(steps),
+                    owner_clear=owner_clear, owner_putback=owner_putback, runtime=runtimes,
+                    drive_puts=drive_puts,
                     name=settings.get('name') or os.path.splitext(os.path.basename(path))[0],
                     emulator=settings.get('emulator', 'no').lower() == 'yes', rel=rel)
 
@@ -1974,19 +2678,133 @@ class Daemon:
                 if setup and i < setup:
                     raise Refused('[%s] power-cycle in the setup (snapshot-after): a setup snapshot cannot '
                                   'hold a power cycle; put it after the setup' % name)
-        for n, part in enumerate(power_cycle_parts(steps)[1:], 1):
+        for n, part in enumerate(power_cycle_parts(plansections.before_cleanup(steps))[1:], 1):
             if not any(plancheck.is_assert(plancheck.words(l)) for _, ls in part for l in ls):
                 raise Refused('power cycle %d has no machine assertion after it (an expect-screen of what it '
                               'had to keep, before the next power cycle or the end): a readback judged by eye '
                               'proves nothing about the card' % n)
+
+    def check_replugs(self, unit, steps, flash, setup):
+        """Refused unless this plan's `replug-usb` steps can run: on a unit analogrun drives (the
+        Rytm and A4), alone on their line, outside (hardware) sections and the setup, in a plan
+        that flashes nothing, and each followed by a machine assertion before the next stage step
+        or the end (that the unit answers on the new connection: a ping, an expect-screen; a
+        `try` readout checks nothing)."""
+        if UNITS[unit].get('runner') is not True:
+            raise Refused('replug-usb runs on the Rytm and A4 (analogrun plans); the %s has none' % unit)
+        if flash:
+            raise Refused('a plan with replug-usb cannot flash: flash in a plan of its own, then replug')
+        for i, (name, lines) in enumerate(steps):
+            for l in lines:
+                if not is_replug_usb(l):
+                    continue
+                if len(shlex.split(l, comments=True)) > 1 or ';' in l:
+                    raise Refused('[%s] %r: replug-usb takes nothing more, on a line of its own' % (name, l))
+                if name.endswith('(hardware)'):
+                    raise Refused('[%s] replug-usb in a (hardware) section: the emulator skips those, so its '
+                                  'run would not cover the part boundary' % name)
+                if setup and i < setup:
+                    raise Refused('[%s] replug-usb in the setup (snapshot-after): a setup snapshot cannot '
+                                  'hold a replug; put it after the setup' % name)
+        between, n = stage_steps(steps), 0
+        for i, part in enumerate(stage_parts(plansections.before_cleanup(steps))[1:]):
+            if not is_replug_usb(between[i]):
+                continue
+            n += 1
+            if not any(plancheck.is_assert(plancheck.words(l)) for _, ls in part for l in ls):
+                raise Refused('USB replug %d has no machine assertion after it (a ping or an expect-screen '
+                              'before the next power cycle, replug, mods step or the end): the run must see the '
+                              'unit answer on the new connection; a try readout checks nothing' % n)
+
+    def check_usb_audio(self, unit, steps, setup):
+        """Refused unless this plan's `usb-audio play SECS` steps can run: on the Rytm (analog-emu's
+        class-compliant host knows its USB AUDIO/MIDI mode), alone on their line with SECS 1..600,
+        outside (hardware) sections and the setup (a snapshot cannot hold the host's state)."""
+        if unit != 'rytm' or UNITS[unit].get('emulator') == 'digiemu':
+            raise Refused('usb-audio play runs on the Rytm (analog-emu\'s USB AUDIO/MIDI host); not on the %s' % unit)
+        for i, (name, lines) in enumerate(steps):
+            for l in lines:
+                if not is_usb_audio_play(l):
+                    continue
+                if ';' in l or usb_audio_secs(l) is None:
+                    raise Refused('[%s] %r: usb-audio play takes the seconds to play (1-%d), on a line of its own'
+                                  % (name, l, USB_AUDIO_MAX))
+                if name.endswith('(hardware)'):
+                    raise Refused('[%s] usb-audio play in a (hardware) section: the emulator skips those, so its '
+                                  'pass would not cover it' % name)
+                if setup and i < setup:
+                    raise Refused('[%s] usb-audio play in the setup (snapshot-after): a setup snapshot cannot hold '
+                                  'the USB host\'s state; put it after the setup' % name)
+
+    def emu_usb_audio_args(self, unit, plays, switch=False):
+        """analog-emu arguments for its class-compliant USB audio host: --usb-audio-idle (with
+        --stdin-commands) when a plan has `usb-audio play` steps, so it plays only in them;
+        --usb-audio when the emulator tool's call asks for the USB CONFIG switch at 9 s
+        (usb_audio). Refused when this analog-emu has no such host."""
+        if not plays and not switch:
+            return []
+        if UNITS[unit].get('emulator') == 'digiemu' or unit != 'rytm':
+            raise Refused('the USB AUDIO/MIDI host is analog-emu\'s, for the Rytm; not on the %s' % unit)
+        if '--usb-audio-idle' not in self.emu_help(unit):
+            raise Refused('this analog-emu (%s) has no USB AUDIO/MIDI host (--usb-audio, --usb-audio-idle): build '
+                          'one from analog-emu branch usb-audio-host' % ANALOG_EMU)
+        return (['--usb-audio'] if switch else []) + (['--usb-audio-idle'] if plays else [])
+
+    def usb_audio_stage(self, s, unit, job, tgt, line, n, of):
+        """A stage for the plan's `usb-audio play SECS` n (of `of`). In the emulator: `usb-audio
+        play SECS` on analog-emu's stdin; its log must then say the host streamed (it selected the
+        audio alternate settings of a USB AUDIO/MIDI device) and stopped after SECS s of emulated
+        time. On the unit, the run waits until the person has played audio from the computer and
+        said so (listen_done)."""
+        secs = usb_audio_secs(line)
+        if tgt == 'emulator':
+            def play(rc, out):
+                e = self.emulators.get((s.sid, unit))
+                if not e or e['proc'].poll() is not None:
+                    return 1, 'fail: usb-audio play: this session\'s %s emulator is not running\n' % unit
+                if not e.get('usb_audio'):
+                    return 1, ('fail: usb-audio play: the emulator did not start with --usb-audio-idle '
+                               '(give build, so a fresh one starts with it)\n')
+                with open(e['log'], encoding='utf-8', errors='replace') as fh:
+                    seen = len(fh.read())
+                try:
+                    e['proc'].stdin.write(b'usb-audio play %g\n' % secs)
+                    e['proc'].stdin.flush()
+                except (OSError, ValueError, AttributeError):
+                    return 1, 'fail: usb-audio play: the emulator takes no commands (%s)\n' % e['log']
+                limit = secs * 20 + 60
+                end, text = time.time() + limit, ''
+                while time.time() < end and e['proc'].poll() is None:
+                    with open(e['log'], encoding='utf-8', errors='replace') as fh:
+                        text = fh.read()[seen:]
+                    if 'usb audio: stop' in text or 'usb audio: not played' in text:
+                        break
+                    time.sleep(0.5)
+                said = [l for l in text.splitlines() if l.startswith(USB_AUDIO_LOG)]
+                if 'usb audio: not played' in text:
+                    return 1, ('fail: usb-audio play: no USB AUDIO/MIDI device enumerated (switch USB CONFIG '
+                               'first): %s (%s)\n' % (said[-1], e['log']))
+                if 'usb audio: streaming' not in text or 'usb audio: stop' not in text:
+                    return 1, ('fail: usb-audio play: the host did not stream and stop within %d s: %s (%s)\n'
+                               % (limit, '; '.join(said) or 'nothing said', e['log']))
+                return 0, 'ok usb-audio play %g: %s\n' % (secs, '; '.join(said))
+        else:
+            def play(rc, out):
+                what = USB_AUDIO_HAND % (unit, secs, ' (%d of %d)' % (n, of) if of > 1 else '')
+                if self.wait_by_hand(job, {'what': what, 'usb_audio': True}):
+                    return 1, 'cancelled at the USB audio play by hand\n'
+                return 0, 'ok usb-audio play %g by hand: %s said it is done\n' % (secs, PERSON)
+        play.__name__ = 'USB audio play %d (%g s%s)' % (n, secs, ', emulator: silence from its class-compliant host'
+                                                       if tgt == 'emulator' else ', by hand, waits for the person')
+        return play
 
     def check_mods_steps(self, unit, steps, flash, setup, here):
         """Refused unless this plan's Drive Loader steps (modsteps.py) can run: on a unit with a
         +Drive and modsgate set, alone on their line, outside (hardware) sections and the setup,
         in a plan that flashes nothing (the base is flashed, or reflashed for a reboot, in a plan
         of its own), each parsing."""
-        if not UNITS[unit].get('drive'):
-            raise Refused('mods steps run on the Rytm (its +Drive /mods, the Drive Loader); the %s has none' % unit)
+        if not UNITS[unit].get('mods'):
+            raise Refused('mods steps run on the Rytm and the A4 (the Drive Loader\'s /mods); the %s has none' % unit)
         need(MODSGATE, 'modsgate', 'the +Drive /mods tool (modsgate.py)')
         if flash:
             raise Refused('a plan with mods steps cannot flash: flash (or reflash the base to reboot) in a plan '
@@ -1998,7 +2816,7 @@ class Daemon:
                 if ';' in l:
                     raise Refused('[%s] %r: a mods step goes on a line of its own' % (name, l))
                 try:
-                    modsteps.parse(l, here)
+                    modsteps.parse(l, here, unit)
                 except ValueError as e:
                     raise Refused('[%s] %s' % (name, e))
                 if name.endswith('(hardware)'):
@@ -2007,6 +2825,284 @@ class Daemon:
                 if setup and i < setup:
                     raise Refused('[%s] %s in the setup (snapshot-after): a setup snapshot holds no /mods state; '
                                   'put it after the setup' % (name, modsteps.op_of(l)))
+
+    def check_owner_clear(self, unit, flash, setup, settings):
+        """owner-mods = clear-for-run: on a unit with a Drive Loader and modsgate, in a plan that flashes
+        nothing and has no setup snapshot (a snapshot holds no /mods state). Whether the loader answers
+        TELOS protocol 3 is the unit's: run start asks INFO before any write, and the go refuses when the
+        emulator pass or the unit's last recorded INFO says less (owner_clear_gate)."""
+        if not UNITS[unit].get('mods'):
+            raise Refused('owner-mods = clear-for-run: the %s has no Drive Loader /mods' % unit)
+        need(MODSGATE, 'modsgate', 'the +Drive /mods tool (modsgate.py)')
+        if flash:
+            raise Refused('owner-mods = clear-for-run: a plan that flashes cannot clear the owner\'s mods (the clear '
+                          'runs on the loader the unit runs); flash in a plan of its own')
+        if setup:
+            raise Refused('owner-mods = clear-for-run with snapshot-after: a setup snapshot holds no /mods state, so a '
+                          'resumed run would skip the clear; leave snapshot-after out')
+        if settings.get('emulator', 'no').lower() == 'yes':
+            raise Refused('owner-mods = clear-for-run is for hardware plans (their emulator twin clears too)')
+
+    @staticmethod
+    def check_owner_putback(steps, owner_clear):
+        """`owner-mods put-back` (go scope, decided 2026-12-20): only in an owner-mods = clear-for-run
+        plan, once, as its last step line, so nothing of the plan runs on the store it puts back.
+        -> True when the plan has it."""
+        bad = [n for n, ls in steps if plancheck.on_fail(n) for l in ls if modsteps.op_of(l) == 'owner-mods']
+        if bad:
+            raise Refused('[%s] owner-mods put-back in an [on fail] section: a readout after a failure changes '
+                          'nothing (release puts the store back after a failed run)' % bad[0])
+        lines = [(n, l) for n, ls in steps if not plancheck.on_fail(n) for l in ls if l.split('#')[0].strip()]
+        at = [i for i, (_n, l) in enumerate(lines) if modsteps.op_of(l) == 'owner-mods']
+        if not at:
+            return False
+        if not owner_clear:
+            raise Refused('[%s] owner-mods put-back in a plan without owner-mods = clear-for-run: there is no '
+                          'owner store cleared for it to put back' % lines[at[0]][0])
+        if len(at) > 1 or at[0] != len(lines) - 1:
+            raise Refused('[%s] owner-mods put-back is the plan\'s last step, once: nothing after it runs on '
+                          'the store it puts back' % lines[at[0]][0])
+        return True
+
+    def owner_chain(self, infos):
+        """Go scope of owner-mods = clear-for-run (decided 2026-12-20), over a go's plans in order ->
+        ({plan index: (role, first plan info)}, [errors]). Per unit: the first plan that carries the
+        setting clears the owner store for the go (role 'clears'); every later plan of the unit up to
+        the one ending with `owner-mods put-back` carries it too and finds the store cleared ('finds');
+        the put-back plan is the go's last that carries it. A plan of the unit between them without
+        the setting (a flash too: the setting refuses flashing plans) is refused: it would run on a
+        cleared store the go did not gate it on, and a stock flash would leave nothing to put it back
+        with. A go that leaves the store cleared (no put-back) is refused."""
+        roles, errors, at = {}, [], {}          # unit -> (state 'cleared' | 'back', first info, put-back info)
+        for i, info in enumerate(infos):
+            st, first, back = at.get(info['unit'], (None, None, None))
+            if info.get('owner_clear'):
+                if st == 'back':
+                    errors.append('%s carries owner-mods = clear-for-run after %s put the %s\'s owner store back: '
+                                  'one clear per go (put it back in the go\'s last such plan)'
+                                  % (info['name'], back['name'], info['unit']))
+                    continue
+                roles[i] = ('finds' if st == 'cleared' else 'clears', first or info)
+                at[info['unit']] = ('back', first or info, info) if info.get('owner_putback') else \
+                    ('cleared', first or info, None)
+            elif st == 'cleared':
+                errors.append('%s runs on the %s while the owner store is cleared for the go (by %s) and does not '
+                              'carry owner-mods = clear-for-run%s: every plan of the unit from the first that '
+                              'clears to the one ending with owner-mods put-back carries it' % (
+                                  info['name'], info['unit'], first['name'],
+                                  ' (it flashes: put the store back in the plan before it)' if info['flash'] else ''))
+        for u, (st, first, _b) in sorted(at.items()):
+            if st == 'cleared':
+                errors.append('the go leaves the %s\'s owner store cleared (by %s): its last owner-mods = '
+                              'clear-for-run plan ends with owner-mods put-back, so the store is back before '
+                              'anything later (a stock flash) and its emulator pass covers the put-back'
+                              % (u, first['name']))
+        return roles, errors
+
+    @staticmethod
+    def owner_role_gate(info, ep, role, first):
+        """-> the reason a plan's emulator pass does not stand for its place in the go's clear, or None.
+        A pass recorded before go scope cleared the store itself (no owner_start): it stands for 'clears'."""
+        got = (ep or {}).get('owner_start') or 'cleared'
+        if role == 'clears' and got != 'cleared':
+            return ('its emulator pass found the owner store already cleared (by %s), and in this go it is the '
+                    'first plan of the %s that carries the setting, so it clears: run it on the emulator from a '
+                    'store it clears (a fresh build, or the chain from its start)'
+                    % (ep.get('owner_cleared_by') or '?', info['unit']))
+        if role == 'finds':
+            if got != 'found':
+                return ('its emulator pass cleared the owner store itself, and in this go %s clears it first: run '
+                        'it on the emulator after %s in the chain, so its pass starts from the store %s cleared'
+                        % (first['name'], first['name'], first['name']))
+            if os.path.normcase(ep.get('owner_cleared_by') or '') != os.path.normcase(first['path']):
+                return ('its emulator pass ran on a store %s cleared, and in this go %s clears it: run the chain '
+                        'from %s on the emulator' % (ep.get('owner_cleared_by') or '?', first['name'], first['name']))
+        return None
+
+    @staticmethod
+    def owner_role_line(role, first, info):
+        what = ('clears it for the go (before its first step)' if role == 'clears' else
+                'finds it cleared by %s of this go (no second clear)' % first['name'])
+        return 'owner store: this plan %s%s' % (what, '; it ENDS WITH owner-mods put-back: ~T active written '
+                                                'back first, then the owner\'s store from the backup manifest, '
+                                                'restarted and read back' if info.get('owner_putback') else
+                                                '; the store stays cleared after it (~T items as it leaves them)')
+
+    def check_owner_not_cleared(self, unit, what):
+        """A hardware flash while the unit's owner store is cleared (a failed plan of the go left it so)
+        is refused: on another OS, stock above all, no protocol-3 loader would be there to put it back."""
+        rec = ownerclear.pending(ownerclear.state_path(STATE, unit, 'hardware'))
+        if rec:
+            raise Refused('%s refused: the %s\'s owner store is cleared and not back (%s, by %s, backup %s), and '
+                          'only the loader it was cleared on puts it back. Release now (accept_non_stock, the note '
+                          'saying why) puts it back on this loader first; then claim again for the flash'
+                          % (what, unit, rec.get('status'), rec.get('plan') or '?',
+                             os.path.dirname(rec.get('manifest') or '?')))
+
+    def owner_go_known(self, unit):
+        proto, t = self.last_hardware_protocol(unit)
+        return ('the %s\'s loader last answered TELOS protocol %d on hardware (%s)' % (unit, proto, stamp(t))
+                if proto is not None else 'no hardware TELOS INFO of the %s recorded yet: run start asks it' % unit)
+
+    def owner_state(self, s, unit, tgt):
+        return ownerclear.state_path(STATE, unit, tgt, s.sid)
+
+    def owner_telos(self, s, unit, tgt, log):
+        return ownerclear.Telos(lambda *a: self.modsgate(s, unit, tgt, log, *a, timeout=900), log=log)
+
+    def last_hardware_protocol(self, unit):
+        """-> (protocol, time) the unit's loader last answered TELOS INFO with on hardware, or (None, None)."""
+        r = read_json(os.path.join(STATE, 'unit-state', unit + '-telos.json'), {})
+        return r.get('protocol'), r.get('time')
+
+    def owner_flash_accepts(self, ep, flashed):
+        """-> True when an earlier plan of the same go flashes the unit with the very build the
+        clear-for-run plan's emulator pass ran on (ep['os'] and flash_sha are both the .syx's sha256),
+        and that pass cleared the owner store on TELOS protocol 3. flashed: (plan name, sha) or None.
+        Run start still asks INFO before any write (ownerclear.preflight)."""
+        return bool(flashed and ep and ep.get('os') and ep.get('os') == flashed[1]
+                    and (ep.get('owner_protocol') or 0) >= ownerclear.OWNER_PROTOCOL)
+
+    def owner_flash_line(self, unit, flashed):
+        proto, _t = self.last_hardware_protocol(unit)
+        return ('hardware INFO said %d; accepted because plan %s flashes %s, run start re-asks INFO'
+                % (proto, flashed[0], flashed[1]))
+
+    def owner_clear_gate(self, info, ep, flashed=None):
+        """-> the reasons a go for an owner-mods = clear-for-run plan is refused now ([] when none).
+        flashed: (name, sha) of the last earlier plan in the same go that flashes this unit, or None;
+        with owner_flash_accepts it stands in for a lower last hardware INFO."""
+        out = []
+        if ep and (ep.get('owner_protocol') or 0) < ownerclear.OWNER_PROTOCOL:
+            out.append('its emulator pass did not clear the owner store on a TELOS protocol-3 loader (it saw %s): '
+                       'run_plan target emulator on a drive-loader-ar2 0.24 / drive-loader-a4mk2 0.11 build'
+                       % (ep.get('owner_protocol') if ep.get('owner_protocol') is not None else 'no clear'))
+        proto, _t = self.last_hardware_protocol(info['unit'])
+        if proto is not None and proto < ownerclear.OWNER_PROTOCOL and not self.owner_flash_accepts(ep, flashed):
+            out.append('the %s\'s loader last answered TELOS protocol %d on hardware: owner-mods = clear-for-run '
+                       'needs drive-loader-ar2 0.24 / drive-loader-a4mk2 0.11 (protocol 3) on the unit'
+                       % (info['unit'], proto))
+        rec = ownerclear.pending(ownerclear.state_path(STATE, info['unit'], 'hardware'))
+        if rec:
+            out.append('the %s\'s owner store is cleared and not yet back (backup %s, %s): release restores it '
+                       'first' % (info['unit'], os.path.dirname(rec.get('manifest') or '?'), rec.get('status')))
+        return out
+
+    def owner_clear_stage(self, s, unit, tgt, info):
+        """The first stage of an owner-mods = clear-for-run plan. Go scope (decided 2026-12-20): the
+        go's first such plan of the unit clears, the later ones find the store cleared and keep it so.
+        Clearing: TELOS protocol 3 and no pending .new (before any write), the owner's store backed up
+        with its manifest on disk, then switched off, restarted, deleted and listed empty (ownerclear.py).
+        The record on disk names the manifest, the session, the go and the plan that cleared; the go's
+        owner-mods put-back step or release puts the store back from it.
+        On the unit the plan's emulator pass says which it must be (info['owner_role']: 'cleared' or
+        'found'): a plan whose pass cleared does not run on a store this go already cleared, and one whose
+        pass found it cleared does not clear (precondition first). In the emulator it clears when no
+        record of this session is pending, else finds; the pass records which (owner_run)."""
+        folder = s.folder(unit) if tgt == 'hardware' else os.path.join(s.folder(unit), 'emulator')
+        want = info.get('owner_role') if tgt == 'hardware' else None
+        go = info.get('go') if tgt == 'hardware' else None
+
+        def run(rc, out):
+            os.makedirs(folder, exist_ok=True)
+            log, path = [], self.owner_state(s, unit, tgt)
+            tel = self.owner_telos(s, unit, tgt, log)
+            s.owner_run.pop((unit, tgt), None)
+            try:
+                rec = ownerclear.pending(path)
+                if rec and (rec.get('status') != 'cleared' or rec.get('session') != s.sid
+                            or (tgt == 'hardware' and rec.get('go') != go)):
+                    return 1, ('fail owner-mods clear-for-run: the owner store is already cleared and not back (%s, '
+                               'backup %s, by session %s%s): nothing written; release puts it back first\n' % (
+                                   rec.get('status'), os.path.dirname(rec.get('manifest') or '?'),
+                                   (rec.get('session') or '?')[:8],
+                                   ', another go' if rec.get('session') == s.sid and rec.get('status') == 'cleared'
+                                   else ''))
+                if want == 'found' and not rec:
+                    return 1, ('fail owner-mods clear-for-run: this plan\'s emulator pass ran on a store an earlier '
+                               'plan of the go cleared, and no plan of this go has cleared the %s\'s: nothing '
+                               'written (run the go\'s plans in order)\n' % unit)
+                if want == 'cleared' and rec:
+                    return 1, ('fail owner-mods clear-for-run: this plan\'s emulator pass cleared the store itself, '
+                               'and %s of this go has cleared it already (backup %s): nothing written\n'
+                               % (rec.get('plan') or '?', os.path.dirname(rec['manifest'])))
+                inf = ownerclear.preflight(tel)
+                s.owner_seen[(unit, tgt)] = inf['protocol']
+                if rec:
+                    # cleared by an earlier plan of this go and kept cleared: the same backup stands
+                    left = [e['name'] for e in tel.entries() if not ownerclear.is_test(e['name'])]
+                    if left:
+                        return 1, ('fail owner-mods clear-for-run: the store was cleared by %s (backup %s) '
+                                   'and now lists %s: not cleared again over that backup\n'
+                                   % (rec.get('plan') or 'an earlier plan', os.path.dirname(rec['manifest']),
+                                      ', '.join(left)))
+                    s.owner_run[(unit, tgt)] = dict(start='found', cleared_by=rec.get('plan_path'))
+                    return 0, ('ok owner-mods clear-for-run: still cleared for the go by %s (backup %s); no owner '
+                               'entry listed (TELOS protocol %d); the run\'s ~T items stay as earlier plans left '
+                               'them\n' % (rec.get('plan') or 'an earlier plan', os.path.dirname(rec['manifest']),
+                                           inf['protocol']))
+                run_folder = os.path.join(folder, 'owner-clear-%s-%s' % (time.strftime('%Y%m%d-%H%M%S'),
+                                                                         secrets.token_hex(2)))
+                manifest = ownerclear.backup(tel, run_folder, unit, log)
+                with open(manifest, encoding='utf-8') as fh:
+                    m = json.load(fh)
+                ownerclear.record(path, manifest=manifest, manifest_sha256=sha256(manifest), status='backing-up',
+                                  session=s.sid, unit=unit, target=tgt, plan=info['name'],
+                                  plan_path=info.get('path'), go=go)
+                said = ['ok owner-mods backup: %d owner mod(s), active %s, .store %s, .units %s, .tree %d line(s) '
+                        'into %s (manifest sha256 %s)' % (
+                            len(m['entries']), 'yes' if m['active'] else 'none', 'yes' if m['store'] else 'none',
+                            'yes' if m['units'] else 'none', len(m['tree']['lines']), os.path.dirname(manifest),
+                            sha256(manifest))]
+                said += ownerclear.clear(tel, manifest)
+                ownerclear.record(path, status='cleared')
+                s.owner_run[(unit, tgt)] = dict(start='cleared', cleared_by=info.get('path'))
+                said.insert(1, 'ok owner-mods clear-for-run (TELOS protocol %d): the run starts from an empty owner '
+                               'store, kept cleared for the go until its owner-mods put-back or release'
+                            % inf['protocol'])
+                return 0, '\n'.join(said) + '\n'
+            except ownerclear.Fail as e:
+                return 1, 'fail owner-mods clear-for-run: %s%s\n' % (e, '' if not ownerclear.pending(path) else
+                                                                       '; release puts the owner store back')
+            finally:
+                with open(os.path.join(folder, 'owner-clear.log'), 'a', encoding='utf-8') as fh:
+                    fh.write('\n'.join(log) + '\n')
+        run.__name__ = 'owner-mods clear-for-run'
+        return run
+
+    def owner_restore(self, s, unit, tgt, log):
+        """Puts a cleared owner store back from the record's manifest (ownerclear.restore), and reads it
+        back. -> (ok, [lines]); (True, []) when nothing is cleared."""
+        path = self.owner_state(s, unit, tgt)
+        rec = ownerclear.pending(path)
+        if not rec:
+            return True, []
+        man = rec.get('manifest') or ''
+        if not os.path.isfile(man) or (rec.get('manifest_sha256') and sha256(man) != rec['manifest_sha256']):
+            ownerclear.record(path, status='restore-failed', why='manifest missing or changed')
+            return False, ['owner store NOT put back: its manifest %s is missing or not the one written (sha256)' % man]
+        try:
+            said, diffs, expected = ownerclear.restore(self.owner_telos(s, unit, tgt, log), man)
+        except ownerclear.Fail as e:
+            ownerclear.record(path, status='restore-failed', why=str(e))
+            return False, ['owner store NOT put back from %s: %s' % (os.path.dirname(man), e)]
+        if diffs:
+            ownerclear.record(path, status='restore-failed', why='; '.join(diffs))
+            return False, ['owner store put back from %s, and it reads back DIFFERENT: %s' % (
+                os.path.dirname(man), '; '.join(diffs))] + said
+        ownerclear.record(path, status='restored', expected=expected)
+        return True, ['owner store put back from %s and read back the same (files, .tree, active order, .store '
+                      'fields, .units)%s' % (os.path.dirname(man), ''.join('; expected: ' + x for x in expected))] + said
+
+    def owner_restore_logged(self, s, unit, tgt):
+        folder = s.folder(unit) if tgt == 'hardware' else os.path.join(s.folder(unit), 'emulator')
+        os.makedirs(folder, exist_ok=True)
+        log = []
+        try:
+            return self.owner_restore(s, unit, tgt, log)
+        finally:
+            with open(os.path.join(folder, 'owner-restore.log'), 'a', encoding='utf-8') as fh:
+                fh.write('\n'.join(log) + '\n')
 
     def snapshot_key(self, info, build):
         """What a setup snapshot vouches for: the unit, the emulator binary, the build and the
@@ -2027,7 +3123,7 @@ class Daemon:
             'build': sha256(build), 'card': sha256(card) if card and os.path.isfile(card) else None,
             'setup': setup, 'refs': ref_sums}, sort_keys=True).encode()).hexdigest()
 
-    def twin(self, info, record_refs, sid, emulator_run=None, sections=None, tag='', hardware=False):
+    def twin(self, info, record_refs, sid, emulator_run=None, sections=None, tag='', hardware=False, flash=True):
         """An emulator twin of a hardware plan, with every path setting made absolute. Its runs
         go in a folder of the session's own (emulator runs of several sessions may start in the
         same second, and testplan names a run folder by the second). With emulator_run, a
@@ -2051,7 +3147,7 @@ class Daemon:
                      'out = %s' % os.path.join(rel(g('out', 'runs')), 'emu-%s' % sid[:8])]
         for k in ('flash', 'os', 'audio-tools', 'elkflash'):
             if g(k):
-                lines.append('%s = %s' % (k, rel(g(k))))
+                lines.append('%s = %s' % (k, rel(g(k)) if flash or k != 'flash' else ''))
         if g('flash') and not g('elkflash') and ELKFLASH:       # the plan names none: config's checkout
             lines.append('elkflash = %s' % ELKFLASH)
         if not hardware:                               # `wait N audio` is short in the emulator
@@ -2080,20 +3176,26 @@ class Daemon:
                 del self.approvals[t]
             write_json(self.approvals_path, self.approvals)
 
+    def valid_go(self, s, token, label):
+        """The go `token` names, while this session may use it. Call it with the lock held."""
+        a = self.approvals.get(token or '')
+        if not a and token:
+            raise Refused('%s: approval %s is unknown (not a token approve_plan gave, or a day past '
+                          'its expiry); ask %s again with approve_plan' % (label, token, PERSON))
+        if not a:
+            raise Refused('%s needs a go from %s: approve_plan, then pass its token' % (label, PERSON))
+        if a['session'] != s.sid:
+            raise Refused('that approval belongs to another session')
+        if a.get('ended'):
+            raise Refused('that go was ended at %s (end_go): %s' % (stamp(a['ended']), a.get('ended_why', '')))
+        if time.time() > a['expires']:
+            raise Refused('that approval expired at %s; ask again' % stamp(a['expires']))
+        return a
+
     def use_approval(self, s, token, item, label, check=None):
+        """Marks the go's item as used -> the item."""
         with self.lock:
-            a = self.approvals.get(token or '')
-            if not a and token:
-                raise Refused('%s: approval %s is unknown (not a token approve_plan gave, or a day past '
-                              'its expiry); ask %s again with approve_plan' % (label, token, PERSON))
-            if not a:
-                raise Refused('%s needs a go from %s: approve_plan, then pass its token' % (label, PERSON))
-            if a['session'] != s.sid:
-                raise Refused('that approval belongs to another session')
-            if a.get('ended'):
-                raise Refused('that go was ended at %s (end_go): %s' % (stamp(a['ended']), a.get('ended_why', '')))
-            if time.time() > a['expires']:
-                raise Refused('that approval expired at %s; ask again' % stamp(a['expires']))
+            a = self.valid_go(s, token, label)
             # A go may list the same item more than once (one build flashed again): each
             # listing runs once, so take the first one not yet used.
             same = [it for it in a['items'] if tuple(it['item']) == item]   # lists once through the file
@@ -2104,12 +3206,18 @@ class Daemon:
                 if not it['used'] and (check is None or check(it)):
                     it['used'] = True
                     self.save_approvals()
-                    return
+                    return it
             if same:
                 raise Refused('%s was approved %s and has run; a new run needs a new go'
                               % (label, 'once' if len(same) == 1 else '%d times' % len(same)))
             raise Refused('the approval does not cover %s (it covers: %s)' % (
                 label, '; '.join(it['label'] for it in a['items'])))
+
+    def go_hands_over(self, token, item):
+        """Whether the go lists `item` with the handover line (go_request)."""
+        with self.lock:
+            a = self.approvals.get(token or '') or {}
+            return any(tuple(it['item']) == item and it.get('handover') for it in a.get('items') or [])
 
     def open_goes(self):
         """-> {token: go} for the gos still usable: not ended, not expired, an item not yet run."""
@@ -2122,13 +3230,14 @@ class Daemon:
         return [j for j in self.jobs.values()
                 if j.kind == 'approval' and j.sess is s and j.state in ('asking', 'running')]
 
-    def one_go_at_a_time(self, s):
+    def one_go_at_a_time(self, s, but=()):
         """A second go next to an unused one (a request asked twice, or answered both in the
-        thread and on the popup) only holds off a restart: refuse while one is open or asked."""
+        thread and on the popup) only holds off a restart: refuse while one is open or asked.
+        but: the gos of stopped runs whose units are on hold (an addition is a go of its own)."""
         for j in self.asking(s):
             raise Refused('your go request %s is still waiting for %s\'s answer: status with run_id %s '
                           'gives it, or end_go with request %s withdraws it' % (j.id, PERSON, j.id, j.id))
-        mine = sorted(t for t, a in self.open_goes().items() if a['session'] == s.sid)
+        mine = sorted(t for t, a in self.open_goes().items() if a['session'] == s.sid and t not in but)
         if mine:
             raise Refused('you have an open go (%s): use it, or end_go it before asking for a new one'
                           % ', '.join(mine))
@@ -2189,6 +3298,264 @@ class Daemon:
                     self.save_approvals()
                     return
 
+    # -- a second try, and a hold after a stop (secondtry.py) --
+
+    def unit_left(self, s, u):
+        """What this session has changed on `u` besides its projects, as a run finds it: the OS, its items in
+        /mods, a changed /mods/active, the owner's mods cleared."""
+        folders, files = claim_mods_items(u)
+        return {'os': list(s.os_left.get(u) or []), 'mods': sorted(folders + files),
+                'active': (u, 'hardware') in s.mods_saved,
+                'owner': bool(ownerclear.pending(self.owner_state(s, u, 'hardware')))}
+
+    def pinned(self, info, ep):
+        """What a second try of a plan must find unchanged."""
+        return {'unit': info['unit'], 'path': os.path.normcase(info['path']), 'file_sha': sha256(info['path']),
+                'key': info['key'], 'pass': '%s, %s' % (ep.get('run_dir') or 'no run folder', stamp(ep['time']))}
+
+    def second_try_lines(self, items, infos):
+        """Marks the items of a go that may have a second try -> its lines in the go's text, or Refused."""
+        why = second_try_refusal()
+        if why:
+            raise Refused(why)
+        lines, flashing = [], []
+        for it, info in zip(items, infos):        # the plans' items come first, in this order
+            u = info['unit']
+            it['second_try'] = self.pinned(info, self.plan_pass(info))
+            if info['flash']:
+                flashing.append(info['name'])
+                continue
+            if not clears_at_release(u):
+                raise Refused('second_try: the %s has no clear_at_release slots in config.toml, so nothing says which '
+                              'slots to empty before a second try' % u)
+            lines.append(secondtry.PLAN_LINE % (info['name'], slot_text(UNITS[u]['clear_at_release'])))
+        for it in items:
+            if it['item'][0] == 'flash':
+                it['second_try'] = {'unit': it['item'][1]}
+                flashing.append(it['label'])
+        if flashing:
+            lines.append(secondtry.FLASH_LINE % '; '.join(flashing))
+        if not lines:
+            raise Refused('second_try: this go has no plan and no flash')
+        return lines
+
+    def last_ended(self, unit):
+        """The last hardware run on `unit`, or None. Its verdict shows a moment before all of it is on record:
+        waited for here."""
+        job, until = self.jobs.get(self.last_run.get(unit)), time.time() + 5
+        while job and job.state != 'running' and job.ended is None and time.time() < until:
+            time.sleep(0.05)
+        return job
+
+    def second_item(self, s, token, item, what, unit):
+        """The go's item a second try runs, with its first FAIL on record and the unit's claim, OS and last run
+        as that left them, or Refused with what differs."""
+        why = second_try_refusal()
+        if why:
+            raise Refused(why)
+        self.last_ended(unit)
+        with self.lock:
+            a = self.valid_go(s, token, what)
+            same = [it for it in a['items'] if tuple(it['item']) == item]
+            if not same:
+                raise Refused('the approval does not cover %s (it covers: %s)' % (
+                    what, '; '.join(it['label'] for it in a['items'])))
+            no = [secondtry.try_refusal(it, what) for it in same]
+            if None not in no:
+                raise Refused(no[0])
+            it = same[no.index(None)]
+        first = it['first']
+        no = secondtry.unit_refusal(first, (elklock.holder(unit) or {}).get('nonce'),
+                                    self.touched.get(unit) or self.last_run.get(unit),
+                                    s.os_left.get(unit))
+        if no:
+            raise Refused('no second try of %s, the unit is not as this go assumed: %s. A new go is needed' % (what, no))
+        return it
+
+    def second_plan(self, s, token, item, info, ep):
+        """second_item for a plan: the same file, references, build and pass, and nothing of the first run left
+        that the second would meet, but the test slots (emptied before it)."""
+        what, unit = 'plan ' + info['name'], info['unit']
+        it = self.second_item(s, token, item, what, unit)
+        if it['first'].get('cleanup'):
+            raise Refused('no second try of %s: a cleanup of the first try failed, so the unit is not as this go assumed: '
+                          '%s. A new go is needed' % (what, '; '.join(it['first']['cleanup'])))
+        diff = secondtry.differences(it['second_try'], self.pinned(info, ep))
+        if diff:
+            raise Refused('no second try of %s, it is not what the go listed: %s. A new go is needed' % (
+                what, '; '.join(diff)))
+        if info['flash'] and it['first'].get('flash') != 'nothing sent':
+            raise Refused('no second try of %s: it flashes, and the first try did not prove that nothing was sent (%s)'
+                          % (what, it['first'].get('flash') or 'its flash ended well'))
+        was, now = it['first'].get('left') or {}, self.unit_left(s, unit)
+        diff = [n for k, n in (('mods', '~T items of the first try are still in /mods'),
+                               ('active', '/mods/active is changed'), ('owner', 'the owner\'s mods are cleared'))
+                if was.get(k) != now[k]] + (['its drive-put uploads may be on the +Drive'] if info.get('drive_puts') else [])
+        if diff:
+            raise Refused('no second try of %s, the unit is not as this go assumed: %s. A new go is needed' % (
+                what, '; '.join(diff)))
+        return it
+
+    def take_second(self, it, job, token):
+        with self.lock:
+            it['second_used'] = job.id
+            self.save_approvals()
+        job.second_of, job.token = it['first'], token
+
+    def give_back_second(self, it):
+        with self.lock:
+            it.pop('second_used', None)
+            self.save_approvals()
+
+    def note_first_fail(self, job):
+        """A run that ended in FAIL under an item with a second-try line: put on record at the item."""
+        it = job.go_item
+        if not it or not it.get('second_try') or job.second_of or job.state != 'fail':
+            return
+        after = job.flash_after or (job.failure_ctx or {}).get('after_flash') or {}
+        kind = after.get('kind')
+        flashes = it['item'][0] == 'flash' or bool((job.plan_info or {}).get('flash'))
+        with self.lock:
+            it['first'] = {'run': job.id, 'type': (job.failure or {}).get('type'), 'line': job.failure_line,
+                           'evidence': job.run_dir or job.log, 'nonce': job.nonce, 'time': time.time(),
+                           'os_left': (job.began or {}).get('os'), 'left': job.began, 'flash': kind}
+            if job.cleanup:
+                it['first']['cleanup'] = [plansections.told(c) for c in job.cleanup]
+            self.save_approvals()
+        if job.cleanup:
+            job.lines.append('no second try: a cleanup failed, so the unit is not as this go assumed')
+        elif not flashes or kind == 'nothing sent':
+            job.lines.append('the go allows one second try (second_try true with this approval), while the claim is held '
+                             'and nothing else runs on the unit')
+
+    def held_for(self, s, units):
+        """{unit: go token of its stopped run} for this session's units on hold among `units`."""
+        out = {}
+        for u in units:
+            h = elklock.holder(u)
+            if elklock.mine(h, session=s.sid) and (h.get('hold') or {}).get('until', 0) > time.time():
+                out[u] = h['hold'].get('go')
+        return out
+
+    @staticmethod
+    def end_hold(u, nonce=None):
+        """Takes the hold off `u`'s claim -> it, or None when there is none (each hold is taken once)."""
+        got = []
+
+        def fn(i):
+            if i.get('hold') and nonce in (None, i.get('nonce')):
+                got.append(i.pop('hold'))
+                i.pop('end_note', None)
+                i['used'] = time.time()
+        if (elklock.read_json(elklock.path(u, '.json')) or {}).get('hold'):
+            elklock.update_info(u, fn)
+        return got[0] if got else None
+
+    def t_hold(self, s, a):
+        """After a stopped run: keep the claim for up to HOLD_S, so that the person can be asked for an addition."""
+        u = a.get('unit')
+        self.unit(u)
+        why = second_try_refusal()
+        if why:
+            raise Refused(why)
+        h = elklock.holder(u)
+        if not elklock.mine(h, session=s.sid):
+            raise Refused('claim %s first (claim tool): %s' % (u, elklock.describe(u, h)))
+        if h.get('listening'):
+            raise Refused('%s is listening to the %s: the claim cannot time out until listen_done, a hold adds nothing'
+                          % (PERSON, u))
+        if elklock.stalled(u):
+            raise Refused(stall_refusal(u))
+        job = self.last_ended(u)
+        if any(j.unit == u and j.target == 'hardware' for j in self.running()):
+            raise Refused('a hardware run on the %s is still going' % u)
+        if not job or job.sess is not s or job.nonce != h.get('nonce') or job.state not in ('fail', 'cancelled'):
+            raise Refused('a hold follows a stopped run: the last run on the %s under this claim did not end in FAIL '
+                          'and was not cancelled' % u)
+        if job.held:
+            raise Refused('%s has had its hold: release the %s, or go on under a go you have' % (job.id, u))
+        queued = elklock.waiting(u)
+        if queued:
+            raise Refused('%s waits for the %s: release it, no hold while a claim is queued' % (queued[0].get('who'), u))
+        t = time.time()
+        until = min(t + secondtry.HOLD_S, h.get('expires', t))
+        end_note = 'run %s stopped (%s); OS: %s; test slots not emptied' % (
+            job.id, job.failure_line or job.state, (s.os_left.get(u) or ('not flashed by this session',))[0])
+        elklock.update_info(u, lambda i: i.update(hold={'since': t, 'until': until, 'run': job.id, 'go': job.token},
+                                                  end_note=end_note))
+        job.held = True
+        threading.Thread(target=self.watch_hold, args=(s, u, h.get('nonce'), job), daemon=True).start()
+        self.log_line({'session': s.sid, 'hold': u, 'run': job.id, 'until': stamp(until)})
+        return ['ok: %s held until %s after %s stopped%s' % (
+            u, stamp(until), job.id, '' if until - t >= secondtry.HOLD_S else ' (the claim\'s max time comes first)'),
+            'ask for the addition now: approval_text and approve_plan work for this unit meanwhile, and the yes ends the '
+            'hold. A queued claim, an emulator call or the end of the time releases the unit']
+
+    def watch_hold(self, s, u, nonce, job):
+        """Ends a hold in time, or as soon as another claim queues, with a release that says what is left."""
+        while True:
+            time.sleep(1)
+            h = elklock.holder(u) or {}
+            hold = h.get('hold')
+            if h.get('nonce') != nonce or not hold or h.get('release'):
+                return
+            if h.get('listening') or elklock.stalled(u) or any(
+                    j.unit == u and j.target == 'hardware' for j in self.running()):
+                self.end_hold(u, nonce)
+                return
+            queued = elklock.waiting(u)
+            if not queued and time.time() < hold['until'] - secondtry.HOLD_LEAD:
+                continue
+            if self.end_hold(u, nonce):
+                self.release_held(s, u, job, '%s queued for it' % queued[0].get('who') if queued else 'its time passed')
+            return
+
+    def release_held(self, s, u, job, why):
+        """The release at a hold's end: as t_release does it; what it cannot clean goes into the note."""
+        note = 'released by elkbench: the hold after %s ended (%s); that run: %s' % (
+            job.id, why, job.failure_line or job.state)
+        try:
+            try:
+                out = self.t_release(s, {'unit': u, 'accept_non_stock': True, 'note': note})
+            except Refused as e:
+                out = self.t_release(s, {'unit': u, 'accept_non_stock': True, 'accept_slots_left': True,
+                                         'accept_drive_left': True, 'accept_stock_cleared': True,
+                                         'note': 'NOT CLEAN: %s; %s' % (str(e)[:300], note)})
+            line = '%s: the hold ended (%s): %s' % (u, why, '; '.join(out[:3]))
+        except Exception as e:            # noqa: BLE001 - the claim stays, under its usual idle end
+            line = '%s: the hold ended (%s) and the release was refused, the claim is kept: %s' % (u, why, e)
+            elklock.update_info(u, lambda i: i.update(end_note='%s; release refused: %s' % (note, str(e)[:300])))
+        s.notes.append('%s %s' % (stamp(), line))
+        self.log_line({'session': s.sid, 'hold_ended': u, 'why': why, 'line': line})
+
+    # -- the restore lock: a unit left on another OS than its rest OS (elklock keeps the others off) --
+
+    def sync_restore(self, s, u):
+        """After a hardware flash was booked: the restore lock follows the OS on record. A stalled unit keeps it until
+        it has been power cycled and its rest OS read back (decided 2026-12-22)."""
+        if not elklock.RESTORE_LOCK:
+            return
+        left, lock = s.os_left.get(u), elklock.restore_lock(u)
+        if left and not elklock.stalled(u) and self.os_label(u, left) != 'NOT STOCK':
+            if lock:
+                elklock.clear_restore_lock(u, 'its rest OS is back: %s' % left[0])
+        elif not left:                    # nothing was flashed: only a mark made before the flash goes
+            if lock and lock.get('flashing'):
+                elklock.clear_restore_lock(u, 'the flash did not run')
+        else:
+            nonce = (elklock.holder(u) or {}).get('nonce')
+            kept = lock if lock and not lock.get('flashing') else {}
+            elklock.set_restore_lock(u, {
+                'since': kept.get('since') or time.time(), 'os': left[0], 'session': s.sid,
+                'nonce': kept.get('nonce') or nonce})
+
+    def restore_before_flash(self, s, u, img):
+        """Before a hardware flash: a mark, so a daemon that dies in it leaves the unit locked."""
+        if elklock.RESTORE_LOCK and not elklock.restore_lock(u):
+            elklock.set_restore_lock(u, {'since': time.time(), 'os': 'unknown, a flash of %s began and its end is not '
+                                         'on record' % os.path.basename(img), 'session': s.sid, 'flashing': True,
+                                         'nonce': (elklock.holder(u) or {}).get('nonce')})
+
     # -- jobs --
 
     def midi_check(self, job):
@@ -2207,6 +3574,10 @@ class Daemon:
         """Run cmd in the background; done(job, rc, output) sets the verdict lines."""
         os.makedirs(os.path.dirname(job.log), exist_ok=True)
         warn = self.midi_check(job) if job.target == 'hardware' else []
+        if job.target == 'hardware':
+            self.end_hold(job.unit)
+            self.last_run[job.unit] = job.id
+            self.touched.pop(job.unit, None)
         with self.lock:
             self.jobs[job.id] = job
 
@@ -2221,18 +3592,23 @@ class Daemon:
                     log.flush()
                     # A plan's `listen` step writes ANALOGRUN_LISTEN_FILE and waits until it is
                     # gone: listen_done removes it once the person has said they have finished.
-                    env = dict(job.sess.env(), ANALOGRUN_LISTEN_FILE=job.listen_file)
+                    env = dict(job.env(), ANALOGRUN_LISTEN_FILE=job.listen_file)
                     if DIGIHEALTH:                # testplan finds digirun.py for Digitone plans here
                         env['DIGIRUN_PATH'] = os.path.join(DIGIHEALTH, 'tools')
                     if job.target == 'hardware':
                         threading.Thread(target=self.watch_listen, args=(job,), daemon=True).start()
                     # cmd is one command, or stages: commands and callables (rc, out) -> (rc,
                     # out), run in order until one fails (a setup run, its snapshot, the rest)
-                    rc, out = 0, ''
+                    # an always section's stage (plansections.py) runs whatever failed before it, but not
+                    # after a cancel; kept: the exit code of a part in which only independent sections failed
+                    rc, out, recovered, kept = 0, '', False, 0
                     for stage in (cmd if cmd and isinstance(cmd[0], (list, tuple)) or callable(cmd[0])
                                   else [cmd]):
+                        late, was = getattr(stage, 'always', False), rc
+                        if rc and not late or late and job.cancelled:
+                            continue
                         if callable(stage):
-                            rc, more = stage(rc, out)
+                            rc, more = stage(rc or kept if late else rc, out)
                         elif job.limit:
                             rc, more, killed = run_limited(stage, cwd, env, job.limit)
                             if killed:
@@ -2241,6 +3617,8 @@ class Daemon:
                                          'it did not end (a call stuck in Windows MIDI does this; before '
                                          'calling the unit dead, read the Sidecar Pi /log `midi from` '
                                          'around one request)\n' % job.limit)
+                        elif job.kind == 'plan' and job.target == 'hardware':
+                            rc, more = run_held(job, stage, cwd, env)
                         else:
                             p = subprocess.run(stage, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                                stderr=subprocess.STDOUT, text=True, encoding='utf-8',
@@ -2249,23 +3627,77 @@ class Daemon:
                         log.write(more)
                         log.flush()
                         out += more
-                        if rc:
-                            break
+                        if rc == handover.RECOVERED_EXIT and job.handover_on and handover.said_recovered(more):
+                            rc, recovered = 0, True      # the plan goes on; its result stays "recovered"
+                        elif rc == plansections.WENT_ON_EXIT and plansections.said_went_on(more):
+                            rc, kept = 0, rc             # the plan goes on; its result stays FAIL
+                        if job.cancelled:         # no later stage runs, whatever this one returned
+                            rc = rc or 1
+                        if late:
+                            rc = was or rc
+                    rc = rc or kept
+                    if recovered and not rc:
+                        rc = handover.RECOVERED_EXIT
                 done(job, rc, out)
+                if job.cancelled:                 # not a failure of the unit or the plan: not typed
+                    job.state = 'cancelled'
+                    job.lines = ['cancelled at its wait (%s): no later step ran' % job.cancelled] + job.lines
+                if job.state == 'fail':
+                    job.fail = fail_lines(out)
+                    self.sort_failure(job)
+                    self.note_first_fail(job)
             except Exception as e:                # noqa: BLE001 - becomes the job's verdict
                 job.state, job.lines = 'fail', ['%s: %s (log %s)' % (type(e).__name__, e, job.log)]
+                self.sort_failure(job, '%s: %s' % (type(e).__name__, e))
+                self.note_first_fail(job)
             finally:
                 job.ended = time.time()
                 self.last_use = time.time()
+                for x in ('', '.count', '.answer', '.steps') if job.handover_on else ():
+                    if os.path.exists(job.handover_file + x):
+                        os.remove(job.handover_file + x)
+                self.stop_runtime(job.sess.sid, job.unit)     # a run that failed before its runtime-wait
                 if port:
                     port.release()
-                self.log_line({'session': job.sess.sid, 'job': job.id, 'end': job.state,
-                               'lines': job.lines[:3]})
+                self.log_line(dict({'session': job.sess.sid, 'job': job.id, 'end': job.state,
+                                    'lines': job.lines[:3]},
+                                   **({'failure': job.failure} if job.state in ('fail', 'recovered') and job.failure else {}),
+                                   **({'second_try_of': job.second_of} if job.second_of else {}),
+                                   **({'handovers': job.handovers} if job.handovers else {})))
                 if job.target == 'hardware' and job.state == 'fail':
                     self.midi_check(job)          # did midisrv restart, or a client appear, meanwhile?
 
         threading.Thread(target=work, daemon=True).start()
         return warn + ['running: %s %s; status with run_id %s waits for its end' % (job.id, job.desc, job.id)]
+
+    def sort_failure(self, job, error=None):
+        """Type a failed plan or flash (failtypes) from its job log, the flasher's log of its flash and
+        the daemon's own error: job.failure and job.failure_line. Only for jobs that set failure_ctx; never
+        raises, and changes nothing else of the job."""
+        ctx = job.failure_ctx
+        if ctx is None:
+            return
+        if ctx.get('record'):             # a run with handovers: the runner typed each failure as it happened
+            job.failure, job.failure_line = ctx['record'], failure_line(ctx['record'])
+            return
+        try:
+            fl = ctx.get('flash_log')
+            fl = fl() if callable(fl) else fl
+            # the daemon's own verdict on the run (ctx 'error', e.g. a flash's OS check) and its own exception
+            said = '\n'.join(x for x in (ctx.get('error'), error) if x) or None
+            job.failure, job.failure_line = failure_of(read_from(job.log), ctx.get('kind'), ctx.get('expected_os'),
+                                                       fl or None, said)
+            after = ctx.get('after_flash')
+            if after and 'error' not in job.failure:
+                # the outcome stays as the messages say; what reading the OS again found goes with it, and
+                # whoever acts next has that done already
+                job.failure = dict(job.failure, after_flash=after)
+                if after['kind'] == 'sent' and after.get('read'):
+                    job.failure['actor'] = failtypes.THREAD if after['read'].get('proven') else failtypes.OWNER
+                    job.failure_line = failure_line(job.failure)
+        except Exception as e:            # noqa: BLE001 - typing must never fail or hide a run's result
+            job.failure = {'error': '%s: %s' % (type(e).__name__, e)}
+            job.failure_line = failure_line(job.failure)
 
     def watch_listen(self, job):
         """While a hardware run goes on: when it stops at a `listen` step, mark the unit as
@@ -2275,6 +3707,10 @@ class Daemon:
                 flag = read_json(job.listen_file, {})
                 what = flag.get('what') or '(see the plan)'
                 job.power_cycle = bool(flag.get('power_cycle'))
+                job.replug = bool(flag.get('replug_usb'))
+                job.usb_audio = bool(flag.get('usb_audio'))
+                # elkbench's own power-cycle stage says so; one without comes from testplan's stall branch
+                job.stall_wait = job.power_cycle and not flag.get('stage')
                 job.listening = what
                 subprocess.run([sys.executable, ELKLOCK, 'listen', job.unit, '--for', what],
                                env=job.sess.env(), capture_output=True, timeout=30, **NOWIN)
@@ -2358,7 +3794,10 @@ class Daemon:
         os.makedirs(os.path.join(STATE, 'jobs'), exist_ok=True)
         with self.lock:
             for j in self.jobs.values():
-                write_json(os.path.join(STATE, 'jobs', j.id + '.json'), {'summary': j.summary()})
+                write_json(os.path.join(STATE, 'jobs', j.id + '.json'),
+                           dict({'summary': j.summary()}, **({'failure': j.failure} if j.failure else {}),
+                                **({'second_try_of': j.second_of} if j.second_of else {}),
+                                **({'handovers': j.handovers} if j.handovers else {})))
 
     # ---- the tools ----------------------------------------------------------------------
 
@@ -2378,6 +3817,22 @@ class Daemon:
         if not purpose:
             raise Refused('say what the claim is for (purpose)')
         wait = min(int(a.get('wait_minutes') or 0), 10)
+        said = a.get('clear_restore_lock')
+        if said is not None:
+            locked = [u for u in units if elklock.restore_lock(u)]
+            if FALLBACK == 'popup' or not reply_id(said):
+                raise Refused('clear_restore_lock takes the id of %s\'s message in the thread that clears it%s; or they '
+                              'run `elklock unreserve` themselves' % (PERSON, ' (not here: approval_fallback is popup)'
+                                                                      if FALLBACK == 'popup' else ''))
+            if not locked:
+                raise Refused('no restore lock on %s' % ', '.join(units))
+            for u in locked:
+                if elklock.stalled(u):
+                    raise Refused(stall_refusal(u))
+            for u in locked:
+                line = elklock.restore_line(u)
+                elklock.clear_restore_lock(u, '%s, in the thread (message %s)' % (PERSON, reply_id(said)))
+                self.log_line({'session': s.sid, 'restore_lock_cleared': u, 'via': reply_id(said), 'was': line})
         cmd = [sys.executable, ELKLOCK, 'claim'] + units + ['--for', purpose]
         if wait:
             cmd += ['--wait', '--timeout', '%dm' % wait]
@@ -2385,13 +3840,33 @@ class Daemon:
                            **NOWIN)
         out = [l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]
         if r.returncode:
+            locked = [l for l in out if l.startswith('LOCKED ')]
+            if locked:
+                raise Refused('nothing claimed: %s With their message, claim again with clear_restore_lock'
+                              % ' | '.join(locked))
             raise Refused('BUSY, nothing claimed: ' + ' | '.join(out[:3]) +
                           ' (wait, or tell the person who holds it; never break it)')
         for u in units:
             s.purpose[u] = purpose
             s.done.setdefault(u, [])
+            s.claimed[u] = (elklock.holder(u) or {}).get('nonce')
+            s.driven.discard(u)
         handoff = [l for l in out if l.startswith(('last handoff', 'os:', 'active_project:'))]
-        return ['ok: claimed %s for "%s"' % (', '.join(units), purpose)] + handoff[:3]
+        only = ['for the restore only: ' + elklock.restore_line(u) for u in units if elklock.restore_lock(u)]
+        return ['ok: claimed %s for "%s"' % (', '.join(units), purpose)] + only + handoff[:3] + self.owner_pending_lines(units)
+
+    def owner_pending_lines(self, units):
+        """A unit whose owner store an owner-mods = clear-for-run run cleared and no restore put back (a
+        crash, or a restore that failed): said wherever the unit is looked at."""
+        out = []
+        for u in units:
+            rec = ownerclear.pending(ownerclear.state_path(STATE, u, 'hardware'))
+            if rec:
+                out.append('WARNING %s: the owner\'s mods are CLEARED and not back (%s, session %s, %s): backup %s; '
+                           'the claim\'s release puts them back from its manifest' % (
+                               u, rec.get('status'), (rec.get('session') or '?')[:8], stamp(rec.get('time')),
+                               os.path.dirname(rec.get('manifest') or '?')))
+        return out
 
     def t_release(self, s, a):
         units = self.units(a)
@@ -2424,6 +3899,16 @@ class Daemon:
         for u in mine:
             if (u, 'hardware') not in s.mods_saved:
                 continue
+            if self.left_stock(s, u):
+                # stock has no TELOS and no /mods route to write it back by (decided 2026-12-21)
+                line = ('/mods/active NOT written back: it was saved before the run\'s first write, and stock %s '
+                        'has no TELOS or /mods route to set it back by' % s.os_left[u][0])
+                if not (a.get('accept_stock_cleared') or a.get('accept_drive_left')):
+                    raise Refused('%s: %s, so the claim is kept. Flash a loader build and release there, or check '
+                                  'by hand and pass accept_stock_cleared, the note saying how you know' % (u, line))
+                restored[u] = line + ' (accepted)'
+                s.mods_saved.pop((u, 'hardware'), None)
+                continue
             log = []
             try:
                 self.check_connected(u, 'hardware')
@@ -2443,8 +3928,11 @@ class Daemon:
         # Every run leaves the test slots empty, so the next one finds them so (a plan still
         # checks): what they hold is backed up into the session's evidence folder, then erased.
         cleared = {}
+        # a unit this session is known to have sent nothing to (undriven) is left as the last holder left
+        # it: no slot clearing, and it need not be on USB; in doubt every check stays
+        untouched = {u for u in mine if self.undriven(s, u)}
         for u in mine:
-            if not clears_at_release(u):
+            if not clears_at_release(u) or u in untouched:
                 continue
             ok, lines = self.empty_test_slots(s, u)
             if not ok and not a.get('accept_slots_left'):
@@ -2464,16 +3952,107 @@ class Daemon:
             # is proved gone by that record (stock cannot list /mods); without one, release still lists
             proved, lines = self.mods_gone_proof(s, u, paths)
             left = [p for p in paths if p not in proved]
+            # a TELOS put (the manifest's top files) that this session's later TELOS list, READ or DELETE
+            # showed gone, with no write to it after, is gone: nothing to delete (decided 2026-12-21)
+            seen = [(f, self.telos_gone(s, u, f[len('/mods/'):])) for f in files]
+            shown = [f for f, how in seen if how]
+            lines += ['%s gone: %s of this session showed it gone after its last put' % (f, how)
+                      for f, how in seen if how]
+            files_left = [f for f in files if f not in shown]
+            unproven = []
+            if self.left_stock(s, u):
+                # stock has no TELOS and no /mods route: what no evidence shows gone is judged, not asked
+                unproven = [p for p in left if p.startswith('/mods/')] + files_left
+                left = [p for p in left if p not in unproven]
+                files_left = []
+                why = dict(self.telos_unproven(s, u))
+                lines += ['%s NOT shown gone: %s, and stock %s cannot delete or list it' % (
+                    p, why.get(p) or 'no evidence of this session', s.os_left[u][0]) for p in unproven]
             ok, more = self.remove_drive_items(s, u, left) if left else (True, [])
             lines += more
-            if files:
-                k, more = self.remove_manifest_files(s, u, files)
-                ok, lines, paths = ok and k, lines + more, paths + files
+            if files_left:
+                k, more = self.remove_manifest_files(s, u, files_left)
+                ok, lines = ok and k, lines + more
+            paths = paths + files
             if not ok and not a.get('accept_drive_left'):
                 raise Refused('%s: the run\'s +Drive items are not all removed, so the claim is kept: %s. Fix '
                               'it and release again, or say why in the note and pass accept_drive_left'
                               % (u, '; '.join(lines)))
-            drive[u] = (ok, paths, lines, proved)
+            if unproven and not (a.get('accept_stock_cleared') or a.get('accept_drive_left')):
+                raise Refused('%s: stock %s is on the unit (no TELOS, no /mods route), and this session has no '
+                              'evidence that the run\'s items are gone, so the claim is kept: %s. Each would stay on the +Drive for the '
+                              'next loader OS. Flash a loader build and release there, or check by hand and pass '
+                              'accept_stock_cleared, the note saying how you know' % (
+                                  u, s.os_left[u][0], '; '.join(l for l in lines if 'NOT shown gone' in l)))
+            how = (['ls'] if len(proved) + len(shown) + len(unproven) < len(paths) else []) + \
+                (['mods-remove listed gone before the stock flash'] if proved else []) + \
+                (['TELOS read-back in the run'] if shown else [])
+            drive[u] = (ok and not unproven, paths, lines, how)
+        # telos store-send: a .store.new this session sent and no restart put in place is dropped (DELETE of
+        # the pending file, never the live .store)
+        dropped = {}
+        for u in mine:
+            if (u, 'hardware') not in s.store_sent:
+                continue
+            how = self.telos_gone(s, u, '.store.new')
+            if how:                  # read back gone after the last write to it: nothing to drop
+                s.store_sent.discard((u, 'hardware'))
+                dropped[u] = 'no .store.new pending: %s after this session\'s last write to it' % how
+                continue
+            if self.left_stock(s, u):
+                line = ('.store.new NOT shown gone: stock %s has no TELOS to DELETE or READ it, and no READ '
+                        '.store.new NOT_FOUND or DELETE of this session came after its last store-send or .store '
+                        'put' % s.os_left[u][0])
+                if not a.get('accept_stock_cleared'):
+                    raise Refused('%s: %s, so the claim is kept: the next loader boot would put it in place. Flash '
+                                  'a loader build and release there, or check by hand and pass accept_stock_cleared, '
+                                  'the note saying how you know' % (u, line))
+                s.store_sent.discard((u, 'hardware'))
+                dropped[u] = line + ' (accept_stock_cleared)'
+                continue
+            log = []
+            try:
+                self.check_connected(u, 'hardware')
+                port = self.busy_port(u, 'hardware', 'release: drop a pending .store.new')
+                try:
+                    rc, o = self.modsgate(s, u, 'hardware', log, 'telos', 'delete', '.store.new', timeout=120)
+                finally:
+                    port.release()
+                res = next((l.strip() for l in reversed((o or '').splitlines()) if l.startswith('TELOS DELETE ')), '')
+                ok = not rc and res.split()[2:3] in (['OK'], ['NOT_FOUND'])
+                line = ('a pending .store.new dropped (TELOS DELETE)' if res.split()[2:3] == ['OK'] else
+                        'no .store.new pending (a restart put it in place)') if ok else \
+                    '.store.new NOT dropped (%s)' % (res or 'modsgate exit %d' % rc)
+            except Refused as e:
+                ok, line = False, '.store.new NOT dropped: %s' % e
+            if not ok:
+                raise Refused('%s: %s, so the claim is kept: the next boot would put it in place' % (u, line))
+            s.store_sent.discard((u, 'hardware'))
+            dropped[u] = line
+        # owner-mods = clear-for-run: the owner's store back from the record's manifest, after the run's ~T
+        # items are gone, then read back; any difference keeps the claim (no accept_* waives it)
+        owner = {}
+        for u in mine:
+            rec = ownerclear.pending(ownerclear.state_path(STATE, u, 'hardware'))
+            if not rec:
+                continue
+            log = []
+            try:
+                self.check_connected(u, 'hardware')
+                port = self.busy_port(u, 'hardware', 'release: put the owner\'s mods back')
+                try:
+                    ok, lines = self.owner_restore(s, u, 'hardware', log)
+                finally:
+                    port.release()
+            except Refused as e:
+                ok, lines = False, ['owner store NOT put back: %s' % e]
+            with open(os.path.join(s.folder(u), 'release-owner-restore.log'), 'a', encoding='utf-8') as fh:
+                fh.write('\n'.join(log) + '\n')
+            if not ok:
+                raise Refused('%s: %s. The claim is kept: the backup is %s; release again to retry from the same '
+                              'manifest, or put the store back by hand from it' % (
+                                  u, '; '.join(lines[:1]), os.path.dirname(rec.get('manifest') or '?')))
+            owner[u] = lines[0]
         out = ['ok: released %s' % ', '.join(mine)]
         for u in mine:
             if u in cleared:
@@ -2481,25 +4060,44 @@ class Daemon:
                 out += ['%s: %s' % (u, l) for l in lines]
                 note_u = '%s; test slots %s %s' % (note, slot_text(UNITS[u]['clear_at_release']),
                                                    'empty (data ls)' if ok else 'NOT EMPTY: ' + '; '.join(lines))
+            elif u in untouched:
+                line = UNDRIVEN_LINE + (('; test slots %s not checked' % slot_text(UNITS[u]['clear_at_release']))
+                                        if clears_at_release(u) else '')
+                last = read_json(elklock.path(u, '.handoff.json'), {})
+                if last.get('os'):
+                    line += '; OS at the last handoff (%s): %s' % (stamp(last.get('time')), last['os'])
+                out.append('%s: %s' % (u, line))
+                note_u = '%s; %s' % (note, line)
             else:
                 note_u = note
             if u in restored:
                 out.append('%s: %s' % (u, restored[u]))
                 note_u += '; ' + restored[u]
+            if u in dropped:
+                out.append('%s: %s' % (u, dropped[u]))
+                note_u += '; ' + dropped[u]
+            if u in owner:
+                out.append('%s: %s' % (u, owner[u]))
+                note_u += '; ' + owner[u]
             if u in drive:
-                ok, paths, lines, proved = drive[u]
+                ok, paths, lines, how = drive[u]
                 out += ['%s: %s' % (u, l) for l in lines]
-                how = '; '.join((['ls'] if len(proved) < len(paths) else []) +
-                                (['mods-remove listed gone before the stock flash'] if proved else []))
+                how = '; '.join(how) or 'nothing left to remove'
                 note_u += '; +Drive %s %s' % (', '.join(paths), 'removed (%s)' % how if ok else
                                               'NOT ALL REMOVED: ' + '; '.join(lines))
                 self.drive_removed(s, u)
             done = s.done.get(u, [])
             os_text = ('%s (%s)' % (s.os_left[u][0], self.os_label(u, s.os_left[u]))
                        if u in s.os_left else 'not flashed by this session')
+            locked = elklock.restore_line(u)
+            if locked:
+                out.append(locked + ' Ask for the restore go now')
+                note_u = 'NOT ON REST OS; ' + note_u
             full = '%s; runs: %s; OS: %s' % (note_u, '; '.join(done) or 'none', os_text)
-            # a scratch ELKLOCK_DIR is a test: no device reads for the snapshot then
-            snap = ['--no-snapshot'] if os.environ.get('ELKLOCK_DIR') else port_args(u)
+            # a scratch ELKLOCK_DIR is a test: no device reads for the snapshot then; nor for a unit this
+            # session sent nothing to when it is not on USB (its note carries the last handoff's OS)
+            snap = ['--no-snapshot'] if os.environ.get('ELKLOCK_DIR') or (
+                u in untouched and not self.on_usb(u)) else port_args(u)
             r = subprocess.run([sys.executable, ELKLOCK, 'release', u, '--note', full[:900]] + snap, env=s.env(),
                                capture_output=True, text=True, timeout=180, **NOWIN)
             if r.returncode:
@@ -2526,8 +4124,10 @@ class Daemon:
             s.done.pop(u, None)
             s.purpose.pop(u, None)
             s.os_left.pop(u, None)
+            s.flash_open.pop(u, None)
             s.flashed_at.pop(u, None)
             s.mods_gone.pop(u, None)
+            s.telos_ev.pop(u, None)
         return out
 
     def mods_gone_proof(self, s, u, paths):
@@ -2588,13 +4188,17 @@ class Daemon:
             env['ELEKLOADER'] = MODSGATE_ELEKLOADER
 
         def run(*args):
-            r = subprocess.run([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, gate, '--port',
-                                UNITS[u]['port']] + list(args), cwd=os.path.dirname(os.path.abspath(gate)),
-                               env=env, capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=300, **NOWIN)
+            r = run_tree([sys.executable, ELKLOCK, 'run', u, '--'] + modsgate_args(gate, u, UNITS[u]['port'])
+                         + list(args), 300, cwd=os.path.dirname(os.path.abspath(gate)), env=env)
             log.append('$ modsgate %s\n%s%s' % (' '.join(args), r.stdout, r.stderr))
             return r
         try:
+            proto = self.mods_protocol(s, u, 'hardware', log)
+            if proto < 0:
+                return False, [self.protocol_unknown('/mods files this claim created not removed') +
+                               '; left behind: %s' % ', '.join(paths)]
+            if proto >= modsteps.READ_PROTOCOL:
+                return self.telos_remove(s, u, log, [p[len('/mods/'):] for p in paths])
             for p in paths:
                 r = run('rm', p[len('/mods/'):])
                 lines.append('removed %s' % p if not r.returncode else '%s not removed (%s)' % (
@@ -2650,16 +4254,39 @@ class Daemon:
             env['ELEKLOADER'] = MODSGATE_ELEKLOADER
 
         def run(*args):
-            r = subprocess.run([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, gate, '--port',
-                                UNITS[u]['port']] + list(args), cwd=os.path.dirname(os.path.abspath(gate)),
-                               env=env, capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=300, **NOWIN)
+            r = run_tree([sys.executable, ELKLOCK, 'run', u, '--'] + modsgate_args(gate, u, UNITS[u]['port'])
+                         + list(args), 300, cwd=os.path.dirname(os.path.abspath(gate)), env=env)
             log.append('$ modsgate %s\n%s%s' % (' '.join(args), r.stdout, r.stderr))
             return r
 
         def listing(rel):
             r = run('ls', rel) if rel else run('ls')
             return None if r.returncode else mods_rows(r.stdout)
+
+        proto = self.mods_protocol(s, u, 'hardware', log)
+        if proto < 0:
+            port.release()
+            return False, [self.protocol_unknown('/mods items not removed')]
+        if proto >= modsteps.READ_PROTOCOL:
+            # no route (protocol 2): the library is flat, so a ~T folder is not visible. The files
+            # the claim's manifest holds below it (a route-era put, before a migration) are
+            # deleted by name; the folder itself cannot be shown gone, so the release says so.
+            try:
+                names, lines = [], []
+                for p in paths:
+                    rel = mods_item(p)
+                    under = [f.rsplit('/', 1)[1] for f in claim_mods_files_under(u, rel)] \
+                        if not rel.endswith('.elemod') else [rel.rsplit('/', 1)[1]]
+                    names += [n for n in under if n not in names]
+                    lines.append('%s: a protocol-2 loader shows no /mods folders over TELOS, so it cannot be shown '
+                                 'gone%s' % (p, '; its files by the claim\'s manifest: %s' % ', '.join(under)
+                                             if under else ''))
+                _ok, more = self.telos_remove(s, u, log, names) if names else (True, [])
+                return False, lines + more
+            finally:
+                port.release()
+                with open(os.path.join(folder, 'steps.log'), 'a', encoding='utf-8') as fh:
+                    fh.write('\n'.join(log) + '\n')
 
         def remove(rel, is_folder):
             """-> True when rel and everything below it is gone."""
@@ -2732,10 +4359,9 @@ class Daemon:
         log, lines = [], []
 
         def run(*args):
-            r = subprocess.run([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, gate, '--port',
-                                UNITS[u]['port']] + list(args), cwd=os.path.dirname(os.path.abspath(gate)),
-                               env=s.env(), capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=300, **NOWIN)
+            r = run_tree([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, gate, '--port',
+                          UNITS[u]['port']] + list(args), 300, cwd=os.path.dirname(os.path.abspath(gate)),
+                         env=s.env())
             log.append('$ samplegate %s\n%s%s' % (' '.join(args), r.stdout, r.stderr))
             return r
 
@@ -2780,8 +4406,31 @@ class Daemon:
             with open(os.path.join(folder, 'steps.log'), 'a', encoding='utf-8') as fh:
                 fh.write('\n'.join(log) + '\n')
 
-    def empty_test_slots(self, s, u):
-        """At release: back up and erase every project in the unit's `clear_at_release` slots
+    def t_clear_slots(self, s, a):
+        """Between two plans of a go: the unit's test slots copied to the run folder and emptied, as release
+        does it, under a clear_slots item of the go (one item, one clear). Needs the claim."""
+        u = a.get('unit')
+        self.unit(u)
+        if not clears_at_release(u):
+            raise Refused('the %s has no clear_at_release slots in config.toml: nothing says which are test slots' % u)
+        self.check_hardware(s, [u], run=True)
+        self.check_connected(u, 'hardware')
+        if any(j.sess is s and j.unit == u and j.target == 'hardware' for j in self.running()):
+            raise Refused('a hardware run of yours on the %s is still going: clear the slots after it ends' % u)
+        item = ('clear-slots', u)
+        self.use_approval(s, a.get('approval'), item, 'clear test slots on %s' % u)
+        try:
+            ok, lines = self.empty_test_slots(s, u, 'between-plans')
+        except Refused:                       # the port was in use: nothing was sent
+            self.give_back(a.get('approval'), item)
+            raise
+        s.done.setdefault(u, []).append('test slots %s %s' % (
+            slot_text(UNITS[u]['clear_at_release']), 'emptied' if ok else 'NOT ALL EMPTIED'))
+        return ['%s: %s test slots %s' % ('ok' if ok else 'fail', u, 'copied to the run folder and emptied' if ok
+                                          else 'NOT empty: stop here, the next plan expects them empty')] + lines
+
+    def empty_test_slots(self, s, u, when='release'):
+        """At release, and between plans (t_clear_slots): back up and erase every project in the unit's `clear_at_release` slots
         (analogrun `data clear`, which asks the local write policy and keeps the copy), then list
         the projects to show them empty. -> (ok, lines). On a digirun unit (Digitone, Digitakt)
         digirun lists and analogrun erases, as the data tool does there."""
@@ -2793,16 +4442,14 @@ class Daemon:
                                   'tools', 'digirun.py') if UNITS[u]['runner'] == 'digirun' else writer
         except Refused as e:
             return False, ['not emptied: %s' % e]
-        folder = os.path.join(s.folder(u), 'release-clear-%s' % time.strftime('%H%M%S'))
-        port = self.busy_port(u, 'hardware', 'release: empty the test slots')
+        folder = os.path.join(s.folder(u), '%s-clear-%s' % (when, time.strftime('%H%M%S')))
+        port = self.busy_port(u, 'hardware', '%s: empty the test slots' % when)
         try:
             def run(*args):
                 script = lister if args[0] == 'ls' else writer
-                return subprocess.run([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, script, '--port',
-                                       UNITS[u]['port'], 'data'] + list(args),
-                                      cwd=os.path.dirname(os.path.dirname(script)), env=s.env(),
-                                      capture_output=True, text=True, encoding='utf-8', errors='replace',
-                                      timeout=300, **NOWIN)
+                return run_tree([sys.executable, ELKLOCK, 'run', u, '--', sys.executable, script, '--port',
+                                 UNITS[u]['port'], 'data'] + list(args), 300,
+                                cwd=os.path.dirname(os.path.dirname(script)), env=s.env())
             os.makedirs(folder, exist_ok=True)
             log, lines = [], []
             r = run('ls', '/projects')
@@ -2847,8 +4494,26 @@ class Daemon:
                 raise Refused('no run %s' % rid)
             # Wait here for the end rather than have the session poll: one call per run.
             deadline = time.time() + max(0, min(STATUS_WAIT_MAX, float(a.get('wait_s', STATUS_WAIT))))
-            while j.state in ('running', 'asking') and time.time() < deadline and not j.listening:
+            while j.state in ('running', 'asking') and time.time() < deadline and not j.listening \
+                    and (j.paused() or {'resuming': 1}).get('resuming'):
                 time.sleep(0.5)
+            pause = j.paused()
+            if pause and not pause.get('resuming'):
+                return j.summary() + handover.lines(pause, j.id, max(0, int(pause['until'] - time.time()))) + [
+                    'written for a known case, to send with recover: [%s]: %s' % (n, '; '.join(plansections.parts(ls)))
+                    for n, ls in plansections.of((j.plan_info or {}).get('steps') or [], 'recover')]
+            if j.state == 'running' and j.listening and j.usb_audio:
+                return j.summary() + [
+                    'USB audio play: the run waits for audio played by hand: %s. Ask %s in your thread to '
+                    'do exactly that and to say when it is done, then wait for their reply, however long it '
+                    'takes; send nothing to the unit. When they say it is done, call listen_done with the id of '
+                    'that reply, then status again.' % (j.listening, PERSON)]
+            if j.state == 'running' and j.listening and j.replug:
+                return j.summary() + [
+                    'USB replug: the run waits for a USB replug by hand: %s. Ask %s in your thread to '
+                    'do exactly that (a USB replug, not a power cycle) and to say when it is done, then wait '
+                    'for their reply, however long it takes; send nothing to the unit. When they say it is '
+                    'done, call listen_done with the id of that reply, then status again.' % (j.listening, PERSON)]
             if j.state == 'running' and j.listening and j.power_cycle:
                 return j.summary() + [
                     'power cycle: the run waits for a power cycle by hand: %s. Ask %s in your thread to '
@@ -2866,7 +4531,10 @@ class Daemon:
         for u in UNITS:
             h = elklock.holder(u)
             if elklock.mine(h, session=s.sid):
-                out.append('held: %s for "%s"' % (u, h.get('purpose', '')))
+                hold = h.get('hold')
+                out.append('held: %s for "%s"%s' % (u, h.get('purpose', ''), ', on hold until %s' % stamp(hold['until'])
+                                                    if hold else ''))
+        out += s.notes[-3:]
         probes = self.din_probes()
         for d, port in sorted(elklock.DIN.items()):
             h, r = elklock.holder(d), probes.get(d) or {}
@@ -2877,7 +4545,8 @@ class Daemon:
                               stamp(r['time'])) if r else 'none'))
         mine = [j for j in self.jobs.values() if j.sess is s]
         out += [j.summary()[0] for j in mine if j.state == 'running']
-        out += [j.summary()[0] for j in mine if j.state != 'running'][-3:]
+        for j in [j for j in mine if j.state != 'running'][-3:]:
+            out += [j.summary()[0]] + (['  ' + l for l in j.fail] if j.state == 'fail' else [])
         t = self.newer_code()
         if t and self.checked.get(t):
             out.append('newer elkbench code (%s) does not start, so this one keeps serving: %s'
@@ -2891,13 +4560,22 @@ class Daemon:
 
     def go_request(self, s, a):
         """-> (items, body): what approve_plan would ask for these plans, flashes and recall
-        restores, word for word, or Refused with the reason it would refuse. Asks nobody."""
+        restores, exactly as it would show it, or Refused with the reason it would refuse. Asks nobody."""
         items, text, infos = [], [], []
         boot = {}                     # unit -> (what the plans so far leave changed for the next boot, by whom)
-        for p in a.get('plans') or []:
-            info = self.plan_info(p)
+        flashed = {}                  # unit -> (name, sha256) of the last plan so far in this go that flashes it
+        all_infos = [self.plan_info(p) for p in a.get('plans') or []]
+        # owner-mods = clear-for-run is go-scoped: one clear per unit, kept across the go's plans, put back
+        # by the last such plan's owner-mods put-back (owner_chain)
+        roles, chain_errors = self.owner_chain(all_infos)
+        if chain_errors:
+            raise Refused('owner-mods = clear-for-run: ' + '; '.join(chain_errors))
+        for idx, (p, info) in enumerate(zip(a.get('plans') or [], all_infos)):
             if info['emulator']:
                 raise Refused('%s is an emulator plan; approve the hardware plan' % p)
+            if info.get('runtime'):
+                raise Refused('%s has runtime-start steps: a scripted runtime runs in the emulator only, '
+                              'never on a unit; a hardware go needs a plan without them' % info['name'])
             if info['check']['errors']:
                 raise Refused('%s is refused by the plan checker: %s' % (
                     info['name'], '; '.join(info['check']['errors'])))
@@ -2910,10 +4588,30 @@ class Daemon:
             if missing:
                 raise Refused('%s has no emulator run from start %s on the build of its pass: batch gate '
                               'true with this plan runs them' % (info['name'], ', '.join(missing)))
+            owner_known = None
+            if info.get('owner_clear'):
+                fl = flashed.get(info['unit'])
+                why = self.owner_clear_gate(info, ep, fl)
+                role, first = roles[idx]
+                bad = self.owner_role_gate(info, ep, role, first)
+                if bad:
+                    why.append(bad)
+                if why:
+                    raise Refused('%s (owner-mods = clear-for-run): %s' % (info['name'], '; '.join(why)))
+                proto, _t = self.last_hardware_protocol(info['unit'])
+                owner_known = (self.owner_flash_line(info['unit'], fl)
+                               if proto is not None and proto < ownerclear.OWNER_PROTOCOL
+                               else self.owner_go_known(info['unit'])) + '\n  ' + \
+                    self.owner_role_line(role, first, info)
+            if info['flash_sha']:
+                flashed[info['unit']] = (info['name'], info['flash_sha'])
             gate_line = ''
             if info['flash_sha']:
                 gate_line = self.gate_line(info['unit'], info['key'], info['flash_sha'], info['os_sha'],
                                            ep, boot, info['name'])
+            why = sections_refusal(info)
+            if why:
+                raise Refused(why)
             left, by = boot.get(info['unit'], ([], None))
             now = plancheck.boot_state(info['steps'], left)
             boot[info['unit']] = (now, info['name'] if set(now) - set(left) else by if now else None)
@@ -2930,19 +4628,51 @@ class Daemon:
                 ep.get('run_dir') or stamp(ep['time']),
                 (' (from %s)' % ep['start'] if ep.get('start') else '') + gate_line,
                 '\n  ran after: ' + ', '.join(ep['after']) if ep.get('after') else '',
-                ''.join('\n' + l for l in start_lines + plancheck.go_lines(info['check'])),
+                ''.join('\n' + l for l in start_lines + plancheck.go_lines(info['check']) +
+                        self.section_lines(info, ep, bool(a.get('handover')))),
                 ''.join('\n  NOT TESTED IN THE EMULATOR: ' + h for h in hand) +
                 ('\n  ' + self.din_go_line(info['unit']) if info['din'] else '') +
                 ''.join('\n  POWER CYCLE BY HAND (the run waits until you say it is done; the emulator pass '
                         'ran its power-off save and a cold boot): ' + c for c in info['power_cycles']) +
+                ''.join('\n  USB REPLUG BY HAND, not a power cycle (the run waits until you say it is done, then '
+                        'for the unit to answer a ping; not tested in the emulator, whose pass reconnected to '
+                        'the same emulator): ' + c for c in info.get('replugs') or []) +
+                ''.join('\n  USB AUDIO PLAY BY HAND (the run waits until you have played audio from the computer to the '
+                        'Rytm and said so; the emulator pass played silence from its class-compliant host): ' + c
+                        for c in info.get('usb_audio') or []) +
                 ''.join('\n  SHORT IN THE EMULATOR, IN FULL ON THE UNIT: ' + w for w in info['audio_waits']) +
                 ''.join('\n  MODS FILE %s\n    sha256 %s, %d bytes' % (os.path.basename(f), d, n)
                         for f, d, n in info['mods_files']) +
-                ''.join('\n  MODS STEP (through modsgate and the write policy): ' + l.split('#')[0].strip()
-                        for l in info['mods_steps']) +
+                ''.join('\n  MODS STEP (through modsgate and the write policy): ' + l.split('#')[0].strip() +
+                        modsteps.go_note(l) for l in info['mods_steps']) +
+                ('\n  ' + (ownerclear.GO_LINE if roles[idx][0] == 'clears' else
+                            'OWNER MODS: kept cleared for the go (owner-mods = clear-for-run, as at %s above)'
+                            % roles[idx][1]['name']) + '; ' + owner_known if info.get('owner_clear')
+                 else '') +
+                ''.join('\n  +DRIVE UPLOAD IN THE BACKGROUND (drive-put: Elektron\'s sample-store RPC over the '
+                        'plan\'s own port, the write policy\'s sample path rule asked first; the next steps run '
+                        'meanwhile): %s\n    writes %s; WAV %s, sha256 %s, %d bytes'
+                        % (l, path, os.path.basename(f), d, n) for l, f, d, n, path in info.get('drive_puts') or []) +
+                ''.join('\n  TELOS READ LOOP IN THE BACKGROUND (analogrun telosread.py: READ only, over the plan\'s own '
+                        'port, while the next steps run; its stop step fails on any READ error, too few whole reads '
+                        'or a long gap): ' + l.split('#')[0].strip()
+                        for _, ls in info['steps'] for l in ls
+                        if l.split('#')[0].strip().lower().startswith('telos-read-loop ')) +
                 ('\n  /mods/active: saved to the run folder before the first mods-active, written back by '
                  'mods-active restore or at release' if any(modsteps.op_of(l) == 'mods-active'
-                                                           for l in info['mods_steps']) else '')))
+                                                           for l in info['mods_steps']) else '') +
+                ('\n  TELOS PUT names: on a loader answering TELOS protocol 2 (no /mods route) each is recorded in the '
+                 'claim\'s /mods manifest before the upload, /mods/active is saved by READ before the first put or set, '
+                 'and AT RELEASE the run\'s ~T entries are set back by TELOS SET, active read back, and each name '
+                 'deleted by TELOS DELETE and shown gone in the TELOS list (protocol 2 and 3: modsgate asks INFO at '
+                 'each put). A name, or a pending .store.new, that a later TELOS list, READ or DELETE of the run '
+                 'showed gone, with no write to it after, needs no DELETE. A FLASH ONTO STOCK is refused while one is '
+                 'not shown gone (stock has no TELOS), and on stock release judges them by that evidence' if any(
+                     modsteps.op_of(l) == 'telos' and modsteps.words(l)[1:2] in (['put'], ['set'])
+                     for l in info['mods_steps']) else '') +
+                ('\n  /mods/.armed: planted by mods-plant-armed (a DL_TEST_ARMED loader build only); the next boot '
+                 'with mods skips them once and deletes it; release does not remove it' if any(
+                     modsteps.op_of(l) == 'mods-plant-armed' for l in info['mods_steps']) else '')))
         shared = plancheck.shared_refs(infos)
         if shared:
             raise Refused('; '.join(shared))
@@ -2987,6 +4717,13 @@ class Daemon:
                                 % (os.path.basename(img), f['unit'], d))
         if not items:
             raise Refused('nothing to approve: give plans, flashes or recall_restores')
+        clears = clear_items(a)
+        for u, n in clears.items():
+            items += [dict(item=('clear-slots', u), used=False, label='clear test slots on %s' % u) for _ in range(n)]
+            text.append('CLEAR TEST SLOTS on %s, %s: project slots %s, whatever they hold, copied to the run '
+                        'folder and erased (data clear), then listed to show them empty'
+                        % (u, 'once between the plans' if n == 1 else '%d times between the plans' % n,
+                           slot_text(UNITS[u]['clear_at_release'])))
         if a.get('flashes') or any(i['flash'] for i in infos):
             text.append('IF A FLASH STALLS ON ITS RESTART (the unit is still on USB %d s after the commit and never '
                         'left: stock A4 1.56 can, when it is the OS being replaced): the stall branch, no reflash. No '
@@ -2995,12 +4732,19 @@ class Daemon:
                         'back (it answers and on which OS, a shot, stats twice %d s apart on an analoghealth build). '
                         'Kernel-PnP events and midisrv go to the evidence folder.' % (45, STALL_STATS_GAP))
         for u in sorted({i['unit'] for i in infos} | {f.get('unit') for f in a.get('flashes') or []}
-                        | {f.get('unit') for f in a.get('recall_restores') or []}):
+                        | {f.get('unit') for f in a.get('recall_restores') or []} | set(clears)):
             if clears_at_release(u):
                 text.append('AT RELEASE on %s, however the run ends: project slots %s, whatever they hold, '
                             'backed up to the run folder and erased (data clear), then listed to show them empty'
                             % (u, slot_text(UNITS[u]['clear_at_release'])))
-        for u, paths in sorted(drive_items(a).items()):
+        named = drive_items(a)
+        for info in infos:
+            for _l, _f, _d, _n, path in info.get('drive_puts') or []:
+                top = '/' + path.strip('/').split('/')[0]
+                if top not in named.get(info['unit'], []):
+                    raise Refused('%s: drive-put writes %s; name %s in drive_items, so the release removes '
+                                  'it however the run ends' % (info['name'], path, top))
+        for u, paths in sorted(named.items()):
             mods = [p for p in paths if p.startswith('/mods/')]
             root = [p for p in paths if p not in mods]
             how = []
@@ -3011,14 +4755,30 @@ class Daemon:
                 how.append('%s each removed with the ~T items it holds (modsgate rm, the write policy asked '
                            'for each), then /mods listed by the Drive Loader\'s own listing (modsgate ls) to '
                            'show them gone; stock cannot list /mods, so the run removes them before its '
-                           'last flash (the stock restore)' % ', '.join(mods))
+                           'last flash (the stock restore). On a loader answering TELOS protocol 2 (no /mods '
+                           'route) the files the claim\'s manifest holds below them go by TELOS DELETE and the '
+                           'TELOS list shows them gone; a folder is not visible there, so release says so and '
+                           'keeps the claim' % ', '.join(mods))
             text.append('+DRIVE on %s: the run creates %s (its own ~T items; nothing else on the +Drive is '
                         'used). AT RELEASE on %s, however the run ends: %s'
                         % (u, ', '.join(paths), u, '; '.join(how)))
+        if a.get('handover'):
+            pausing = sorted({i['unit'] for i in infos if can_pause(i['unit'])})
+            why = handover_refusal('hardware') or (None if pausing else
+                                                   'handover: none of these plans runs on a unit whose runner can pause')
+            if why:
+                raise Refused(why)
+            for it, info in zip(items, infos):        # the plans' items come first, in this order
+                if info['unit'] in pausing:
+                    it['handover'] = True
+            text.append(handover.go_line(pausing))
+        if a.get('second_try'):
+            text += self.second_try_lines(items, infos)
         purpose = (a.get('purpose') or '').strip() or '(no purpose given)'
         body = ('An AI session asks for one go for this hardware run.\n\nSession %s (%s)\n'
-                'Purpose: %s\n\n%s\n\nEach item runs once; the go expires in %d h.\n'
-                'Approve?' % (s.sid[:8], s.cwd, purpose, '\n\n'.join(text), APPROVAL_TTL // 3600))
+                'Purpose: %s\n\n%s\n\nEach item runs once%s; the go expires in %d h.\n'
+                'Approve?' % (s.sid[:8], s.cwd, purpose, '\n\n'.join(text),
+                              ', and once more only as said above' if a.get('second_try') else '', APPROVAL_TTL // 3600))
         return items, body
 
     def gate_line(self, unit, plan, digest, over, ep, boot, name):
@@ -3049,19 +4809,34 @@ class Daemon:
                 and not any(j.sess is s and j.unit == u and j.target == 'hardware' for j in self.running())]
 
     def t_approval_text(self, s, a):
-        """The go request approve_plan would make, word for word, with its text id: post it in the
-        thread, and after the person's yes call approve_plan with that text_id. Asks nobody."""
+        """The go request approve_plan would make, exactly, with its text id: ask for it in the thread
+        with SHORT_REQUEST, and after the person's yes call approve_plan with that text_id. Asks nobody."""
         items, body = self.go_request(s, a)
         tid = hashlib.sha256(body.encode()).hexdigest()[:12]
+        with self.lock:
+            now = time.time()
+            self.texts = {k: v for k, v in self.texts.items() if now - v < DIALOG_TIMEOUT}
+            self.texts['%s %s' % (s.sid, tid)] = now
+            write_json(self.texts_path, self.texts)
         out = ['ok: approve_plan would ask for %d item(s); text_id %s' % (len(items), tid)]
-        idle = self.idle_units(s)
+        if FALLBACK != 'popup':
+            out.append('ask for it once in your thread with %s; after %s\'s typed yes, approve_plan with this '
+                       'text_id and reply (their message\'s id) records that yes with no second request (within %d min)'
+                       % (SHORT_REQUEST, PERSON, DIALOG_TIMEOUT // 60))
+        held = self.held_for(s, self.go_units(a))
+        idle = [u for u in self.idle_units(s) if u not in held]
         if idle:
             out.append('note: approve_plan refuses while you hold %s idle: release first' % ', '.join(idle))
         try:
-            self.one_go_at_a_time(s)
+            self.one_go_at_a_time(s, held.values())
         except Refused as e:
             out.append('note: approve_plan refuses now: %s' % e)
         return out + ['', body]
+
+    def go_units(self, a):
+        """The units the plans, flashes, slot clears and recall restores of a go request are for."""
+        return {self.plan_info(p)['unit'] for p in a.get('plans') or []} | set(a.get('clear_slots') or []) | {
+            f.get('unit') for k in ('flashes', 'recall_restores') for f in a.get(k) or []}
 
     def t_check_plan(self, s, a):
         """The plan checker on each plan, and whether a go for it would be accepted now (its
@@ -3070,10 +4845,19 @@ class Daemon:
         if not plans:
             raise Refused('give plans: hardware plan files')
         out, infos, bad = [], [], 0
+        flashed = {}                  # as go_request: an earlier plan here that flashes the unit
+        loaded = []
         for p in plans:
             try:
-                info = self.plan_info(p)
+                loaded.append((p, self.plan_info(p), None))
             except Refused as e:
+                loaded.append((p, None, e))
+        # owner-mods = clear-for-run's go scope over the plans as a go would take them (owner_chain)
+        hw = [i for _p, i, _e in loaded if i and not i['emulator']]
+        roles, chain_errors = self.owner_chain(hw)
+        roles = {id(hw[k]): r for k, r in roles.items()}
+        for p, info, e in loaded:
+            if e is not None:
                 out.append('refused: %s: %s' % (p, e))
                 bad += 1
                 continue
@@ -3087,16 +4871,39 @@ class Daemon:
                     gate.append('no emulator pass of these steps, refs and OS file yet')
                 missing, lines = self.start_lines(info, (ep or {}).get('os'))
                 gate += ['no run from start %s yet (batch gate runs it)' % m for m in missing]
+                if info.get('owner_clear'):
+                    owner_why = self.owner_clear_gate(info, ep, flashed.get(info['unit']))
+                    role, first = roles.get(id(info), ('clears', info))
+                    bad_role = self.owner_role_gate(info, ep, role, first) if ep else None
+                    if bad_role:
+                        owner_why.append(bad_role)
+                    gate += owner_why
+                    if owner_why:
+                        bad += 1
+                    out_owner = '  owner-mods = clear-for-run: ' + self.owner_go_known(info['unit']) + \
+                        '; run start asks INFO (protocol 3) and READ .store.new/.units.new before any write\n  ' + \
+                        self.owner_role_line(role, first, info)
+                else:
+                    out_owner = None
+                if info['flash_sha']:
+                    flashed[info['unit']] = (info['name'], info['flash_sha'])
             infos.append(info)
             head = 'refused' if c['errors'] or info['emulator'] else 'ok'
             bad += head == 'refused'
             out.append('%s: %s (%s)%s' % (head, info['name'], info['path'],
                                           ': the plan checker would refuse it' if c['errors'] else ''))
-            out += ['  ERROR: ' + e for e in c['errors']] + plancheck.go_lines(c) + ['  gate: ' + g for g in gate]
+            why = sections_refusal(info)
+            out += ['  ERROR: ' + e for e in c['errors']] + plancheck.go_lines(c) + self.section_lines(
+                info, None if info['emulator'] else ep, True) + ['  gate: ' + g for g in gate + ([why] if why else [])]
+            if not info['emulator'] and out_owner:
+                out.append(out_owner)
             if info['din'] and not info['emulator']:
                 out.append('  ' + self.din_go_line(info['unit']))
         for e in plancheck.shared_refs(infos):
             out.append('refused: ' + e)
+            bad += 1
+        for e in chain_errors:
+            out.append('refused: owner-mods = clear-for-run: ' + e)
             bad += 1
         return ['%s: %d plan(s) checked, %d refused' % ('ok' if not bad else 'refused', len(plans), bad)] + out
 
@@ -3134,19 +4941,45 @@ class Daemon:
             out.append('last test-log row: ' + (rows[-1] if rows else 'none'))
         except OSError:
             out.append('last test-log row: no test log yet')
+        proto, t = self.last_hardware_protocol(u)
+        out.append('TELOS protocol (last hardware INFO): %s' % ('%d (%s)' % (proto, age(t)) if proto is not None
+                                                               else 'none recorded'))
+        out += self.owner_pending_lines([u])
         return out + ['A claim and a fresh look at the unit (OS, data ls) still come before any write.']
 
     def t_approve_plan(self, s, a):
         items, body = self.go_request(s, a)
-        self.one_go_at_a_time(s)
+        held = self.held_for(s, self.go_units(a))     # units on hold after a stop: an addition may be asked
+        self.one_go_at_a_time(s, held.values())
         tid = a.get('text_id')
         if tid and hashlib.sha256(body.encode()).hexdigest()[:12] != tid:
             raise Refused('the go request changed since approval_text gave text_id %s (a plan, pass or file '
                           'changed): fetch it again, post the new text and ask again' % tid)
+        reply = a.get('reply')
+        if reply is not None:
+            # The person typed their yes under the approval_text the session posted: that text is what
+            # this request would show, so asking again would only make them answer twice. As weak as
+            # answer_in_thread (the daemon cannot tell who wrote it), so only where that route is on.
+            if FALLBACK == 'popup':
+                raise Refused('approval_fallback is popup here: only the popup on the PC counts; call '
+                              'approve_plan without reply')
+            if not tid:
+                raise Refused('reply needs the text_id of the approval_text you posted')
+            given = self.texts.get('%s %s' % (s.sid, tid))
+            if not given:
+                raise Refused('this session was not given text_id %s by approval_text (or its yes was used): '
+                              'fetch it, post it and ask again' % tid)
+            if time.time() - given > DIALOG_TIMEOUT:
+                raise Refused('text_id %s was given %d min ago; an unanswered request is a No after %d min: '
+                              'fetch approval_text again, post it and ask again'
+                              % (tid, (time.time() - given) // 60, DIALOG_TIMEOUT // 60))
+            if not reply_id(reply):
+                raise Refused('reply must name %s\'s message in the thread (its id or link), not its words'
+                              % PERSON)
         # Ask first, claim after the yes (owner, 2026-10-24): a unit held while the person
         # decides is idle and blocks everyone queued for it. Held only for a run that is going
         # or a listening test, it may stay.
-        idle = self.idle_units(s)
+        idle = [u for u in self.idle_units(s) if u not in held]
         if idle:
             raise Refused('release %s first: ask for the go before claiming, then claim after the yes '
                           '(your go lasts %d h) and check the unit\'s state before writing'
@@ -3165,6 +4998,8 @@ class Daemon:
                                                  expires=time.time() + APPROVAL_TTL, text=body,
                                                  drive=drive_items(a))
                     self.save_approvals()
+                for u in held:            # answered: the claim goes on under its usual end times
+                    self.end_hold(u)
                 job.state, job.lines = 'approved', ['token: %s (covers %s; expires %s)' % (
                     token, '; '.join(i['label'] for i in items), stamp(time.time() + APPROVAL_TTL))]
             else:
@@ -3177,6 +5012,11 @@ class Daemon:
         job.settle = settle
         with self.lock:
             self.jobs[job.id] = job
+        if reply is not None:
+            with self.lock:
+                self.texts.pop('%s %s' % (s.sid, tid), None)     # one yes, one go
+                write_json(self.texts_path, self.texts)
+            return settle(True, 'the thread (message %s, a yes to approval_text %s)' % (reply_id(reply), tid))
         if a.get('_elicit'):
             # The launcher says its client can ask the person itself (MCP elicitation): it
             # shows `body` in the client and comes back with the answer (Handler, method 'answer').
@@ -3198,8 +5038,8 @@ class Daemon:
         out = ['waiting: %s, a dialog on the PC asks %s to approve; status with run_id %s waits for '
                'the token' % (job.id, PERSON, job.id)]
         if getattr(job, 'thread_ok', False):         # approval_fallback both
-            out.append('%s may answer in your thread instead: post this request there word for word, then '
-                       'answer_in_thread with their reply; the first answer counts\n\n%s' % (PERSON, job.body))
+            out.append('%s may answer in your thread instead: ask there with %s, then answer_in_thread with '
+                       'their reply; the first answer counts\n\n%s' % (PERSON, SHORT_REQUEST, job.body))
         return out
 
     def in_thread(self, job):
@@ -3212,9 +5052,9 @@ class Daemon:
             job.settle(False, 'the thread')
 
         threading.Thread(target=expire, daemon=True).start()
-        return ['waiting: %s, the client could not show the prompt: post this request in your thread word for '
-                'word, then answer_in_thread with %s\'s reply (no answer in %d min is a No)\n\n%s'
-                % (job.id, PERSON, DIALOG_TIMEOUT // 60, job.body)]
+        return ['waiting: %s, the client could not show the prompt: ask in your thread with %s, then '
+                'answer_in_thread with %s\'s reply (no answer in %d min is a No)\n\n%s'
+                % (job.id, SHORT_REQUEST, PERSON, DIALOG_TIMEOUT // 60, job.body)]
 
     def answer(self, s, req):
         """The person's answer to an approval asked in the client, relayed by that session's launcher."""
@@ -3311,6 +5151,15 @@ class Daemon:
         job.title = 'Listening test: finished?'
         job.body = ('An AI session holds the %s for your listening test:\n\n  %s\n\nHave you finished '
                     'listening? Yes gives the unit back to the session; No keeps it waiting.' % (u, what))
+        if plan_job and plan_job.usb_audio:
+            job.title = 'USB audio play: done?'
+            job.body = ('An AI session\'s test plan waits for you to %s.\n\nHave you played it and closed the '
+                        'player? Yes lets the plan go on; No keeps it waiting.' % what)
+        if plan_job and plan_job.replug:
+            job.title = 'USB replug: done?'
+            job.body = ('An AI session\'s test plan waits for you to %s.\n\nHave you done it, with the '
+                        'unit left switched on? Yes lets the plan go on (it waits for the unit\'s USB MIDI '
+                        'port to answer); No keeps it waiting.' % what)
         if plan_job and plan_job.power_cycle:
             job.title = 'Power cycle: done?'
             job.body = ('An AI session\'s test plan waits for you to %s.\n\nHave you done it, and is the '
@@ -3322,14 +5171,16 @@ class Daemon:
             if ok:
                 subprocess.run([sys.executable, ELKLOCK, 'heard', u, '--by', how], env=s.env(),
                                capture_output=True, timeout=30, **NOWIN)
-                if plan_job:
-                    plan_job.listening = None
-                    try:
-                        os.remove(plan_job.listen_file)           # the plan's listen step goes on
-                    except FileNotFoundError:
-                        pass
+                with self.lock:                                   # or cancel, never both
+                    on = plan_job if plan_job and not plan_job.cancelled else None
+                    if on:
+                        on.listening = None
+                        try:
+                            os.remove(on.listen_file)             # the plan's listen step goes on
+                        except FileNotFoundError:
+                            pass
                 job.state, job.lines = 'approved', ['%s has finished listening (%s); %s' % (
-                    PERSON, how, 'the plan goes on: status with run_id %s' % plan_job.id if plan_job
+                    PERSON, how, 'the plan goes on: status with run_id %s' % on.id if on
                     else 'the unit is yours again')]
             else:
                 job.state, job.lines = 'refused', ['%s has not finished listening (%s): keep waiting, '
@@ -3352,7 +5203,74 @@ class Daemon:
                     'lines': ['asking: %s, the client asks %s whether they have finished listening' % (job.id, PERSON)]}
         return self.popup(job)
 
-    def t_emulator(self, s, a, snapshot=None, power_off=False):
+    def t_cancel(self, s, a):
+        """End this session's hardware plan while it waits for the person at a listen, power-cycle, USB
+        replug or USB audio step, without its next step. Only there: at such a wait nothing is being sent
+        (no flash, no step), and the runner let go of every key before it began to wait (analogrun's and
+        digirun's listen step; the stages elkbench runs itself have no runner at all). The claim stays.
+        The person may still be listening, or at the power switch: the unit stays held for them until
+        their word, message_id here or listen_done later."""
+        job = self.jobs.get(a.get('run_id'))
+        if not job or job.sess is not s:
+            raise Refused('no run %s of this session' % a.get('run_id'))
+        if (job.kind != 'plan' and not job.rescue) or job.target != 'hardware':
+            raise Refused('cancel ends a hardware plan that waits for %s; %s is a %s run (%s)' % (
+                PERSON, job.id, job.kind, job.target))
+        mid = (a.get('message_id') or '').strip()
+        if mid and not reply_id(mid):
+            raise Refused('message_id must name %s\'s message in the thread (its id or link)' % PERSON)
+        u = job.unit
+        # watch_listen sets job.listening just before it marks the unit in elklock: wait for the mark, so
+        # that it cannot come after the end of the hold below
+        deadline = time.time() + 10
+        while job.state == 'running' and job.listening and time.time() < deadline \
+                and not (elklock.holder(u) or {}).get('listening'):
+            time.sleep(0.1)
+        with self.lock:
+            if job.cancelled:
+                raise Refused('%s is already cancelled' % job.id)
+            if job.state != 'running':
+                raise Refused('%s has ended (%s)' % (job.id, job.state))
+            if job.stall_wait or elklock.stalled(u):
+                raise Refused('%s waits for the power cycle of a stalled flash: that is not cancelled. %s power '
+                              'cycles the %s, then listen_done' % (job.id, PERSON, u))
+            if not job.listening or not os.path.exists(job.listen_file):
+                raise Refused('%s is not waiting at a listen, power-cycle, replug or USB audio step: cancel never '
+                              'cuts into a step or a flash; status says when it waits' % job.id)
+            what, proc = job.listening, job.proc
+            job.cancelled = 'at %s, %s' % (time.strftime('%H:%M:%S'), (a.get('note') or '').strip() or 'no reason given')
+        if proc:                              # a runner at its listen step: ended before the file goes, or
+            kill_tree(proc)                   # it would take that as the person's word and go on
+            try:
+                proc.wait(DRAIN)
+            except subprocess.TimeoutExpired:
+                with self.lock:               # the file stays: the runner still waits, and sends nothing
+                    job.cancelled = None
+                return ['fail: the runner of %s could not be ended; it still waits, and the %s stays held'
+                        % (job.id, u)]
+        try:
+            os.remove(job.listen_file)
+        except FileNotFoundError:
+            pass
+        end = time.time() + DRAIN
+        while not job.ended and time.time() < end:
+            time.sleep(0.1)
+        job.listening = None
+        self.log_line({'session': s.sid, 'cancel': job.id, 'unit': u, 'at': what, 'why': job.cancelled})
+        out = ['ok: %s cancelled at its wait (%s); no later step ran, no key is held, and the claim is kept'
+               % (job.id, what)]
+        if mid:
+            subprocess.run([sys.executable, ELKLOCK, 'heard', u, '--by', 'the thread (message %s)' % reply_id(mid)],
+                           env=s.env(), capture_output=True, timeout=30, **NOWIN)
+        if (elklock.holder(u) or {}).get('listening'):
+            out.append('the %s stays held for %s, who may still be listening or at the unit: when they say in the '
+                       'thread that they have finished, listen_done with that message\'s id; until then nothing may '
+                       'drive it' % (u, PERSON))
+        else:
+            out.append('the %s is yours again: look at its state before anything else' % u)
+        return out + ['the plan\'s later steps, its cleanup too, did not run; its go item is used']
+
+    def t_emulator(self, s, a, snapshot=None, power_off=False, usb_audio=False):
         """Start, stop or list the emulators: always headless (no window) and each session its
         own, its USB MIDI port on a TCP port of its own (analog-emu --usb-midi-tcp, digiemu's
         usbrun), so emulators need no loopMIDI and never queue for one another."""
@@ -3377,14 +5295,22 @@ class Daemon:
         mine = self.emulators.get((s.sid, a['unit']))
         if act == 'stop':
             if not mine or mine['proc'].poll() is not None:
-                raise Refused('this session has no %s emulator running' % a['unit'])
+                # stopped already, or never started: what stop is for is true (36 calls were refused so)
+                return ['ok: no %s emulator of yours was running; nothing to stop' % a['unit']]
             self.stop_emulator(mine)
             return ['ok: stopped your %s emulator' % a['unit']]
         if act != 'start':
             raise Refused("action is 'start', 'stop' or 'status'")
+        replaced = []
         if mine and mine['proc'].poll() is None:
-            raise Refused('this session already runs a %s emulator on %s; stop it first'
-                          % (a['unit'], mine['address']))
+            if not truth(a.get('replace') or False, 'replace'):
+                raise Refused('this session already runs a %s emulator on %s; stop it first, or start with '
+                              'replace true' % (a['unit'], mine['address']))
+            # only this session's own emulator of the unit: never one of another session or started by hand
+            self.emu_in_use(s, a['unit'], 'replace')
+            self.stop_emulator(mine)
+            replaced = ['replaced: your %s emulator on %s (%s) was stopped first' % (
+                a['unit'], mine['address'], mine['build'])]
         minutes = min(max(int(a.get('minutes') or 60), 1), 240)
         timing = emu_timing(a['unit'], a, a.get('_plan'))
         # power_off: started with --power-off, so that a later plan with power-cycle steps runs on
@@ -3398,10 +5324,11 @@ class Daemon:
         if u.get('emulator') == 'digiemu':           # snapshot: a setup snapshot's key
             if power_off and not self.digiemu_has_power_off():
                 raise Refused('power_off needs a digiemu whose tools/usbrun.py has --power-off')
-            return self.digiemu_start(s, a['unit'], a.get('build'), minutes, snapshot, power_off)
+            return self.digiemu_start(s, a['unit'], a.get('build'), minutes, snapshot, power_off) + replaced
         exe =os.path.join(need(ANALOG_EMU, 'analog_emu', 'the analog-emu emulators'), u['emu_exe'])
-        work =os.path.join(STATE, 'emulators', '%s-%s' % (a['unit'], s.sid[:8]))
+        work =os.path.join(EMUS, '%s-%s' % (a['unit'], s.sid[:8]))
         os.makedirs(work, exist_ok=True)
+        self.prune_emu_copies_soon()                 # room for this one's copies: idle folders go
         flash = os.path.join(work, 'flash.img')
         flashed = os.path.join(work, 'flash.json')   # which OS file the flash holds
         keep = bool(a.get('keep_flash'))
@@ -3437,6 +5364,7 @@ class Daemon:
         cmd = [exe] + ([build] if build else []) + [
             '--flash', flash, '--no-audio', '--headless', '--no-midi',
             '--usb-midi-tcp', '127.0.0.1:%d' % tcp, '--after', str(minutes * 60)] + self.emu_usb_args(a['unit']) + \
+            self.emu_usb_audio_args(a['unit'], usb_audio, bool(a.get('usb_audio'))) + \
             self.emu_timing_args(a['unit'], timing)
         env = timing_env(timing, os.environ)
         din = None
@@ -3453,8 +5381,10 @@ class Daemon:
             cmd += ['--snapshot', snapshot, '--stdin-commands']
         if power_off:                   # `quit` on stdin switches it off: the OS saves to the card
             cmd += ['--power-off'] + ([] if snapshot else ['--stdin-commands'])
+        if usb_audio and not (snapshot or power_off):   # `usb-audio play SECS` on stdin
+            cmd += ['--stdin-commands']
         proc = subprocess.Popen(cmd, cwd=work, stdout=log, stderr=subprocess.STDOUT,
-                                stdin=subprocess.PIPE if snapshot or power_off else None, env=env, **NOWIN)
+                                stdin=subprocess.PIPE if snapshot or power_off or usb_audio else None, env=env, **NOWIN)
         # what ran on this card before: nothing on a fresh copy; the old list on a card kept
         history = list((mine or {}).get('history') or []) if keep and not a.get('fresh_card') else []
         if keep:
@@ -3464,6 +5394,7 @@ class Daemon:
                                                  snapshot=snapshot, log=log_path,
                                                  din='tcp:127.0.0.1:%d' % din if din else None,
                                                  cmd=cmd, work=work, power_off=power_off, boots=1,
+                                                 usb_audio=bool(usb_audio),
                                                  timing=timing, env=env,
                                                  boot_os=build, card_clean=bool(card_clean and not keep))
         for _ in range(30):                           # until it listens (an older build never does)
@@ -3489,7 +5420,20 @@ class Daemon:
                 ['%s; CPU gate %s' % (timing_label(timing), 'on (run_plan)' if timing['gate'] else 'off')]
                 if timing else []) + (
                 [] if keep else ['its first boot shows two prompts (missing calibration): answer NO twice, '
-                                 'as the plans do'])
+                                 'as the plans do']) + replaced
+
+    def emu_in_use(self, s, unit, what):
+        """Refused while a run of this session goes on on its `unit` emulator (a plan, flash or steps call
+        holding its port): `what` (replace) would cut it short."""
+        going = [j for j in self.running() if j.sess is s and j.unit == unit and j.target == 'emulator']
+        if going:
+            raise Refused('%s: a run of yours goes on on this %s emulator (%s); let it end first' % (
+                what, unit, ', '.join('%s %s' % (j.id, j.desc) for j in going)))
+        e = self.emulators.get((s.sid, unit)) or {}
+        lk = self.port_lock('%s@%s' % (unit, e.get('address')), 'emulator')
+        if lk.locked():
+            raise Refused('%s: a call of yours is using this %s emulator (%s); try again when it ends' % (
+                what, unit, lk.holder or 'a short call'))
 
     def stop_emulator(self, e):
         if e.get('wsl_tag'):              # stop it inside WSL first, so it cleans up its work folder
@@ -3526,7 +5470,7 @@ class Daemon:
         if not os.path.isfile(build) or not build.lower().endswith('.syx'):
             raise Refused('build is the OS .syx to boot')
         tag = '%s-%s' % (unit, s.sid[:8])
-        work = os.path.join(STATE, 'emulators', tag)
+        work = os.path.join(EMUS, tag)
         os.makedirs(work, exist_ok=True)
         # OS files flashed into it: its reboot boots one. In the evidence folder, not under STATE:
         # the Claude app's LocalAppData is virtualized, so WSL would not see them there
@@ -3664,10 +5608,10 @@ class Daemon:
             # digiemu keeps the pair (machine, +Drive) in its own home, where WSL sees it: `live`
             # is the key it is stored by, `have` is known once it has started (resumed or not),
             # and `store` here holds only what the snapshot's .json says
-            return dict(key=key, store=os.path.join(STATE, 'snapshots', key + '.digi'), live=key,
+            return dict(key=key, store=os.path.join(SNAPS, key + '.digi'), live=key,
                         have=False, digi=True)
-        store = os.path.join(STATE, 'snapshots', key + '.snap')
-        work = os.path.join(STATE, 'emulators', '%s-%s' % (info['unit'], s.sid[:8]))
+        store = os.path.join(SNAPS, key + '.snap')
+        work = os.path.join(EMUS, '%s-%s' % (info['unit'], s.sid[:8]))
         os.makedirs(work, exist_ok=True)
         live = os.path.join(work, 'setup.snap')
         if os.path.exists(live):
@@ -3682,7 +5626,7 @@ class Daemon:
     def prune_snapshots(self, keep=None):
         """Setup snapshots go when unused for SNAPSHOT_DAYS, and beyond SNAPSHOT_MAX the least
         recently used go first (about 13 MB each). A snapshot's .json is touched on every use."""
-        folder = os.path.join(STATE, 'snapshots')
+        folder = SNAPS
         if not os.path.isdir(folder):
             return
         snaps = []
@@ -3705,8 +5649,11 @@ class Daemon:
     def prune_emu_copies(self):
         """Emulator working copies (EMU_COPIES) last written over EMU_COPY_DAYS ago go: from the
         work folders of batch and gate folders in each unit's evidence folder (mostly runs that
-        did not pass, which keep theirs for a look at the emulator's state), and from session
-        emulator folders no running emulator uses. Logs, screenshots and recordings stay.
+        did not pass, which keep theirs for a look at the emulator's state); logs, screenshots and
+        recordings there stay. Session emulator folders (EMUS) no running emulator uses go whole
+        when their session's client has exited, or when last written over EMU_COPY_DAYS ago; of
+        those whose session has not been seen since the daemon started (a restart), the newest
+        emulator_keep stay. A live session's idle folder keeps all but copies over EMU_COPY_DAYS.
         -> bytes freed. One sweep at a time; another call meanwhile returns 0 at once."""
         if not self.prune_guard.acquire(blocking=False):
             return 0
@@ -3727,16 +5674,28 @@ class Daemon:
                         for w in os.listdir(bdir):
                             if os.path.isdir(os.path.join(bdir, w)):
                                 freed += drop_emu_copies(os.path.join(bdir, w), age)
-            emus = os.path.join(STATE, 'emulators')
+            emus = EMUS
             busy = {'%s-%s' % (unit, sid[:8]) for (sid, unit), e in list(self.emulators.items())
                     if e.get('proc') is not None and e['proc'].poll() is None}
-            if os.path.isdir(emus):
-                for w in os.listdir(emus):
-                    if w not in busy and os.path.isdir(os.path.join(emus, w)):
-                        freed += drop_emu_copies(os.path.join(emus, w), age)
+            known = {sid[:8]: elklock.pid_alive(sess.pid) for sid, sess in list(self.sessions.items()) if sess.pid}
+            unknown = []
+            for w in (os.listdir(emus) if os.path.isdir(emus) else []):
+                p = os.path.join(emus, w)
+                if w in busy or not os.path.isdir(p):
+                    continue
+                newest = folder_bytes_newest(p)[1]
+                alive = known.get(w.rsplit('-', 1)[-1])
+                if newest < time.time() - age or alive is False:
+                    freed += drop_emu_folder(p)
+                elif alive:
+                    freed += drop_emu_copies(p, age)
+                else:
+                    unknown.append((newest, p))
+            for _, p in sorted(unknown, reverse=True)[CFG['emulator_keep']:]:
+                freed += drop_emu_folder(p)
             if freed:
-                self.log_line({'session': 'daemon', 'daemon': 'removed emulator copies over %d days old: %.1f GB'
-                               % (EMU_COPY_DAYS, freed / 1e9)})
+                self.log_line({'session': 'daemon', 'daemon': 'removed emulator copies and folders: %.1f GB'
+                               % (freed / 1e9)})
             return freed
         except OSError:
             return 0
@@ -3746,6 +5705,14 @@ class Daemon:
     def prune_emu_copies_soon(self):
         """prune_emu_copies in a thread of its own: a sweep over the evidence folders takes a while."""
         threading.Thread(target=self.prune_emu_copies, daemon=True).start()
+
+    def prune_emu_copies_every(self, secs=EMU_SWEEP_SECS):
+        """prune_emu_copies every `secs`, from a thread of its own."""
+        def loop():
+            while True:
+                time.sleep(secs)
+                self.prune_emu_copies()
+        threading.Thread(target=loop, daemon=True).start()
 
     def emu_help(self, unit):
         """This unit's analog-emu --help text ('' without one), read once per binary."""
@@ -3949,7 +5916,7 @@ class Daemon:
         if UNITS[unit].get('runner') != True:
             raise Refused('DIN steps on the %s on hardware need a runner that probes the interfaces at the first '
                           'din step (analogrun has it; digirun does not yet)' % unit)
-        self.check_hardware(s, [unit])
+        self.check_hardware(s, [unit], restore=True)
         try:
             ports = elklock.midi_inputs()
         except OSError:
@@ -4057,7 +6024,7 @@ class Daemon:
         where = addr if callable(addr) else (lambda: addr)
         stages = list(cmd) if cmd and (isinstance(cmd[0], (list, tuple)) or callable(cmd[0])) else [cmd]
         seen = {}
-        allowed = saved_slots(info['steps'])
+        allowed = plan_slots(info)
 
         def before(rc, out):
             try:
@@ -4081,6 +6048,250 @@ class Daemon:
         after.__name__ = 'check no other saved project changed'
         return [before] + stages + [after]
 
+    def repeat_offenders(self, job, info, marks, build):
+        """Keep what this run recovered from, by build; -> a finding for each that another run of the
+        same build needed too: twice is the build's (or the plan's), not chance."""
+        if not marks or not build:
+            return []
+        path, out = os.path.join(STATE, 'recoveries.json'), []
+        with self.lock:
+            seen = read_json(path, {})
+            for m in marks:
+                runs = seen.setdefault('%s %s %s %s' % (info['unit'], build, info['name'], m), [])
+                if runs:
+                    out.append('FINDING about this build (sha256 %s): this plan needed the same recovery, %s, in %s too: '
+                               'report it as a fault to look into, not as a recovered run'
+                               % (build[:12], m, ', '.join(r['run'] for r in runs[-3:])))
+                runs.append({'run': job.id, 'time': stamp()})
+            write_json(path, seen)
+        return out
+
+    # -- a stopped plan handed to its session (handover.py; the runner's side is runpause.py) --
+
+    def recover_runs(self):
+        return os.path.join(STATE, 'recover-runs.json')
+
+    def section_lines(self, info, ep, handed_over):
+        """plansections.go_lines, with the emulator run that sent each recover section."""
+        runs = read_json(self.recover_runs(), {}) if plansections.of(info['steps'], 'recover') else {}
+
+        def ran(name):
+            e = runs.get('%s|%s' % (info['key'], name))
+            return e and '%s, %s%s' % (e['run'], stamp(e['time']), '' if not ep or e.get('os') == ep.get('os')
+                                       else ' (on another build than the plan\'s pass)')
+        on = lambda e: '' if not ep or e.get('os') == ep.get('os') else ', on another build than the plan\'s pass'
+        e = read_json(self.cleanup_runs(), {}).get(info['key']) if plansections.of(info['steps'], 'always') else None
+        return plansections.go_lines(info['steps'], handed_over, ran, e and '[%s] failed on purpose, %s, %s%s' % (
+            e['section'], e['run'], stamp(e['time']), on(e)))
+
+    def cleanup_runs(self):
+        return os.path.join(STATE, 'cleanup-runs.json')
+
+    def fail_on_purpose(self, info, name, a):
+        """The section, as the runner of its last part knows it, that an emulator run fails on purpose to show
+        the cleanup after a failure."""
+        if self.target(a.get('target')) != 'emulator':
+            raise Refused('fail_on_purpose is for emulator runs: a unit run never fails on purpose')
+        for k in ('start', 'handover', 'record_refs'):
+            if a.get(k):
+                raise Refused('fail_on_purpose shows the cleanup after a failure: not together with %s' % k)
+        if not plansections.of(info['steps'], 'always'):
+            raise Refused('%s has no always section: there is no cleanup to show' % info['name'])
+        if not getattr(sys.modules.get('testplan'), 'FAIL_ON_PURPOSE', None):
+            raise Refused('this analoghealth cannot fail a section on purpose: it would run the plan as usual')
+        at = next((i for i, (n, _) in enumerate(info['steps']) if n == name), None)
+        if at is None or plansections.kind(name) or plancheck.on_fail(name) or name.endswith('(hardware)'):
+            raise Refused('fail_on_purpose names one of the plan\'s own sections that run in the emulator: %s' % ', '.join(
+                '[%s]' % n for n, _ in plansections.before_cleanup(info['steps'])
+                if not plansections.kind(n) and not plancheck.on_fail(n) and not n.endswith('(hardware)')))
+        if at < (info['setup'] or 0):
+            raise Refused('[%s] is in the setup kept as a snapshot: no cleanup runs after a failure there' % name)
+        lines = [l for l in info['steps'][at][1] if l.split('#')[0].strip()]
+        if lines and is_stage_step(lines[-1]):
+            raise Refused('[%s] ends with a step elkbench runs itself (%s): name a section that ends with a step of the '
+                          'runner, such as a screen check' % (name, lines[-1].strip()))
+        return stage_parts([info['steps'][at]])[-1][-1][0]
+
+    def note_cleanup(self, job, info, summs, halfway, booted):
+        """What a run that failed on purpose showed: kept for the go when clean; a cleanup that was not takes back
+        what an earlier run showed. -> the line of its result."""
+        clean, why = plansections.shown_clean(info['steps'], summs, halfway)
+        with self.lock:
+            runs = read_json(self.cleanup_runs(), {})
+            if clean:
+                runs[info['key']] = {'run': job.id, 'time': time.time(), 'section': job.fail_section, 'os': booted}
+            elif clean is False:
+                runs.pop(info['key'], None)
+            write_json(self.cleanup_runs(), runs)
+        return 'failed on purpose at [%s], so no emulator pass; cleanup after a failure: %s' % (
+            job.fail_section, 'shown, and the go says so' if clean else 'NOT SHOWN: ' + why)
+
+    def note_recover(self, job, name):
+        """A recover section whose every step went through in an emulator handover: the go says so."""
+        with self.lock:
+            runs = read_json(self.recover_runs(), {})
+            runs['%s|%s' % (job.plan_info['key'], name)] = {
+                'run': job.id, 'time': time.time(),
+                'os': (self.emulators.get((job.sess.sid, job.unit)) or {}).get('sha')}
+            write_json(self.recover_runs(), runs)
+
+    @staticmethod
+    def recover_section(job, name):
+        """-> (the section's full name, its lines) for the name a session gives, with or without `recover`."""
+        have = plansections.of(job.plan_info['steps'], 'recover')
+        for n, ls in have:
+            if name.strip().strip('[]').lower() in (n.lower(), n.split(None, 1)[1].lower()):
+                return n, ls
+        raise Refused('this plan has no recover section %r (it has: %s)' % (
+            name, ', '.join('[%s]' % n for n, _ in have) or 'none'))
+
+    def t_handover(self, s, a):
+        """Look, fix and go on, while a plan of this session is paused at an unexpected state."""
+        job = self.jobs.get(a.get('run_id'))
+        if not job or job.sess is not s:
+            raise Refused('no run %s of this session: only the session that started a run may take its handover'
+                          % a.get('run_id'))
+        action, text, named = a.get('action'), a.get('steps') or '', a.get('recover') or ''
+        if [bool(action), bool(text.strip()), bool(named.strip())].count(True) != 1:
+            raise Refused('give steps (a few), or recover (a recover section of the plan), or an action (retry, skip, '
+                          'end) with the cause')
+        if not job.hand.acquire(blocking=False):
+            raise Refused('another handover call of %s is still going' % job.id)
+        try:
+            rec = job.paused()
+            if not rec:
+                raise Refused('%s is not paused for a handover (%s); its time may have run out: status' % (
+                    job.id, job.state))
+            if rec.get('resuming') or os.path.exists(job.handover_file + '.answer'):
+                raise Refused('%s is going on already, and its runner has the port: status says how it went' % job.id)
+            if job.target == 'hardware':
+                self.check_hardware(s, [job.unit], restore=True)
+            if action:
+                return self.handover_go_on(job, rec, action, (a.get('cause') or '').strip())
+            if named:
+                name, lines = self.recover_section(job, named)
+                return self.handover_steps(job, rec, plansections.parts(lines), name)
+            return self.handover_steps(job, rec, [p.strip() for l in text.splitlines() for p in l.split(';')
+                                                  if p.strip() and not p.strip().startswith('#')])
+        finally:
+            job.hand.release()
+
+    def handover_go_on(self, job, rec, action, cause):
+        if not cause:
+            raise Refused('say the cause: the result carries it')
+        aid = secrets.token_hex(4)
+        write_json(job.handover_file + '.answer', {'id': aid, 'action': action, 'cause': cause})
+        end = time.time() + 90                # it opens the port and waits for the next section's screen
+        while time.time() < end:
+            now = read_json(job.handover_file, None)
+            if job.state != 'running' or not now or now['n'] != rec['n']:
+                return ['ok: %s: %s; status waits for its end or its next stop' % (
+                    job.id, {'retry': 'going on from [%s]' % rec.get('retry_from'), 'end': 'ending the run',
+                             'skip': 'going on with [%s]; [%s] stays FAIL' % (rec.get('next') or 'the end', rec['section'])
+                             }[action])]
+            if now.get('refused_id') == aid:
+                return ['refused: the run did not go on and still waits: %s' % now['refused'],
+                        '%d s left in this handover' % max(0, now['until'] - time.time())]
+            time.sleep(0.2)
+        return ['running: %s took no notice yet; status says where it is' % job.id]
+
+    def handover_steps(self, job, rec, parts, name=None):
+        """Send `parts` by hand. name: the recover section they are. A recover section's lines never count as
+        the plan's own: it may save, or press GLOBAL, only as the plan itself does."""
+        info = job.plan_info
+        try:
+            proof = handover.check_steps(parts, [l for _, ls in plansections.flow(info['steps']) for l in ls], read_step,
+                                         job.reads_only or rec.get('reads_only'))
+        except handover.Refused as e:
+            raise Refused(str(e))
+        s, unit, tgt = job.sess, job.unit, job.target
+        folder = os.path.join(rec['run_dir'], 'handover-%d' % rec['n'])
+        os.makedirs(folder, exist_ok=True)
+        where = UNITS[unit]['port'] if tgt == 'hardware' else self.emu_port(s, unit)
+        log = os.path.join(folder, 'steps.log')
+
+        def run(*cmd):
+            """-> (ok, what it said, its last line). It ends before the handover does."""
+            left = rec['until'] - time.time() - 3
+            if left < 5:
+                raise Refused('no time left in this handover: the run ends now')
+            at = os.path.getsize(log) if os.path.exists(log) else 0
+            full = [sys.executable, RUNNER, '--port', where, '--quiet', '--log', log] + list(cmd)
+            if tgt == 'hardware':
+                full = [sys.executable, ELKLOCK, 'run', unit, '--'] + full
+            r = run_tree(full, min(left, 150), cwd=ANALOGHEALTH, env=s.env())
+            said = read_from(log, at)
+            last = [l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]
+            return r.returncode == 0, said + '\n' + r.stdout, last[-1] if last else 'exit %d' % r.returncode
+
+        if proof:
+            ok, said, last = run('active')
+            if not (ok and handover.test_project(said)):
+                raise Refused('reads only: no proof that a test project is active (the write policy has to call the '
+                              'stored kit 1 of the active project a test project; read now: %s)' % (
+                                  next((l.strip() for l in said.splitlines() if 'active project:' in l), last)))
+        sent = read_json(job.handover_file + '.steps', [])
+        first, out, fail = len(sent), [], None
+        sent += [dict({'step': p, 'ok': None}, **({'recover': name} if name else {})) for p in parts]          # None: not known to have run
+        write_json(job.handover_file + '.steps', sent)
+        if proof and tgt == 'emulator':           # state from outside any gated plan: no later pass on it counts
+            self.note_emu(s, unit, 'steps by hand in a handover of %s' % info.get('name'), True)
+        groups = []
+        for i, p in enumerate(parts):
+            kind = read_step(modsteps.words(p) if modsteps.is_mods_step(p) else shlex.split(p, comments=True))
+            if kind in (None, 'version') and groups and groups[-1][0] == 'steps':
+                groups[-1][1].append(i)
+            else:
+                groups.append(('steps' if kind in (None, 'version') else kind, [i]))
+        for kind, idx in groups:
+            if kind == 'steps':
+                ok, said, last = run('do', '; '.join('ping' if parts[i].lower() == 'version' else parts[i] for i in idx),
+                                     '--out', folder)
+                nums = [int(n) for n in re.findall(r'^ *(\d+)  \S', said, re.M)]
+                reached = idx[min(nums[-1], len(idx)) - 1] if nums else idx[0]
+                out += [l for l in said.splitlines() if re.match(r'  \D', l)][-8:]
+            elif kind == 'data':
+                ok, said, last = run('data', 'ls', shlex.split(parts[idx[0]])[2])
+                reached = idx[0]
+                out += ['  ' + l for l in said.splitlines() if l.strip()][:40]
+            else:
+                rc, said = self.mods_stage(s, unit, tgt, parts[idx[0]], folder)(0, '')
+                ok, last, reached = not rc, said.strip()[-300:], idx[0]
+                out += ['  ' + l for l in said.splitlines() if l.strip()][:40]
+            for i in idx:
+                sent[first + i]['ok'] = True if ok or i < reached else False if i == reached else None
+            if not ok:
+                fail = last
+                break
+        # what did not run was not sent
+        sent = [x for k, x in enumerate(sent) if k < first or x['ok'] is not None]
+        write_json(job.handover_file + '.steps', sent)
+        ended = None
+        if fail and proof:
+            typed, _ = failure_of(said, error=fail[len('failed: '):] if fail.startswith('failed: ') else fail)
+            missed = parts[reached].split()[0].lower() in handover.KEYS    # also one that got no answer at all
+            if missed or str(typed.get('type', '')).startswith('key'):     # a missed key: the CPU first
+                _, st, _ = run('do', 'stats; wait 2; stats', '--out', folder)
+                cpu = handover.cpu_of(st)
+                if cpu is None:
+                    job.reads_only = 'a key was missed and this build gives no stats, so the CPU is not known'
+                    out.append('reads only from now on: ' + job.reads_only)
+                elif cpu >= handover.CPU_END:
+                    ended = 'CPU %.1f %% after a missed key' % cpu
+                    self.handover_go_on(job, rec, 'end', ended)
+                else:
+                    out.append('  CPU %.1f %% after the missed key' % cpu)
+        if name and tgt == 'emulator' and not fail:
+            self.note_recover(job, name)
+        if ended:
+            return ['fail: %s (%g %% or more ends the run): the run ends' % (ended, handover.CPU_END)] + out
+        shot = 'after-%d.png' % (len(sent) if len(sent) > first else first + 1)
+        seen, _, last = run('do', 'shot ' + shot, '--out', folder)
+        return ['fail: %s' % fail if fail else 'ok: %d step(s) sent%s' % (
+            len(parts), ' from [%s]' % name if name else '')] + out + [
+            'screenshot: %s' % (os.path.join(folder, shot) if seen else 'none: ' + last),
+            '%d s left in this handover' % max(0, rec['until'] - time.time())]
+
     def snapshot_stages(self, s, info, snap, addr, started, din=(), job=None):
         """The runner stages of a snapshot run. Resuming: the steps after setup only. Fresh: the
         setup steps; when they pass, the emulator saves the snapshot (kept for later runs with
@@ -4088,7 +6299,9 @@ class Daemon:
         run with the setup's own report, and no snapshot is kept."""
         cut = info['setup']
         run = lambda plan: [sys.executable, RUNNER, '--port', addr] + list(din) + ['--quiet', 'run', plan]
-        if info['power_cycles']:               # the rest in parts, a power cycle between them
+        # the rest in parts, elkbench's own step between each two (a power cycle, a replug, a mods
+        # step): the runner knows none of them, so a rest run as one part fails at the first
+        if info['stages']:
             rest = self.plan_stages(s, info, job, 'emulator', info['steps'][cut:], tag=' after setup')
         else:
             rest = [run(self.twin(info, False, s.sid, sections=info['steps'][cut:], tag=' after setup'))]
@@ -4101,7 +6314,7 @@ class Daemon:
         e = self.emulators[(s.sid, info['unit'])]
 
         def setup_then_save(rc, out):
-            env = dict(s.env(), **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
+            env = dict(job.env() if job else s.env(), **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
             p = subprocess.run(setup, cwd=ANALOGHEALTH, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, encoding='utf-8', errors='replace', **NOWIN)
             if p.returncode:
@@ -4126,16 +6339,32 @@ class Daemon:
         each two: each part is a twin of its sections run on its own; in the emulator, the
         power cycle switches the emulator off with its power-off save and boots it on its card (each part
         then runs on the emulator's ports of that moment); on the unit, the run waits until the
-        person has power cycled it by hand and said so (listen_done), as at a listen step."""
+        person has power cycled it by hand and said so (listen_done), as at a listen step. A
+        `replug-usb` splits the same way (replug_stage); so do mods steps (mods_stage)."""
         unit, stages = info['unit'], []
+        always, steps = plansections.of(steps, 'always'), plansections.before_cleanup(steps)
+        if tgt == 'hardware' and any(emuruntime.is_runtime_step(l) for _, ls in steps for l in ls):
+            raise Refused('runtime-start and runtime-wait run in the emulator only, never on a unit')
         parts = stage_parts(steps)
         between = stage_steps(steps)
         cycles = sum(1 for l in between if is_power_cycle(l))
-        here, c = os.path.dirname(info['path']), 0
+        plugs = sum(1 for l in between if is_replug_usb(l))
+        plays = sum(1 for l in between if is_usb_audio_play(l))
+        here, c, r, u = os.path.dirname(info['path']), 0, 0, 0
+        if info.get('owner_clear'):          # before the plan's first step (ownerclear.py)
+            stages.append(self.owner_clear_stage(s, unit, tgt, info))
         for i, part in enumerate(parts):
             if i and is_power_cycle(between[i - 1]):
                 c += 1
                 stages.append(self.power_cycle_stage(s, unit, job, tgt, c, cycles))
+            elif i and is_replug_usb(between[i - 1]):
+                r += 1
+                stages.append(self.replug_stage(s, unit, job, tgt, r, plugs))
+            elif i and is_usb_audio_play(between[i - 1]):
+                u += 1
+                stages.append(self.usb_audio_stage(s, unit, job, tgt, between[i - 1], u, plays))
+            elif i and emuruntime.is_runtime_step(between[i - 1]):
+                stages.append(self.runtime_stage(s, unit, between[i - 1], here))
             elif i:
                 stages.append(self.mods_stage(s, unit, tgt, between[i - 1], here))
             if not part:
@@ -4148,20 +6377,138 @@ class Daemon:
                 stages.append([sys.executable, ELKLOCK, 'run'] + self.lock_devs(unit, din) + [
                     '--', sys.executable, RUNNER] + port_args(unit) + din + ['--quiet', 'run', plan])
             else:
-                stages.append(self.emulator_part(s, unit, plan, lines, i + 1))
-        return stages
+                stages.append(self.emulator_part(s, unit, plan, lines, i + 1, job))
+        return stages + [self.always_stage(s, info, job, tgt, name, ls, here, record_refs) for name, ls in always]
 
-    def emulator_part(self, s, unit, plan, lines, n):
+    def always_stage(self, s, info, job, tgt, name, lines, here, record_refs=False):
+        """An always section (plansections.py) of a plan that runs in parts: a part of its own at the end, run
+        after a failure too (start() looks for `.always`). analoghealth's runner says whether it may start; it
+        is told what went before. Its mods steps run between its pieces, each of which starts with a screen
+        check of its own. A section that stops halfway has failed."""
+        unit, what = info['unit'], plansections.cleans(lines)
+        pieces, between = stage_parts([(name, lines)]), stage_steps([(name, lines)])
+
+        def always(rc, out):
+            more, began = '', False
+            told = json.dumps(self.went_before(rc, out))
+            for i, piece in enumerate(pieces):
+                if i:
+                    rc2, said = self.mods_stage(s, unit, tgt, between[i - 1], here)(0, '')
+                    more, began = more + said, True
+                elif not piece:
+                    continue
+                if (not i or not rc2) and piece:
+                    body = [(n, ['say cleans: ' + what] + [l for l in ls if not plansections.cleans([l])]) for n, ls in piece]
+                    plan = self.twin(info, record_refs and tgt == 'emulator', s.sid, sections=body, hardware=tgt == 'hardware',
+                                     tag=' cleanup %s %d' % (name.split(None, 1)[1], i + 1), flash=False)
+                    env = dict(job.env(), **{plansections.AFTER_ENV: told})
+                    env.pop(handover.ENV, None)
+                    if tgt == 'hardware':
+                        cmd = [sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, RUNNER] + port_args(unit)
+                    else:
+                        cmd = [sys.executable, RUNNER, '--port', self.emu_port(s, unit)]
+                    rc2, said = run_held(job, cmd + ['--quiet', 'run', plan], ANALOGHEALTH, env)
+                    more += said
+                    # skipped after an earlier failure is no failure of its own, but nothing may follow it
+                    if not rc2 and re.search(r'^cleanup \[.*\] skipped: ', said, re.M):
+                        rc2 = 1
+                if rc2:
+                    if began:
+                        why = next((l.strip() for l in reversed(said.splitlines()) if l.startswith(('fail', 'cleanup ['))),
+                                   'exit %d' % rc2)
+                        job.cleanup.append({'section': name, 'result': 'failed', 'why': 'stopped halfway: ' + why, 'cleans': what})
+                        more += 'cleanup %s\n' % plansections.told(job.cleanup[-1])
+                    return rc2, more
+            return 0, more
+        always.always, always.__name__ = True, 'cleanup [%s]' % name
+        return always
+
+    def went_before(self, rc, out):
+        """What the runner of an always section has to know of the run so far, from its output."""
+        dirs = [m.group(1).strip() for m in (re.search(r' - (.+)$', l) for l in out.splitlines()
+                                             if handover.VERDICT.search(l)) if m]
+        summs = [read_json(os.path.join(d, 'summary.json'), {}) for d in dirs]
+        # a part without such sections does not say whether it sent anything: then it did, if it ran a step
+        ran = lambda x: any(st.get('result') in ('ok', 'FAIL') for st in x.get('steps') or [])
+        before = {'failed': bool(rc), 'sent': any(x.get('sent', ran(x)) for x in summs) or
+                  bool(re.search(r'^(ok|fail) (mods-|telos )', out, re.M))}
+        if rc:
+            stop = next((x['stop'] for x in reversed(summs) if x.get('stop')), None)
+            if not stop:
+                typed, _ = failure_of(out)
+                stop = {k: typed.get(k) for k in ('type', 'actor')}
+            before.update(stop)
+        return before
+
+    def emulator_part(self, s, unit, plan, lines, n, job=None):
         """A stage running one part of a plan on this session's emulator where it is now."""
         def part(rc, out):
             cmd = [sys.executable, RUNNER, '--port', self.emu_port(s, unit)] + \
                 self.din_args(s, unit, 'emulator', lines) + ['--quiet', 'run', plan]
-            env = dict(s.env(), **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
+            env = dict(job.env() if job else s.env(), **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
             p = subprocess.run(cmd, cwd=ANALOGHEALTH, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, encoding='utf-8', errors='replace', **NOWIN)
             return p.returncode, p.stdout
         part.__name__ = 'part %d of the plan' % n
         return part
+
+    def runtime_stage(self, s, unit, line, here):
+        """A stage for a runtime-start or runtime-wait (emuruntime.py), on this session's emulator
+        only. runtime-start puts a proxy on the emulator's port and starts the script with --port
+        (its side of the proxy) and --out (a folder in the session's emulator folder); the plan's
+        next parts reach the emulator through the proxy's other side (emu_port). runtime-wait waits
+        up to SECS s for the script's end: exit 0 passes (a machine assertion), anything else or no
+        end fails; the proxy closes and later parts connect to the emulator directly again."""
+        step = emuruntime.parse(line)
+        key = (s.sid, unit)
+        if step[0] == 'start':
+            script, args = emuruntime.script_path(step[1], here), step[2]
+
+            def start(rc, out):
+                self.stop_runtime(*key)
+                e = self.emulators.get(key)
+                if not e or e['proc'].poll() is not None:
+                    return 1, 'fail runtime-start: this session has no %s emulator running\n' % unit
+                folder = os.path.join(s.folder(unit), 'emulator', 'runtime-%s-%s' % (
+                    os.path.splitext(os.path.basename(script))[0], time.strftime('%H%M%S')))
+                try:
+                    rt = emuruntime.Runtime(e['address'], script, args, folder, env=dict(s.env()))
+                except (OSError, ValueError) as x:
+                    return 1, 'fail runtime-start: %s\n' % x
+                self.runtimes[key] = rt
+                time.sleep(1)
+                if rt.proc.poll() is not None:
+                    code, tail = rt.wait(0)
+                    self.runtimes.pop(key, None)
+                    return 1, 'fail runtime-start: %s ended at once (exit %s)\n%s\n' % (
+                        os.path.basename(script), code, '\n'.join(tail))
+                return 0, 'ok runtime-start %s (sha256 %s) on the emulator at %s; log %s\n' % (
+                    os.path.basename(script), sha256(script), e['address'], folder)
+            start.__name__ = 'runtime-start %s (emulator only)' % os.path.basename(script)
+            return start
+
+        def wait(rc, out):
+            rt = self.runtimes.pop(key, None)
+            if not rt:
+                return 1, 'fail runtime-wait: no runtime runs\n'
+            code, tail = rt.wait(step[1])
+            said = '\n'.join('  ' + t for t in tail)
+            counts = ', '.join('%s %d' % kv for kv in rt.proxy.counts.items())
+            if code is None:
+                return 1, 'fail runtime-wait %d: the runtime did not end in %d s (stopped); proxy %s\n%s\n' % (
+                    step[1], step[1], counts, said)
+            if code:
+                return 1, 'fail runtime-wait: the runtime ended with exit %d; proxy %s; log %s\n%s\n' % (
+                    code, counts, rt.folder, said)
+            return 0, 'ok runtime-wait: the runtime passed (exit 0); proxy %s; log %s\n%s\n' % (
+                counts, rt.folder, said)
+        wait.__name__ = 'runtime-wait %d s' % step[1]
+        return wait
+
+    def stop_runtime(self, sid, unit):
+        rt = self.runtimes.pop((sid, unit), None)
+        if rt:
+            rt.stop()
 
     def mods_cmd(self, s, unit, tgt, *args):
         """-> (command, env) running modsgate on the unit under the claim, or on this session's
@@ -4173,22 +6520,130 @@ class Daemon:
         if MODSGATE_ELEKLOADER:
             env['ELEKLOADER'] = MODSGATE_ELEKLOADER
         if tgt == 'hardware':
-            cmd = [sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, gate, '--port', UNITS[unit]['port']]
+            cmd = [sys.executable, ELKLOCK, 'run', unit, '--'] + modsgate_args(gate, unit, UNITS[unit]['port'])
         else:
             env['ELKLOCK_DIR'] = os.path.join(STATE, 'emulator-locks', s.sid[:8])
             os.makedirs(env['ELKLOCK_DIR'], exist_ok=True)
-            cmd = [sys.executable, gate, '--port', self.emu_port(s, unit)]
+            cmd = modsgate_args(gate, unit, self.emu_port(s, unit))
         return cmd + list(args), env
 
     def modsgate(self, s, unit, tgt, log, *args, timeout=900):
         """One modsgate call -> (exit, stdout); the call and its output go into `log`."""
         cmd, env = self.mods_cmd(s, unit, tgt, *args)
         gate = cmd[cmd.index('--port') - 1]
-        r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(gate)), env=env, capture_output=True,
-                           text=True, encoding='utf-8', errors='replace', timeout=timeout, **NOWIN)
+        r = run_tree(cmd, timeout, cwd=os.path.dirname(os.path.abspath(gate)), env=env)
         log.append('$ modsgate %s -> exit %d\n%s%s' % (' '.join(os.path.basename(x) if os.path.isabs(x) else x
                                                                for x in args), r.returncode, r.stdout, r.stderr))
-        return r.returncode, r.stdout
+        if tgt == 'hardware' and args and args[0] == 'telos':
+            self.note_telos(s, unit, list(args), r.returncode, r.stdout or '')
+        return r.returncode, r.stdout + (r.stderr.splitlines()[-1] + '\n' if r.timed_out else '')
+
+    def note_telos(self, s, unit, args, rc, out):
+        """Every hardware TELOS call (a plan's telos steps, owner-mods clear and put-back, release) leaves
+        evidence for release (decided 2026-12-21, after T735's release on stock): INFO's protocol goes to
+        unit-state (run start's INFO too, so the go's owner gate sees it); a put, an abort or a store-send
+        is a write to its name (a put --as .store, and every store-send, OK or not, to .store.new); a
+        DELETE answered OK or NOT_FOUND, a READ answered OK or NOT_FOUND, and a whole TELOS list (OK, not
+        --short, under MODS_LIST_TRUST entries) say whether a name is there. Emulator calls are never
+        evidence."""
+        op = args[1] if len(args) > 1 else ''
+        ev = s.telos_ev.setdefault(unit, {'writes': {}, 'seen': {}, 'list': None})
+        n, at = next(s.steps), time.strftime('%H:%M:%S')
+        res = next((l.strip().split() for l in reversed(out.splitlines())
+                    if l.startswith('TELOS %s ' % op.upper())), [])
+        word = res[2] if len(res) > 2 and not rc else None
+        if op == 'info':
+            m = re.search(r'^TELOS INFO OK\b.*\bprotocol=(\d+)', out, re.M)
+            if not rc and m:          # what the go of an owner-mods plan checks (owner_clear_gate)
+                write_json(os.path.join(STATE, 'unit-state', unit + '-telos.json'),
+                           {'protocol': int(m.group(1)), 'time': time.time()})
+        elif op in ('put', 'abort') and len(args) > 2:
+            rest = args[2:]
+            name = rest[rest.index('--as') + 1] if '--as' in rest[:-1] else os.path.basename(rest[0])
+            ev['writes']['.store.new' if name == '.store' else name] = n
+        elif op == 'store-send':
+            ev['writes']['.store.new'] = n
+        elif op == 'format':          # FORMAT (OK or not) may have changed any name
+            for k in list(ev['seen']) + (sorted(ev['list'][1]) if ev['list'] else []):
+                ev['writes'][k] = n
+            ev['list'] = None
+        elif op in ('delete', 'read') and len(args) > 2 and word in ('OK', 'NOT_FOUND'):
+            ev['seen'][args[2]] = (n, op == 'delete' or word == 'NOT_FOUND',
+                                   'TELOS %s %s at %s' % (op.upper(), word, at))
+        elif op == 'list' and '--short' not in args and word == 'OK':
+            ents = telos_rows(out)
+            if len(ents) < MODS_LIST_TRUST:
+                ev['list'] = (n, set(ents), 'a whole TELOS list (%d entr%s) at %s' % (len(ents), 'y' if len(ents) == 1 else 'ies', at))
+
+    def telos_gone(self, s, unit, name):
+        """-> how this session's hardware TELOS evidence shows `name` gone (a ~T name, or .store.new), or
+        None: the latest DELETE, READ or whole list that speaks of it, if it came after the last write to
+        it, and says gone. A later write voids it; no evidence is no proof."""
+        ev = s.telos_ev.get(unit) or {}
+        w = (ev.get('writes') or {}).get(name, 0)
+        cands = [c for c in [(ev.get('seen') or {}).get(name)] if c]
+        if ev.get('list') and not name.startswith('.'):
+            cands.append((ev['list'][0], name not in ev['list'][1], ev['list'][2]))
+        cands = [c for c in cands if c[0] > w]
+        if not cands:
+            return None
+        n, gone, how = max(cands)
+        return how if gone else None
+
+    def left_stock(self, s, unit):
+        """-> True when this session's last hardware flash of `unit` left stock on it: no TELOS, no /mods
+        route. (A TELOS INFO NOREPLY alone is not stock: a loader before TELOS answers so too.)"""
+        left = s.os_left.get(unit)
+        return bool(left and left[1] and s.flashed_at.get(unit) is not None)
+
+    def telos_unproven(self, s, unit):
+        """The run's TELOS and /mods items on `unit` a stock OS could not remove or show gone, with no
+        evidence of this session that they are: [(item, why)]. The claim manifest's top files (TELOS puts)
+        by telos_gone; a pending .store.new after an OK store-send by telos_gone; the /mods folders a go
+        named or the manifest holds by a hardware mods-remove that listed them gone (s.mods_gone)."""
+        out = []
+        if (unit, 'hardware') in s.mods_saved:
+            out.append(('/mods/active', 'saved before the run\'s first write and not written back yet '
+                                        '(mods-active restore, or an owner-mods put-back)'))
+        folders, files = claim_mods_items(unit)
+        for f in files:
+            if not self.telos_gone(s, unit, f[len('/mods/'):]):
+                out.append((f, 'no TELOS LIST, READ or DELETE of this session after its last put shows it gone'))
+        if (unit, 'hardware') in s.store_sent and not self.telos_gone(s, unit, '.store.new'):
+            out.append(('.store.new', 'no READ .store.new NOT_FOUND or DELETE of this session after its last '
+                                      'store-send or .store put'))
+        gone = s.mods_gone.get(unit) or {}
+        for p in self.drive_to_remove(s, unit) + [p for p in folders if p not in self.drive_to_remove(s, unit)]:
+            if p.startswith('/mods/') and not any(p == g or p.startswith(g + '/') for g in gone):
+                out.append((p, 'no mods-remove of this session listed it gone'))
+        return out
+
+    def check_telos_before_stock(self, s, unit, sha, what, accept):
+        """A hardware flash onto stock while the run's TELOS or /mods items are not shown gone is
+        refused (decided 2026-12-21): stock has no TELOS and no /mods route, so release could not remove
+        or list them after it. accept_stock_cleared flashes anyway; release then judges the same items
+        and needs accept_stock_cleared again."""
+        if accept or not self.is_stock(unit, sha):
+            return
+        left = self.telos_unproven(s, unit)
+        if left:
+            raise Refused('%s refused: it puts stock on the %s, which has no TELOS and no /mods route, and the '
+                          'run\'s items are not shown gone yet: %s. Remove them or show them gone first on this '
+                          'loader (telos delete NAME, a whole telos list, telos read .store.new expect=NOT_FOUND, '
+                          'mods-remove), or pass accept_stock_cleared to flash anyway (release then needs it too, '
+                          'the note saying why)' % (what, unit, '; '.join('%s: %s' % x for x in left)))
+
+    def mods_in_use(self, s, unit, tgt, log, folder, step):
+        """-> the /mods paths of a mods-put step's files that the loader holds in use (drive-loader-ar2
+        0.12: /mods/.status's `payload ID LEN PATH` lines), [] when none or .status can't be read."""
+        got = os.path.join(folder, 'mods-status-put-%s.txt' % time.strftime('%H%M%S'))
+        rc, _ = self.modsgate(s, unit, tgt, log, 'get', '.status', '--out', got, timeout=120)
+        if rc or not os.path.isfile(got):
+            return []
+        with open(got, encoding='latin-1') as fh:
+            held = {e[2] for e in modsteps.status(fh.read())['payloads']['entries'] if len(e) > 2}
+        return sorted(p for p in ('/mods/%s/%s' % (step['folder'], os.path.basename(f)) for f in step['files'])
+                      if p in held)
 
     def mods_restore(self, s, unit, tgt, log):
         """Writes back the /mods/active the session's first mods-active saved (or removes the
@@ -4196,6 +6651,22 @@ class Daemon:
         if (unit, tgt) not in s.mods_saved:
             return True, 'no /mods/active saved: nothing to write back'
         saved = s.mods_saved[(unit, tgt)]
+        proto = None if isinstance(saved, dict) else self.mods_protocol(s, unit, tgt, log)
+        if proto is not None and proto < 0:
+            return False, self.protocol_unknown('/mods/active NOT written back')
+        if not isinstance(saved, dict) and proto >= modsteps.READ_PROTOCOL:
+            # saved over the route (protocol 1, e.g. drive-loader-ar2 0.20), and the loader now has no
+            # route (0.21 after its move off ekFS): the ~T entries go back by SET to the saved file's lines,
+            # the owner's are left as the loader has them and only reported
+            ok, line = self.telos_restore(s, unit, tgt, log, route_saved(saved))
+            if ok:
+                del s.mods_saved[(unit, tgt)]
+            return ok, line
+        if isinstance(saved, dict):
+            ok, line = self.telos_restore(s, unit, tgt, log, saved)
+            if ok:
+                del s.mods_saved[(unit, tgt)]
+            return ok, line
         if saved:
             rc, _ = self.modsgate(s, unit, tgt, log, 'restore-active', saved)
             if rc:
@@ -4221,33 +6692,536 @@ class Daemon:
         del s.mods_saved[(unit, tgt)]
         return True, line
 
+    def mods_save_active(self, s, unit, tgt, log, folder):
+        """E2b: the /mods/active there was, saved once per session and target before a step writes it
+        (release writes it back). -> (ok, line)"""
+        if (unit, tgt) in s.mods_saved:
+            return True, None
+        proto = self.mods_protocol(s, unit, tgt, log)
+        if proto < 0:
+            return False, self.protocol_unknown('/mods/active not saved')
+        if proto >= modsteps.READ_PROTOCOL:
+            # no route: active by READ, and which entries are on by the TELOS list; release sets the
+            # session's ~T entries back by SET (TELOS has no raw write of active)
+            ents, why = self.telos_entries(s, unit, tgt, log)
+            if ents is None:
+                return False, '/mods/active not saved (%s): nothing written' % why
+            keep = os.path.join(folder, 'mods-active-saved-%s.bin' % time.strftime('%H%M%S'))
+            st, res = self.telos_read(s, unit, tgt, log, 'active', keep)
+            if st not in ('OK', 'NOT_FOUND'):
+                return False, '/mods/active not saved (%s): nothing written' % res
+            on = sorted(n for n, e in ents.items() if int(e[0]) & 1)
+            s.mods_saved[(unit, tgt)] = dict(active=keep if st == 'OK' else None, on=on)
+            return True, '%s; entries on: %s (TELOS, protocol 2)' % (
+                'saved /mods/active by READ (%d bytes) to %s' % (os.path.getsize(keep), keep) if st == 'OK'
+                else 'no /mods/active before the run', ', '.join(on) or 'none')
+        rc, out = self.modsgate(s, unit, tgt, log, 'ls')
+        if rc:
+            return False, 'modsgate ls /mods exit %d' % rc
+        if ('active', False) in mods_rows(out):
+            keep = os.path.join(folder, 'mods-active-saved-%s.bin' % time.strftime('%H%M%S'))
+            rc, _ = self.modsgate(s, unit, tgt, log, 'get', 'active', '--out', keep)
+            if rc or not os.path.isfile(keep):
+                return False, '/mods/active not saved (exit %d): nothing written' % rc
+            s.mods_saved[(unit, tgt)] = keep
+            return True, 'saved /mods/active (%d bytes) to %s' % (os.path.getsize(keep), keep)
+        s.mods_saved[(unit, tgt)] = None
+        return True, 'no /mods/active before the run (release removes the one written now)'
+
+    def mods_protocol(self, s, unit, tgt, log):
+        """TELOS INFO's protocol on the loader now, asked afresh each time (a flash, a restart or a
+        migration changes it): 2 or more = READ and no /mods route (drive-loader-ar2 0.21,
+        drive-loader-a4mk2 0.9); 1 = the route; 0 = no TELOS answer (a loader before TELOS, stock,
+        or a port that failed), so the route path as before."""
+        rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'info', timeout=60)
+        m = re.search(r'^TELOS INFO OK\b.*\bprotocol=(\d+)', out or '', re.M)
+        if not rc and m:                  # (modsgate's note_telos keeps the hardware answer in unit-state)
+            return int(m.group(1))
+        if re.search(r'^TELOS INFO NOREPLY\b', out or '', re.M) or (not rc and 'TELOS INFO' not in (out or '')):
+            return 0                         # no TELOS answer: a loader before TELOS, or stock
+        return -1                            # BUSY past the wait, a port that failed, a stuck call: unknown
+
+    def protocol_unknown(self, what):
+        return ('%s: TELOS INFO was not answered OK, so whether the loader still has a /mods route is not known; '
+                'nothing done' % what)
+
+    def telos_read(self, s, unit, tgt, log, name, out_path, timeout=120):
+        """TELOS READ of `name` into out_path -> (status word, or None when there was no answer;
+        the result line)."""
+        rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'read', name, '--out', out_path, timeout=timeout)
+        res = next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS READ ')), None)
+        if rc or res is None or len(res.split()) < 3:
+            return None, res or 'modsgate exit %d' % rc
+        return res.split()[2], res
+
+    def telos_entries(self, s, unit, tgt, log):
+        """The TELOS list (INFO, then each ENTRY) -> ({name: (flags, state, code, size)}, None), or
+        (None, why) when it was not read, or holds MODS_LIST_TRUST entries or more (it may be cut:
+        ENTRY's index is one byte)."""
+        rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'list', timeout=300)
+        m = re.search(r'^TELOS LIST (\S+) (\d+)', out or '', re.M)
+        if rc or not m or m.group(1) != 'OK':
+            return None, 'telos list: %s' % (m.group(0) if m else 'modsgate exit %d' % rc)
+        ents = telos_rows(out)
+        if len(ents) >= MODS_LIST_TRUST:
+            return None, 'telos list holds %d entries, where a list may be cut' % len(ents)
+        return ents, None
+
+    def mods_get(self, s, unit, tgt, log, rel, out_path, proto, timeout=120):
+        """A file below /mods into out_path: READ on protocol 2 (a top-level name only), else the
+        route's get. -> 0 when read."""
+        if proto >= modsteps.READ_PROTOCOL:
+            if '/' in rel:
+                return 3
+            st, _res = self.telos_read(s, unit, tgt, log, rel, out_path, timeout)
+            return 0 if st == 'OK' and os.path.isfile(out_path) else 1
+        rc, _ = self.modsgate(s, unit, tgt, log, 'get', rel, '--out', out_path, timeout=timeout)
+        return rc
+
+    def telos_restore(self, s, unit, tgt, log, saved):
+        """Protocol 2: TELOS cannot write /mods/active itself, so the `~T` entries are set back by SET
+        to whether they were on when it was saved (`saved`: dict(active=file or None, on=[names])),
+        the owner's never touched; then active is READ and compared with the saved copy. -> (ok, line)"""
+        proto = self.mods_protocol(s, unit, tgt, log)
+        if proto < modsteps.READ_PROTOCOL:
+            return False, (self.protocol_unknown('/mods/active NOT set back') if proto < 0 else
+                           '/mods/active was saved over TELOS (protocol 2), and the loader now answers protocol %d: '
+                           'not written back' % proto)
+        ents, why = self.telos_entries(s, unit, tgt, log)
+        if ents is None:
+            return False, '/mods/active NOT set back: %s' % why
+        was_on = set(saved.get('on') or [])
+        done, other, offs, ons = [], [], [], []
+        for n, e in sorted(ents.items()):
+            now, want = bool(int(e[0]) & 1), n in was_on
+            if now == want:
+                continue
+            if not n.startswith('~T '):
+                other.append('%s %s' % (n, 'on' if now else 'off'))
+                continue
+            (ons if want else offs).append(n)
+        back = (saved.get('active') or os.path.join(s.folder(unit) if tgt == 'hardware' else
+                                                     os.path.join(s.folder(unit), 'emulator'),
+                                                     'mods-active-none')) + '.after'
+        os.makedirs(os.path.dirname(back), exist_ok=True)
+        if offs:
+            # off first, from the last line of /mods/active back: SET checks the set left after each, so a
+            # mod another one requires goes after the mods that need it; on after, in the order it was
+            st, res = self.telos_read(s, unit, tgt, log, 'active', back + '.before-off')
+            if st not in ('OK', 'NOT_FOUND'):
+                return False, '/mods/active NOT set back: it was not read for the switch-off order (%s)' % res
+            order = []
+            if st == 'OK':
+                with open(back + '.before-off', 'rb') as fh:
+                    order = ownerclear.active_names(fh.read())
+            rank = {n: i for i, n in enumerate(order)}
+            offs.sort(key=lambda n: rank.get(n, -1), reverse=True)
+        if ons:
+            order = list(saved.get('on') or [])
+            if saved.get('active') and os.path.isfile(saved['active']):
+                with open(saved['active'], 'rb') as fh:
+                    order = ownerclear.active_names(fh.read())
+            rank = {n: i for i, n in enumerate(order)}
+            ons.sort(key=lambda n: rank.get(n, len(rank)))
+        for i, (n, want) in enumerate([(n, False) for n in offs] + [(n, True) for n in ons]):
+            rc, out = self.modsgate(s, unit, tgt, log, 'telos', 'set', n, 'on' if want else 'off', timeout=300)
+            res = next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS SET ')), '')
+            if rc or res.split()[2:3] != ['OK']:
+                left = offs[i:]
+                return False, ('/mods/active NOT set back: telos set %s %s answered %s (%s%s)' % (
+                    n, 'on' if want else 'off', res or 'nothing (exit %d)' % rc,
+                    'set before it: ' + ', '.join(done) if done else 'nothing set before it',
+                    '; still on: ' + ', '.join(left) if left and not want else ''))
+            done.append('%s %s' % (n, 'on' if want else 'off'))
+        st, res = self.telos_read(s, unit, tgt, log, 'active', back)
+        if st not in ('OK', 'NOT_FOUND'):
+            return False, '/mods/active set back (%s) but not read back: %s' % (', '.join(done) or 'nothing to set', res)
+        now = b''
+        if st == 'OK':
+            with open(back, 'rb') as fh:
+                now = fh.read()
+        set_text = 'set back by TELOS SET: %s' % (', '.join(done) or 'nothing to set')
+        missing = sorted(n for n in was_on if n not in ents)
+        if saved.get('route'):
+            return route_saved_check(saved, now, back, set_text, missing, ents)
+        if saved.get('active'):
+            with open(saved['active'], 'rb') as fh:
+                want = fh.read()
+            if now == want:
+                return True, '/mods/active %s; read back byte for byte (%d bytes)' % (set_text, len(want))
+            if active_lines(now) == active_lines(want) and not other and not missing:
+                return True, ('/mods/active %s; read back with the same mod lines in the same order (not byte for '
+                              'byte: TELOS has no raw write, SET writes the file; %s)' % (set_text, back))
+            return False, ('/mods/active %s, but it reads back different (%s)%s%s: TELOS cannot write it byte for byte'
+                           % (set_text, back, '; the owner\'s entries not as saved, never set by a run: %s'
+                              % ', '.join(other) if other else '',
+                              '; on before and no longer listed: %s' % ', '.join(missing) if missing else ''))
+        if not active_lines(now) and not other:
+            return True, 'there was no /mods/active before the run; %s; it now lists no mods' % set_text
+        return False, ('there was no /mods/active before the run; %s, but it now lists %s (%s)'
+                       % (set_text, ', '.join(active_lines(now)) or 'the owner\'s entries ' + ', '.join(other), back))
+
+    def telos_remove(self, s, u, log, names):
+        """At release on a protocol-2 loader: TELOS DELETE of each name (modsgate deletes only `~T `
+        names), an entry still in /mods/active set off first; then the TELOS list read to show them
+        gone. -> (ok, lines)"""
+        lines = []
+
+        def result(out, op):
+            return next((l.strip() for l in reversed((out or '').splitlines()) if l.startswith('TELOS %s ' % op)), '')
+        # the names /mods/active holds off first, from its last line back: SET checks the set left after
+        # each, so a mod another one requires goes after the mods that need it. One that did not go off
+        # (NO_FIT) and those after it are not set off again below in another order
+        stuck = []
+        path = os.path.join(s.folder(u), 'release-active-before-off.bin')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        st, res = self.telos_read(s, u, 'hardware', log, 'active', path)
+        if st == 'OK':
+            with open(path, 'rb') as fh:
+                todo = [n for n in reversed(ownerclear.active_names(fh.read())) if n in names]
+            done = []
+            for i, n in enumerate(todo):
+                rc, out = self.modsgate(s, u, 'hardware', log, 'telos', 'set', n, 'off', timeout=300)
+                res = result(out, 'SET')
+                if rc or res.split()[2:3] != ['OK']:
+                    lines.append('/mods/%s: telos set off answered %s (from the last line of /mods/active back: '
+                                 '%s; still on: %s)' % (n, res or 'nothing (exit %d)' % rc,
+                                                        'switched off before it: ' + ', '.join(done) if done
+                                                        else 'nothing switched off before it', ', '.join(todo[i:])))
+                    stuck = todo[i:]
+                    break
+                done.append(n)
+            if done:
+                lines.append('switched off, last line of /mods/active first: %s' % ', '.join(done))
+        elif st != 'NOT_FOUND':
+            lines.append('/mods/active not read for the switch-off order (%s): an entry in it is set off '
+                         'when its DELETE answers IN_USE' % res)
+        for n in names:
+            rc, out = self.modsgate(s, u, 'hardware', log, 'telos', 'delete', n, timeout=300)
+            res = result(out, 'DELETE')
+            if not rc and res.split()[2:3] == ['IN_USE'] and n not in stuck:
+                rc2, out2 = self.modsgate(s, u, 'hardware', log, 'telos', 'set', n, 'off', timeout=300)
+                lines.append('/mods/%s was in /mods/active: telos set off answered %s'
+                             % (n, result(out2, 'SET') or 'nothing (exit %d)' % rc2))
+                rc, out = self.modsgate(s, u, 'hardware', log, 'telos', 'delete', n, timeout=300)
+                res = result(out, 'DELETE')
+            if rc == 3:
+                lines.append('/mods/%s not removed (the write policy refused: TELOS deletes only `~T ` names)' % n)
+            elif rc or len(res.split()) < 3:
+                lines.append('/mods/%s not removed (no TELOS answer, exit %d)' % (n, rc))
+            elif res.split()[2] == 'OK':
+                lines.append('removed /mods/%s (TELOS DELETE)' % n)
+            else:
+                lines.append('/mods/%s: %s' % (n, res))
+        ents, why = self.telos_entries(s, u, 'hardware', log)
+        if ents is None:
+            return False, lines + ['cannot show %s gone: %s' % (', '.join('/mods/' + n for n in names), why)]
+        left = [n for n in names if n in ents]
+        if left:
+            return False, lines + ['still in the TELOS list: %s' % ', '.join(left)]
+        return True, lines + ['%s gone from the TELOS list (protocol 2)' % ', '.join('/mods/' + n for n in names)]
+
+    def telos_step(self, s, unit, tgt, log, folder, step):
+        """A `telos ...` step (modsteps.parse_telos): modsgate's telos op, its answer against the
+        step's expected status. -> (0, [lines]) or (1, fail text)."""
+        top = step['telos']
+        said = []
+        if step.get('p3'):
+            # protocol 3's steps and long names: INFO again first (the plan proved it with telos info
+            # protocol=3 earlier; a flash or restart may have changed the loader since)
+            proto = self.mods_protocol(s, unit, tgt, log)
+            if proto < modsteps.OWNER_PROTOCOL:
+                return 1, ('fail telos %s: the loader answers TELOS protocol %d, and this step needs protocol 3 '
+                           '(drive-loader-ar2 0.24, drive-loader-a4mk2 0.11): nothing sent\n'
+                           % (top, proto) if proto >= 0 else 'fail telos %s: %s\n' % (top, self.protocol_unknown(top)))
+        if top in ('tree', 'entries2', 'backup-restore-t'):
+            return self.telos_p3_step(s, unit, tgt, log, folder, step)
+        if top in ('put', 'set', 'format', 'backup-restore-t'):          # these write /mods/active on the unit
+            ok, line = self.mods_save_active(s, unit, tgt, log, folder)
+            if not ok:
+                return 1, 'fail telos %s: %s\n' % (top, line)
+            if line:
+                said.append(line)
+        args = ['telos', top]
+        if top in ('put', 'abort'):
+            args.append(step['file'])
+            if step['on']:
+                args.append('--on')
+        elif top == 'set':
+            args += [step['name'], 'on' if step['on'] else 'off']
+        elif top == 'delete':
+            args.append(step['name'])
+        elif top == 'format':
+            args.append('--wipe')
+        elif top in ('mkdir', 'unlink'):
+            args.append(step['path'])
+        elif top == 'link':
+            args += [step['path'], step['entry']]
+        elif top == 'store-send':
+            src = step['junk'] or os.path.join(folder, step['saved'])
+            if not os.path.isfile(src):
+                return 1, 'fail telos store-send: %s is not in the run folder (an earlier read saves it)\n' % src
+            args.append(src)
+            said.append('sending %s (%d bytes, sha256 %s) as .store' % (src, os.path.getsize(src), sha256(src)))
+        elif top == 'read':
+            os.makedirs(folder, exist_ok=True)
+            dest = os.path.join(folder, step.get('save') or 'telos-read-%s-%s.bin' % (
+                re.sub(r'[^\w-]+', '_', step['read']).strip('_') or 'name', time.strftime('%H%M%S')))
+            args += [step['read'], '--out', dest]
+        proto = self.mods_protocol(s, unit, tgt, log) if top == 'restart' else None
+        if proto is not None and proto < 0:
+            return 1, 'fail telos restart: %s\n' % self.protocol_unknown('no RESTART sent')
+        rc, out = self.modsgate(s, unit, tgt, log, *args, timeout=300)
+        lines = [l.strip() for l in out.splitlines() if l.strip()]
+        res = next((l for l in reversed(lines) if l.startswith('TELOS %s ' % top.upper())), None)
+        if rc == 3:
+            return 1, 'fail telos %s: the write policy refused (%s)\n' % (top, ' / '.join(lines[-2:]))
+        if rc or res is None:
+            return 1, 'fail telos %s: no answer (modsgate exit %d: %s)\n' % (top, rc, ' / '.join(lines[-2:]))
+        got = res.split()[2]
+        want = modsteps.TELOS_STATUS[step['expect']] if step['expect'] < len(modsteps.TELOS_STATUS) \
+            else 'S%d' % step['expect']
+        if got != want:
+            return 1, 'fail telos %s: the unit answered %s, expected %s (%s)\n' % (
+                top, got, want, ' / '.join(l for l in lines if l.startswith(('TELOS', 'NO_FIT'))))
+        if step['code'] is not None:
+            nf = next((l for l in lines if l.startswith('NO_FIT ')), '')
+            m = re.search(r'code=(\d+)', nf)
+            if not m or int(m.group(1)) != step['code']:
+                return 1, 'fail telos %s: NO_FIT, but its refusal is %s, not code %d\n' % (
+                    top, nf or 'not given', step['code'])
+            said.append(nf)
+        if top == 'list':
+            ents = {}
+            for l in lines:
+                m = re.match(r'ENTRY \d+ flags=(\d+) state=(\d+) code=(\d+) size=\d+ crc=\w+ name=(.*)\|title=', l)
+                if m:
+                    ents[m.group(4)] = m.group(1, 2, 3)
+            with open(os.path.join(folder, 'telos-list-%s.txt' % time.strftime('%H%M%S')), 'w',
+                      encoding='utf-8') as fh:
+                fh.write(out)
+            for n in step['has']:
+                if n not in ents:
+                    return 1, 'fail telos list: %s not listed (listed: %s)\n' % (n, ', '.join(sorted(ents)) or 'none')
+            for n in step['nothas']:
+                if n in ents:
+                    return 1, 'fail telos list: %s is listed\n' % n
+            for n, *want3 in step['entries']:
+                if n not in ents:
+                    return 1, 'fail telos list: %s not listed\n' % n
+                for what, w, g in zip(('flags', 'state', 'code'), want3, ents[n]):
+                    if w != '*' and w != g:
+                        return 1, 'fail telos list: %s %s=%s, expected %s\n' % (n, what, g, w)
+            said.append('ok telos list: %d entries%s' % (len(ents), ''.join(
+                '; %s %s' % (n, '/'.join(ents[n])) for n in sorted(ents) if n.startswith('~T '))))
+        if top == 'format' and got == 'OK' and s.mods_saved.get((unit, tgt)):
+            # FORMAT removed /mods/active with everything else: nothing to write back at release (the
+            # copy stays in the evidence folder)
+            said.append('/mods/active went with the FORMAT; the saved copy stays in %s and is not written back'
+                        % s.mods_saved[(unit, tgt)])
+            s.mods_saved[(unit, tgt)] = None
+        if top == 'read' and got == 'OK':
+            said.append('READ %s: %d bytes, sha256 %s, in %s' % (step['read'], os.path.getsize(dest), sha256(dest), dest))
+            if step.get('match'):
+                mf = os.path.join(folder, step['match'][6:]) if step['match'].startswith('saved:') else step['match']
+                if not os.path.isfile(mf) or sha256(mf) != sha256(dest):
+                    return 1, 'fail telos read %s: sha256 %s, and %s is %s\n' % (
+                        step['read'], sha256(dest), mf, sha256(mf) if os.path.isfile(mf) else 'not there')
+                said.append('sha256 the same as %s' % mf)
+        if top == 'info' and step.get('protocol') is not None:
+            kv = dict(re.findall(r'(\w+)=(\S*)', res))
+            if kv.get('protocol') != str(step['protocol']):
+                return 1, 'fail telos info: protocol=%s, expected %d (%s)\n' % (kv.get('protocol'), step['protocol'], res)
+            if step['protocol'] >= modsteps.OWNER_PROTOCOL:
+                if not kv.get('count', '').isdigit() or int(kv['count']) < int(kv.get('entries') or 0):
+                    return 1, ('fail telos info: protocol 3\'s entry count at +26 (count=%s) is not at least the '
+                               'u16 at +2 (entries=%s)\n' % (kv.get('count'), kv.get('entries')))
+                said.append('protocol 3; count %s >= entries %s' % (kv['count'], kv.get('entries')))
+        if top == 'store-send' and got == 'OK':
+            s.store_sent.add((unit, tgt))           # release drops a .store.new this run left pending
+        if top == 'restart':
+            end = time.monotonic() + step['back']
+            time.sleep(5)
+            back_proto = proto is not None and proto >= modsteps.READ_PROTOCOL
+            while True:
+                if back_proto:              # no route: /mods/.status read again by READ
+                    rc2, out2 = self.modsgate(s, unit, tgt, log, 'telos', 'read', '.status', '--out',
+                                              os.path.join(folder, 'mods-status-restart-%s.txt' % time.strftime('%H%M%S')),
+                                              timeout=60)
+                    if not rc2 and re.search(r'^TELOS READ OK ', out2 or '', re.M):
+                        break
+                else:
+                    rc2, out2 = self.modsgate(s, unit, tgt, log, 'ls', timeout=60)
+                    if not rc2:
+                        break
+                if rc2 == TIMED_OUT or MIDI_STUCK in out2:
+                    # a hung MIDI call right after a restart: the PC's MIDI service is stuck, and
+                    # every retry would hang the same way (FINDINGS 2026-12-09)
+                    why = next((l.strip() for l in out2.splitlines() if MIDI_STUCK in l or 'elkbench:' in l),
+                               'modsgate ls ran over its time limit')
+                    return 1, ('fail telos restart: /mods not listed again: %s; not retried (Windows MIDI looks '
+                               'stuck; unplugging the USB of the hub or mirror the unit is behind clears it)\n' % why)
+                if time.monotonic() > end:
+                    return 1, 'fail telos restart: /mods %s again within %d s\n' % (
+                        '.status not read (READ)' if back_proto else 'not listed', step['back'])
+                time.sleep(3)
+            said.append('/mods/.status read again (READ, protocol %d) after the restart' % proto if back_proto
+                        else '/mods listed again after the restart')
+        said.insert(0, 'ok %s' % res)
+        return 0, said
+
+    def telos_p3_step(self, s, unit, tgt, log, folder, step):
+        """telos tree, entries2 and backup-restore-t (protocol 3). -> (0, [lines]) or (1, fail text)."""
+        top = step['telos']
+        os.makedirs(folder, exist_ok=True)
+        tel = self.owner_telos(s, unit, tgt, log)
+        try:
+            if top == 'tree':
+                dest = os.path.join(folder, step.get('save') or 'telos-tree-%s.txt' % time.strftime('%H%M%S'))
+                if not tel.read('.tree', dest):
+                    return 1, 'fail telos tree: READ .tree answered NOT_FOUND\n'
+                with open(dest, 'rb') as fh:
+                    lines = ownerclear.tree_lines(fh.read())
+                bad = modsteps.tree_problems(lines)
+                if bad:
+                    return 1, 'fail telos tree: lines past 3 deep, or .lib, a dot file or active: %s\n' % '; '.join(bad)
+                for v in step['has']:
+                    if not modsteps.tree_has(lines, modsteps.tree_spec(v)):
+                        return 1, 'fail telos tree: no line %r (%s)\n' % (v, dest)
+                for v in step['nothas']:
+                    if modsteps.tree_has(lines, modsteps.tree_spec(v)):
+                        return 1, 'fail telos tree: a line %r is there (%s)\n' % (v, dest)
+                return 0, ['ok telos tree: %d line(s), 3 deep at most, no .lib, dot file or active; sha256 %s, in %s'
+                           % (len(lines), sha256(dest), dest)]
+            if top == 'entries2':
+                inf = tel.info()
+                long_ = tel.entries()                               # protocol 3: ENTRY2 to the count at +26
+                st, short_lines = tel.ask('list', '--short', want=None)
+                short = [re.match(r'ENTRY \d+ .* name=(.*)\|title=', l).group(1) for l in short_lines
+                         if re.match(r'ENTRY \d+ .* name=(.*)\|title=', l)]
+                names = [e['name'] for e in long_]
+                why = []
+                if st != 'OK':
+                    why.append('the ENTRY list answered %s' % st)
+                if len(names) != inf.get('count'):
+                    why.append('ENTRY2 gave %d entries, INFO\'s count is %s' % (len(names), inf.get('count')))
+                if len(short) != inf.get('entries') or names[:len(short)] != short:
+                    why.append('the first %d ENTRY2 names are not ENTRY\'s list in order (%s / %s)' % (
+                        len(short), names[:len(short)], short))
+                early = [n for n in names[:len(short)] if modsteps.long_name(n)]
+                late = [n for n in names[len(short):] if not modsteps.long_name(n)]
+                if early or late:
+                    why.append('names of 32 to 63 bytes come only past ENTRY\'s count: %s' % ', '.join(early + late))
+                why += ['%s not listed' % n for n in step['has'] if n not in names]
+                why += ['%s is listed' % n for n in step['nothas'] if n in names]
+                if why:
+                    return 1, 'fail telos entries2: %s\n' % '; '.join(why)
+                return 0, ['ok telos entries2: %d entries (%d short as ENTRY lists them, then %d long)'
+                           % (len(names), len(short), len(names) - len(short))]
+            ok, line = self.mods_save_active(s, unit, tgt, log, folder)    # backup-restore-t sets ~T on/off
+            if not ok:
+                return 1, 'fail telos backup-restore-t: %s\n' % line
+            said, diffs = ownerclear.t_roundtrip(tel, os.path.join(folder, 'backup-restore-t-%s' %
+                                                                    time.strftime('%H%M%S')))
+            if diffs:
+                return 1, 'fail telos backup-restore-t: %s (%s)\n' % ('; '.join(diffs), '; '.join(said))
+            return 0, ['ok telos backup-restore-t: the `~T ` entries, .tree lines and active order came back'] + said
+        except ownerclear.Fail as e:
+            return 1, 'fail telos %s: %s\n' % (top, e)
+
     def mods_stage(self, s, unit, tgt, line, here):
         """A stage running one Drive Loader step (modsteps.py) through modsgate."""
-        step = modsteps.parse(line, here)
+        step = modsteps.parse(line, here, unit)
         folder = s.folder(unit) if tgt == 'hardware' else os.path.join(s.folder(unit), 'emulator')
 
         def run(rc, out):
             os.makedirs(folder, exist_ok=True)
             log, said = [], []
             try:
+                # each step asks the loader's TELOS protocol afresh: 2 or more has no /mods route
+                proto = 0 if step['op'] == 'telos' else self.mods_protocol(s, unit, tgt, log)
+                if proto < 0:
+                    return 1, 'fail %s\n' % self.protocol_unknown(step['op'])
+                if proto >= modsteps.READ_PROTOCOL and step['op'] in NO_TELOS and \
+                        not (step['op'] == 'mods-active' and step['what'] == 'restore'):
+                    return 1, ('fail %s: the loader answers TELOS protocol %d (drive-loader-ar2 0.21 / '
+                               'drive-loader-a4mk2 0.9 or later), which has no /mods route; use %s\n'
+                               % (step['op'], proto, NO_TELOS[step['op']]))
                 if step['op'] == 'mods-put':
                     rc, out = self.modsgate(s, unit, tgt, log, 'ls')
                     if rc:
                         return 1, 'fail mods-put: modsgate ls /mods exit %d\n' % rc
-                    if (step['folder'], True) not in mods_rows(out):
+                    there = (step['folder'], True) in mods_rows(out)
+                    if step.get('new'):             # an upload into a missing folder: the loader makes it
+                        if there or step['folder'] in {n for n, _d in mods_rows(out)}:
+                            return 1, 'fail mods-put --new: /mods/%s is already there (ls)\n' % step['folder']
+                        said.append('/mods lists no %s: the upload makes it (no mkdir)' % step['folder'])
+                    elif step.get('pending'):       # an upload over files in use: they must be there
+                        if not there:
+                            return 1, 'fail mods-put --pending: /mods/%s is not there (ls)\n' % step['folder']
+                        rc, out = self.modsgate(s, unit, tgt, log, 'ls', step['folder'])
+                        before = {n for n, d in mods_rows(out) if not d}
+                        want = {os.path.basename(f) for f in step['files']}
+                        if rc or not want <= before or {w + '.new' for w in want} & before:
+                            return 1, ('fail mods-put --pending: /mods/%s must list each of %s and no .new of '
+                                       'them before the put; it lists %s\n' % (
+                                           step['folder'], ', '.join(sorted(want)), ', '.join(sorted(before))))
+                        said.append('/mods/%s lists %s, no .new yet' % (step['folder'], ', '.join(sorted(want))))
+                    elif not there:
                         rc, _ = self.modsgate(s, unit, tgt, log, 'mkdir', step['folder'])
                         if rc:
                             return 1, 'fail mods-put: mkdir %s exit %d\n' % (step['folder'], rc)
-                    rc, _ = self.modsgate(s, unit, tgt, log, 'put', '--into', step['folder'], *step['files'])
-                    if rc:
+                    plain_new = set()           # the plain form: the .new files listed before the put
+                    if not step.get('new') and not step.get('pending') and there:
+                        # a plain put saves in place or fails (decided 2026-11-22): a file in use (a 0.12
+                        # loader's `payload` line names it) is refused before anything is sent
+                        held = self.mods_in_use(s, unit, tgt, log, folder, step)
+                        if held:
+                            return 1, ('fail mods-put: %s in use (/mods/.status payload line): the unit would keep '
+                                       'the upload as .new for the next boot; nothing sent. Use mods-put "%s" '
+                                       '--pending to upload over it\n' % (', '.join(held), step['folder']))
+                        rc, out = self.modsgate(s, unit, tgt, log, 'ls', step['folder'])
+                        plain_new = {n for n, d in mods_rows(out) if not d and n.endswith('.new')}
+                    rc, out = self.modsgate(s, unit, tgt, log, 'put', '--into', step['folder'], *step['files'])
+                    if not step.get('new') and not step.get('pending') and (
+                            (rc == 2 and 'pending restart:' in out) or (rc == 0 and 'in use, so it replaces' in out)):
+                        return 1, ('fail mods-put: put into %s exit %d: the unit kept the upload as .new for the next '
+                                   'boot instead of saving it (%s). A plain mods-put saves in place; use mods-put '
+                                   '"%s" --pending to upload over a file in use\n' % (
+                                       step['folder'], rc, ' / '.join(l.strip() for l in out.splitlines()
+                                                                      if 'in use' in l or 'pending restart:' in l),
+                                       step['folder']))
+                    if step.get('pending'):
+                        # drive-loader-ar2 0.12's route keeps an upload over a file in use as NAME.new and
+                        # notes `pending restart: NAME`: a 0.12 modsgate pin (datarpc d25b5ba) says so and
+                        # exits 0, an older one exits 2 with the note in its refusal
+                        if not (rc == 0 or (rc == 2 and 'pending restart:' in out)):
+                            return 1, 'fail mods-put --pending: put into %s exit %d\n' % (step['folder'], rc)
+                        said.append('put into /mods/%s exit %d: %s' % (step['folder'], rc, ' / '.join(
+                            l.strip() for l in out.splitlines() if 'in use' in l or 'pending restart:' in l)
+                            or 'no pending note'))
+                    elif rc:
                         return 1, 'fail mods-put: put into %s exit %d\n' % (step['folder'], rc)
                     rc, out = self.modsgate(s, unit, tgt, log, 'ls', step['folder'])
                     have = {n for n, d in mods_rows(out) if not d}
                     want = {os.path.basename(f) for f in step['files']}
+                    if step.get('pending'):
+                        want |= {w + '.new' for w in want}
                     if rc or not want <= have:
-                        return 1, 'fail mods-put: /mods/%s lists %s, not all of %s\n' % (
+                        return 1, 'fail mods-put%s: /mods/%s lists %s, not all of %s\n' % (
+                            ' --pending' if step.get('pending') else '',
                             step['folder'], ', '.join(sorted(have)), ', '.join(sorted(want)))
-                    said.append('ok mods-put %d files into /mods/%s (listed)' % (len(want), step['folder']))
+                    kept = sorted(w + '.new' for w in want if w + '.new' in have and w + '.new' not in plain_new) \
+                        if not step.get('new') and not step.get('pending') else []
+                    if kept:                    # a .new the put made: kept for the next boot, not saved
+                        return 1, ('fail mods-put: /mods/%s now lists %s: the unit kept the upload for the next '
+                                   'boot instead of saving it. Use mods-put "%s" --pending to upload over a file '
+                                   'in use\n' % (step['folder'], ', '.join(kept), step['folder']))
+                    if step.get('pending'):
+                        said.append('ok mods-put --pending %d files into /mods/%s: each kept as .new for the next '
+                                    'boot (listed: %s)' % (len(want) // 2, step['folder'], ', '.join(sorted(want))))
+                    else:
+                        said.append('ok mods-put %d files into /mods/%s (listed)' % (len(want), step['folder']))
                     if tgt == 'hardware':           # on the unit again: an earlier removal proves nothing now
                         s.mods_gone.get(unit, {}).pop('/mods/' + step['folder'], None)
                 elif step['op'] == 'mods-active' and step['what'] == 'restore':
@@ -4255,6 +7229,26 @@ class Daemon:
                     if not ok:
                         return 1, 'fail mods-active restore: %s\n' % l
                     said.append('ok mods-active restore: ' + l)
+                    if ownerclear.pending(self.owner_state(s, unit, tgt)):
+                        said.append('the owner store stays cleared for the go (owner-mods put-back or release '
+                                    'puts it back)')
+                elif step['op'] == 'owner-mods':
+                    # go scope: the go's last owner-mods = clear-for-run plan of the unit ends here. The ~T
+                    # active goes back first (its saved copy is the cleared store's), so the put-back's
+                    # active order and read back see only the owner's lines; ownerclear.restore switches
+                    # any ~T entry still on off and verify leaves ~T names out; release deletes them
+                    if not ownerclear.pending(self.owner_state(s, unit, tgt)):
+                        return 1, ('fail owner-mods put-back: no owner store of this session is cleared on the %s '
+                                   '(no clear-for-run record pending)\n' % unit)
+                    ok, l = self.mods_restore(s, unit, tgt, log)
+                    if not ok:
+                        return 1, 'fail owner-mods put-back: the ~T /mods/active first: %s\n' % l
+                    said.append('ok ~T /mods/active first: ' + l)
+                    ok, more = self.owner_restore(s, unit, tgt, log)
+                    if not ok:
+                        return 1, '\n'.join(said + ['fail owner-mods put-back: ' + more[0]] + more[1:]) + '\n'
+                    said.append('ok owner-mods put-back: ' + more[0])
+                    said += more[1:]
                 elif step['op'] == 'mods-active':
                     if (unit, tgt) not in s.mods_saved:     # E2b: saved first, written back before release
                         rc, out = self.modsgate(s, unit, tgt, log, 'ls')
@@ -4312,16 +7306,191 @@ class Daemon:
                         s.mods_gone.setdefault(unit, {})['/mods/' + step['folder']] = (
                             next(s.steps), time.strftime('%H:%M:%S'),
                             ', '.join(n + ('/' if d else '') for n, d in rows) or 'empty')
-                else:                                       # expect-mods
-                    got = os.path.join(folder, 'mods-status-%s.txt' % time.strftime('%H%M%S'))
-                    rc, _ = self.modsgate(s, unit, tgt, log, 'get', '.status', '--out', got, timeout=120)
-                    if rc or not os.path.isfile(got):
-                        return 1, 'fail expect-mods: /mods/.status not read (exit %d)\n' % rc
-                    with open(got, encoding='utf-8', errors='replace') as fh:
-                        ok, lines = modsteps.expect(fh.read(), step['n'], step['ids'])
+                elif step['op'] == 'mods-clear-refused':
+                    # a USB delete (Data RPC Clear through modsgate rm, which the write policy allows only
+                    # for a ~T file this claim put) of a file in use: refused, the file listed at the same
+                    # size after, and its `payload` line still in .status (drive-loader 0.12)
+                    rel = step['folder'] + '/' + step['file']
+                    path = '/mods/' + rel
+                    held = dict(folder=step['folder'], files=[step['file']])
+
+                    def size_of():
+                        rc, out = self.modsgate(s, unit, tgt, log, 'ls', step['folder'])
+                        if rc:
+                            return rc, None
+                        for line in out.splitlines():
+                            w = line.rstrip().rsplit(' ', 1)
+                            if len(w) == 2 and w[1].isdigit() and w[0] == step['file']:
+                                return 0, int(w[1])
+                        return 0, None
+                    rc, before = size_of()
+                    if rc or before is None:
+                        return 1, 'fail mods-clear-refused: %s not listed before (%s): nothing sent\n' % (
+                            path, 'ls exit %d' % rc if rc else 'not in /mods/%s' % step['folder'])
+                    if path not in self.mods_in_use(s, unit, tgt, log, folder, held):
+                        return 1, ('fail mods-clear-refused: %s has no payload line in /mods/.status, so it is not '
+                                   'in use and a Clear would delete it: nothing sent\n' % path)
+                    rc, out = self.modsgate(s, unit, tgt, log, 'rm', rel)
+                    why = ' / '.join(l.strip() for l in out.splitlines()
+                                     if l.strip().startswith(('REFUSED', 'refused')))
+                    if rc == 3:
+                        return 1, 'fail mods-clear-refused: the write policy refused the Clear of %s (%s)\n' % (
+                            path, why)
+                    if rc != 2 or 'in use' not in out:
+                        return 1, ('fail mods-clear-refused: the Clear of %s was not refused as in use (modsgate rm '
+                                   'exit %d%s)\n' % (path, rc, ': ' + why if why else ''))
+                    rc, after = size_of()
+                    if rc or after != before:
+                        return 1, 'fail mods-clear-refused: %s after the refused Clear: %s, before %d bytes\n' % (
+                            path, 'ls exit %d' % rc if rc else 'not listed' if after is None else '%d bytes' % after,
+                            before)
+                    if path not in self.mods_in_use(s, unit, tgt, log, folder, held):
+                        return 1, ('fail mods-clear-refused: %s lost its payload line in /mods/.status after the '
+                                   'Clear\n' % path)
+                    said.append('ok mods-clear-refused %s: the Clear was refused (%s); still listed at %d bytes, '
+                                'its payload line still in /mods/.status' % (path, why, after))
+                elif step['op'] == 'mods-backup' and proto >= modsteps.READ_PROTOCOL:
+                    # no route: READ of the loader's own names and of every listed entry (a read only).
+                    # Partial: pointer folders, .new files and names over 31 bytes are not reachable.
+                    dest = os.path.join(folder, 'mods-backup-%s' % time.strftime('%H%M%S'))
+                    ents, why = self.telos_entries(s, unit, tgt, log)
+                    if ents is None:
+                        return 1, 'fail mods-backup: %s\n' % why
+                    os.makedirs(dest, exist_ok=True)
+                    index, total, n = [], 0, 0
+                    head = ('# PARTIAL (TELOS protocol %d, no /mods route): the loader\'s own files and the listed '
+                            'library entries only; pointer folders, .new files and names over 31 bytes are not '
+                            'reachable\nname\tlisted\tread\tsha256\n' % proto)
+                    for name in list(modsteps.READ_NAMES) + sorted(ents):
+                        out_path = os.path.join(dest, name)
+                        st, res = self.telos_read(s, unit, tgt, log, name, out_path, timeout=900)
+                        listed = int(ents[name][3]) if name in ents else None
+                        got = os.path.getsize(out_path) if st == 'OK' and os.path.isfile(out_path) else -1
+                        index.append('%s\t%s\t%s\t%s' % (name, '-' if listed is None else listed,
+                                                         got if got >= 0 else st, sha256(out_path) if got >= 0 else '-'))
+                        bad = st is None or (st != 'OK' and (name in ents or name in ('.build', '.status'))) or \
+                            (listed is not None and got != listed)
+                        if bad:
+                            with open(os.path.join(dest, 'INDEX.tsv'), 'w', encoding='utf-8') as fh:
+                                fh.write(head + '\n'.join(index) + '\n')
+                            return 1, 'fail mods-backup: %s READ %s, %d bytes of %s\n' % (
+                                name, res, got, '-' if listed is None else listed)
+                        if got >= 0:
+                            total, n = total + got, n + 1
+                    with open(os.path.join(dest, 'INDEX.tsv'), 'w', encoding='utf-8') as fh:
+                        fh.write(head + '\n'.join(index) + '\n')
+                    said.append('ok mods-backup (PARTIAL, TELOS protocol %d): %d files, %d bytes by READ into %s '
+                                '(INDEX.tsv; %d listed entries; no pointer folders or .new files)'
+                                % (proto, n, total, dest, len(ents)))
+                elif step['op'] == 'mods-backup':
+                    # every file below /mods, read through the route into mods-backup-HHMMSS (a read only)
+                    dest = os.path.join(folder, 'mods-backup-%s' % time.strftime('%H%M%S'))
+                    todo, files, total = [''], [], 0
+                    while todo:
+                        rel = todo.pop(0)
+                        rc, out = self.modsgate(s, unit, tgt, log, *(['ls', rel] if rel else ['ls']))
+                        if rc:
+                            return 1, 'fail mods-backup: modsgate ls /mods/%s exit %d\n' % (rel, rc)
+                        rows = []
+                        for line in out.splitlines():
+                            w = line.rstrip().rsplit(' ', 1)
+                            if len(w) == 2 and w[1].isdigit() and w[0]:
+                                rows.append(w)
+                        if len(rows) >= MODS_LIST_TRUST:
+                            return 1, 'fail mods-backup: /mods/%s lists %d rows, maybe cut\n' % (rel, len(rows))
+                        for n, size in rows:
+                            if n.endswith('/'):
+                                if rel.count('/') < 3:
+                                    todo.append((rel + '/' if rel else '') + n[:-1])
+                            else:
+                                files.append(((rel + '/' if rel else '') + n, int(size)))
+                    os.makedirs(dest, exist_ok=True)
+                    index = []
+                    for rel, size in files:
+                        out_path = os.path.join(dest, *rel.split('/'))
+                        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                        rc, _ = self.modsgate(s, unit, tgt, log, 'get', rel, '--out', out_path, timeout=900)
+                        got = os.path.getsize(out_path) if os.path.isfile(out_path) else -1
+                        index.append('%s\t%d\t%d\t%s' % (rel, size, got, sha256(out_path) if got >= 0 else '-'))
+                        if rc or (got != size and not rel.startswith('.')):
+                            with open(os.path.join(dest, 'INDEX.tsv'), 'w', encoding='utf-8') as fh:
+                                fh.write('\n'.join(index) + '\n')
+                            return 1, 'fail mods-backup: /mods/%s read exit %d, %d bytes of %d\n' % (rel, rc, got, size)
+                        total += max(got, 0)
+                    with open(os.path.join(dest, 'INDEX.tsv'), 'w', encoding='utf-8') as fh:
+                        fh.write('path\tlisted\tread\tsha256\n' + '\n'.join(index) + '\n')
+                    said.append('ok mods-backup: %d files, %d bytes from /mods into %s (INDEX.tsv)'
+                                % (len(files), total, dest))
+                elif step['op'] == 'telos':
+                    rc, out = self.telos_step(s, unit, tgt, log, folder, step)
+                    if rc:
+                        return 1, out
+                    said += out
+                elif step['op'] == 'mods-plant-armed':
+                    # modsgate plant-armed asks the write policy (.armed: its own path rule, no manifest
+                    # entry) and uploads it; only a DL_TEST_ARMED route takes it. Then /mods listed.
+                    rc, out = self.modsgate(s, unit, tgt, log, 'plant-armed', timeout=120)
+                    why = ' / '.join(l.strip() for l in out.splitlines()
+                                     if l.strip().startswith(('REFUSED', 'refused')))
+                    if rc == 3:
+                        return 1, 'fail mods-plant-armed: the write policy refused /mods/.armed (%s): nothing sent\n' % why
+                    if rc == 2:
+                        return 1, ('fail mods-plant-armed: the unit refused /mods/.armed (%s): the loader is not a '
+                                   'DL_TEST_ARMED build (only such a build\'s route takes .armed; every other one '
+                                   'refuses dot names)\n' % (why or 'modsgate exit 2'))
+                    if rc:
+                        return 1, 'fail mods-plant-armed: modsgate plant-armed exit %d%s\n' % (rc, ': ' + why if why else '')
+                    rc, out = self.modsgate(s, unit, tgt, log, 'ls')
+                    rows = mods_rows(out) if not rc else None
+                    if rows is None or len(rows) >= MODS_LIST_TRUST or ('.armed', False) not in rows:
+                        return 1, 'fail mods-plant-armed: /mods/.armed not shown planted (%s)\n' % (
+                            'ls exit %d' % rc if rows is None else 'the listing may be cut (%d rows)' % len(rows)
+                            if len(rows) >= MODS_LIST_TRUST else 'uploaded, but /mods does not list it')
+                    s.mods_dots.add((unit, tgt))
+                    said.append('ok mods-plant-armed: /mods/.armed planted and listed (the next boot with mods skips '
+                                'them once and deletes it)')
+                elif step['op'] == 'expect-mods-file' and proto >= modsteps.READ_PROTOCOL:
+                    need = [p for p in step['paths'] if not p[1] and not p[3] and p[2] not in modsteps.READ_NAMES]
+                    listed, why = (self.telos_entries(s, unit, tgt, log) if need else ({}, None))
+
+                    def read(name):
+                        st, _res = self.telos_read(s, unit, tgt, log, name, os.path.join(
+                            folder, 'expect-mods-file-%s-%s.bin' % (re.sub(r'[^\w-]+', '_', name).strip('_'),
+                                                                    time.strftime('%H%M%S'))))
+                        return st
+                    ok, lines = modsteps.expect_entries(step['paths'], None if listed is None else sorted(listed), read)
                     if not ok:
-                        return 1, '\n'.join(lines + ['fail expect-mods (%s)' % got]) + '\n'
+                        return 1, '\n'.join(lines + ['fail expect-mods-file (TELOS protocol %d%s)'
+                                                     % (proto, ': ' + why if why else '')]) + '\n'
                     said += lines
+                elif step['op'] == 'expect-mods-file':
+                    def ls(rel):
+                        rc, out = self.modsgate(s, unit, tgt, log, *(['ls', rel] if rel else ['ls']), timeout=120)
+                        return mods_rows(out) if not rc else None
+                    ok, lines, dot = modsteps.expect_files(step['paths'], ls, (unit, tgt) in s.mods_dots)
+                    if not ok:
+                        return 1, '\n'.join(lines + ['fail expect-mods-file']) + '\n'
+                    if dot:
+                        s.mods_dots.add((unit, tgt))
+                    said += lines
+                elif step['op'] in ('expect-mods', 'expect-status'):
+                    got = os.path.join(folder, 'mods-status-%s.txt' % time.strftime('%H%M%S'))
+                    rc = self.mods_get(s, unit, tgt, log, '.status', got, proto)
+                    if rc or not os.path.isfile(got):
+                        return 1, 'fail %s: /mods/.status not read (%s)\n' % (
+                            step['op'], 'TELOS READ, protocol %d' % proto if proto >= modsteps.READ_PROTOCOL
+                            else 'exit %d' % rc)
+                    with open(got, encoding='latin-1') as fh:     # the route's names are latin-1
+                        text = fh.read()
+                    if step['op'] == 'expect-status':
+                        ok, lines = modsteps.expect_status(text, step['texts'])
+                    else:
+                        ok, lines = modsteps.expect(text, step['n'], step['ids'], step.get('others_refused'))
+                    if not ok:
+                        return 1, '\n'.join(lines + ['fail %s (%s)' % (step['op'], got)]) + '\n'
+                    said += lines
+                else:
+                    return 1, 'fail %s: elkbench has no runner for this mods step\n' % step['op']
                 return 0, '\n'.join(said) + '\n'
             finally:
                 with open(os.path.join(folder, 'mods-steps.log'), 'a', encoding='utf-8') as fh:
@@ -4343,6 +7512,14 @@ class Daemon:
         build.__name__ = 'build start %s' % st
         return build
 
+    def wait_by_hand(self, job, flag):
+        """A stage's wait for something done by hand: until listen_done, or cancel, removes the listen
+        file. -> whether it was cancelled."""
+        write_json(job.listen_file, dict(flag, since=time.time(), stage=True))
+        while os.path.exists(job.listen_file):
+            time.sleep(0.5)
+        return bool(job.cancelled)
+
     def power_cycle_stage(self, s, unit, job, tgt, n, of):
         """A stage for the plan's power cycle n (of `of`)."""
         if tgt == 'emulator':
@@ -4351,22 +7528,91 @@ class Daemon:
         else:
             def cycle(rc, out):
                 what = POWER_CYCLE_HAND % (unit, ' (%d of %d)' % (n, of) if of > 1 else '')
-                write_json(job.listen_file, {'what': what, 'since': time.time(), 'power_cycle': True})
-                while os.path.exists(job.listen_file):
-                    time.sleep(0.5)
+                if self.wait_by_hand(job, {'what': what, 'power_cycle': True}):
+                    return 1, 'cancelled at the power cycle by hand\n'
                 return 0, 'ok power-cycle by hand: %s said it is done\n' % PERSON
         cycle.__name__ = 'power cycle %d%s' % (n, ' (emulator: power-off save, cold boot)' if tgt == 'emulator'
                                                else ' (by hand, waits for the person)')
         return cycle
 
+    def replug_stage(self, s, unit, job, tgt, n, of):
+        """A stage for the plan's USB replug n (of `of`). The part before it has ended, and with
+        it its runner process, so the unit's MIDI port is closed. On the unit, the run waits until
+        the person has replugged the USB cable by hand and said so (listen_done), then for the
+        unit's port to answer a ping (a fresh runner process each try, under the claim, up to
+        REPLUG_WAIT s); the next part opens its own connection. In the emulator there is no
+        replug: the same emulator, not restarted, must still answer, and the next part
+        reconnects to it."""
+        if tgt == 'emulator':
+            def plug(rc, out):
+                addr = self.emu_port(s, unit)
+                if not self.wait_for_os(addr, 10):
+                    return 1, 'fail: replug-usb: the emulator did not answer at %s\n' % addr
+                return 0, ('ok replug-usb: not tested in the emulator (no USB detach): reconnecting to the same '
+                           'emulator at %s, not restarted\n' % addr)
+        else:
+            def plug(rc, out):
+                what = REPLUG_HAND % (unit, ' (%d of %d)' % (n, of) if of > 1 else '')
+                if self.wait_by_hand(job, {'what': what, 'replug_usb': True}):
+                    return 1, 'cancelled at the USB replug by hand\n'
+                ok, said = self.ping_after_replug(s, unit)
+                if not ok:
+                    return 1, ('fail: replug-usb: %s said it is done, but the %s did not answer a ping within '
+                               '%d s (%s)\n' % (PERSON, unit, REPLUG_WAIT, said))
+                return 0, 'ok replug-usb by hand: %s said it is done; the %s answered a ping again (%s)\n' % (
+                    PERSON, unit, said)
+        plug.__name__ = 'USB replug %d%s' % (n, ' (emulator: not tested, same emulator)' if tgt == 'emulator'
+                                             else ' (by hand, waits for the person)')
+        return plug
+
+    def ping_after_replug(self, s, unit, wait=None):
+        """After a USB replug by hand: ping the unit on its port, each try a new runner process
+        under the claim (a port that has not come back yet fails to open), until it answers or
+        `wait` (REPLUG_WAIT) s have passed. -> (answered, what the last try said)."""
+        end, k, last = time.time() + (REPLUG_WAIT if wait is None else wait), 0, 'no try'
+        cmd = [sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, RUNNER, '--port', UNITS[unit]['port'],
+               '--quiet', 'do', 'ping']
+        t0 = time.time()
+        while True:
+            k += 1
+            try:
+                r = subprocess.run(cmd, cwd=ANALOGHEALTH, env=dict(s.env()), capture_output=True, text=True,
+                                   encoding='utf-8', errors='replace', timeout=60, **NOWIN)
+                said = ((r.stdout or '') + (r.stderr or '')).strip().splitlines()
+                last = (said[-1] if said else 'exit %d' % r.returncode)[:200]
+                if r.returncode == 0:
+                    return True, 'after %.0f s, try %d' % (time.time() - t0, k)
+            except subprocess.TimeoutExpired:
+                last = 'the ping did not end within 60 s'
+            if time.time() >= end:
+                return False, '%d tries, last: %s' % (k, last)
+            time.sleep(2)
+
     def t_run_plan(self, s, a):
         tgt = self.target(a.get('target'))
+        if a.get('second_try') and tgt != 'hardware':
+            raise Refused('second_try is for a unit run under a go: an emulator run is free to repeat')
         info = self.plan_info(a.get('plan', ''))
         unit = info['unit']
         job = Job(s, 'plan', unit, tgt, 'plan ' + info['name'])
+        job.plan_info = info
+        if a.get('fail_on_purpose'):
+            job.fail_section = a['fail_on_purpose'].strip().strip('[]')
+            job.fail_at = self.fail_on_purpose(info, job.fail_section, a)
         cycles = info['power_cycles']
-        staged = bool(cycles or info['mods_steps'])       # run in parts, elkbench's own steps between
+        # in parts, elkbench's own steps between (runtime-start / runtime-wait too: the runner knows none of them)
+        staged = bool(cycles or info['replugs'] or info['usb_audio'] or info['mods_steps'] or info.get('runtime')
+                      or info.get('owner_clear'))
         st, want = (a.get('start') or '').strip().lower() or None, None
+        snap = None                         # the setup snapshot an emulator run resumes or saves
+        # A plan with start = START and power-cycle, replug, usb-audio or mods steps: batches do not
+        # run those steps, so its own pass comes from here. With build, a fresh emulator builds its
+        # start first (as a gate batch would), then the plan runs in its parts, and the pass is
+        # recorded as from that built-in start. The gate batch runs only its start runs.
+        own = info.get('home') if staged and tgt == 'emulator' and not st and not info['emulator'] else None
+        if own and not a.get('build'):
+            raise Refused('%s has start = %s: its own run builds that start on a fresh emulator first: give build'
+                          % (info['name'], own))
         if st:
             # A start run outside a gate batch (proposal A): batches do not run power-cycle or mods
             # steps, so a plan with them gets its start runs here. With build, a fresh emulator
@@ -4392,16 +7638,37 @@ class Daemon:
                 if any(h['taints'] for h in e.get('history') or []):
                     raise Refused('the emulator built from start %s has since run steps outside any gated plan: '
                                   'give build to start again' % st)
+        if a.get('handover'):
+            why = handover_refusal(tgt) or (None if can_pause(unit) else
+                                            'the %s runner cannot pause: its plans stop at their first failure' % unit)
+            if not why and (st or a.get('record_refs')):
+                why = 'handover is for a plain run: a start run is judged by where it stops, and references are ' \
+                      'recorded, not compared'
+            if why:
+                raise Refused(why)
+            job.handover_on = tgt == 'emulator'
         if tgt == 'hardware':
             if info['emulator']:
                 raise Refused('this is an emulator plan; give the hardware plan')
+            if info.get('runtime'):
+                raise Refused('this plan has runtime-start steps: a scripted runtime runs in the emulator only')
             if a.get('record_refs'):
                 raise Refused('references are recorded in the emulator only')
-            self.check_hardware(s, [unit])
+            why = sections_refusal(info)
+            if why:
+                raise Refused(why)
+            self.check_hardware(s, [unit], restore=bool(info['flash']) and self.rests(unit, info['flash_sha']), run=True)
             ep = self.plan_pass(info)
             if not ep:
                 raise Refused('no passing emulator run of these steps, refs and OS file: run_plan '
                               'target emulator first')
+            if info['flash']:
+                self.check_owner_not_cleared(unit, 'plan %s (it flashes)' % info['name'])
+                self.check_telos_before_stock(s, unit, info['flash_sha'], 'plan %s (it flashes)' % info['name'],
+                                              a.get('accept_stock_cleared'))
+            if info.get('owner_clear'):     # go scope: the clear stage checks the store against the pass
+                info['owner_role'] = ep.get('owner_start') or 'cleared'
+                info['go'] = a.get('approval')
             left = s.os_left.get(unit)
             if info['os_sha'] and left and (len(left) < 3 or left[2] != info['os_sha']):
                 raise Refused('this plan runs on %s (os =), and this session left %s on %s: stop and check '
@@ -4409,12 +7676,32 @@ class Daemon:
             self.check_connected(unit, tgt)
             din = self.din_args(s, unit, tgt, [l for _, ls in info['steps'] for l in ls])
             item = ('plan', info['key'])
-            self.use_approval(s, a.get('approval'), item, 'plan ' + info['name'])
+            allowed = self.go_hands_over(a.get('approval'), item)
+            if a.get('handover') and not allowed:
+                raise Refused('this go has no handover line: ask for it with approve_plan handover true, or run '
+                              'without handover')
+            job.handover_on = allowed and a.get('handover') is not False and not handover_refusal(tgt)
+            job.nonce, job.began = (elklock.holder(unit) or {}).get('nonce'), self.unit_left(s, unit)
+            again = self.second_plan(s, a.get('approval'), item, info, ep) if a.get('second_try') else None
+            if again and not info['flash']:       # a flash that sent nothing was the plan's first step
+                ok, cleared = self.empty_test_slots(s, unit, 'second-try')
+                s.done.setdefault(unit, []).append('test slots %s before a second try' % (
+                    'emptied' if ok else 'NOT ALL EMPTIED'))
+                if not ok:
+                    raise Refused('no second try yet: the test slots are not empty: ' + '; '.join(cleared))
+            if again:
+                self.take_second(again, job, a.get('approval'))
+            else:
+                job.go_item = self.use_approval(s, a.get('approval'), item, 'plan ' + info['name'])
+                job.token = a.get('approval')
             try:
                 port = self.hold_din(din, self.busy_port(unit, tgt, 'plan %s' % info['name']),
                                      then=lambda: self.din_settle(s, unit))
             except Refused:
-                self.give_back(a.get('approval'), item)
+                if again:
+                    self.give_back_second(again)
+                else:
+                    self.give_back(a.get('approval'), item)
                 raise
             if info['flash']:                   # its flash log is testplan's: the quiet time goes here
                 self.log_line({'session': s.sid, 'job': job.id,
@@ -4425,6 +7712,10 @@ class Daemon:
             cmd = self.plan_stages(s, info, job, tgt, info['steps']) if staged else [
                 sys.executable, ELKLOCK, 'run'] + self.lock_devs(unit, din) + [
                 '--', sys.executable, RUNNER] + port_args(unit) + din + ['--quiet', 'run', plan]
+            if info['flash']:
+                self.restore_before_flash(s, unit, info['flash'])
+                if not staged and SECOND_TRY_ON_UNITS and (again or job.go_item or {}).get('second_try'):
+                    cmd = [self.plan_flash_stage(s, info, job, cmd)]
             started = []
         else:
             if cycles and UNITS[unit].get('emulator') == 'digiemu':
@@ -4444,15 +7735,20 @@ class Daemon:
                 if e and not timing_same(timing, e.get('timing')):
                     raise Refused('this run asks for %s, and the session\'s emulator runs with %s: give build'
                                   % (timing_label(timing), timing_label(e.get('timing'))))
-            snap = None if st else self.setup_snapshot(s, info, dict(a, _timing=timing and timing['mode'] != 'off'))
+            snap = None if st or own else self.setup_snapshot(s, info, dict(a, _timing=timing and timing['mode'] != 'off'))
             if a.get('build'):              # a fresh emulator: no /mods/active saved on it yet
                 s.mods_saved.pop((unit, 'emulator'), None)
+                try:                        # nor an owner store cleared on it
+                    os.remove(self.owner_state(s, unit, 'emulator'))
+                except OSError:
+                    pass
             addr, started = self.emu_ready(s, unit, a.get('build'), snap and snap['live'], bool(cycles),
+                                           bool(info['usb_audio']),
                                            {'call': {k: a[k] for k in TIMING_OPTS if a.get(k) is not None},
                                             'plan': info['settings']})
             timing = (self.emulators.get((s.sid, unit)) or {}).get('timing') if a.get('build') else timing
             if a.get('build'):
-                (self.emulators.get((s.sid, unit)) or {})['from_start'] = st
+                (self.emulators.get((s.sid, unit)) or {})['from_start'] = st or own
             if snap and snap.get('digi'):           # digiemu says at its start whether it had it stored
                 snap['have'] = bool((self.emulators.get((s.sid, unit)) or {}).get('resumed'))
             booted = (self.emulators.get((s.sid, unit)) or {}).get('sha')
@@ -4478,32 +7774,70 @@ class Daemon:
             if guards_projects(unit):
                 cmd = self.guard_projects(info, (lambda: self.emu_port(s, unit)) if staged else addr, cmd, os.path.join(
                     s.folder(unit), 'projects-%s' % time.strftime('%H%M%S')))
-            if st and a.get('build') and unit_starts(unit).get(st):
+            if (st or own) and a.get('build') and unit_starts(unit).get(st or own):
                 # the start first, on this fresh emulator (outside the project guard: building a
                 # start writes projects, as a gate batch's start does before its run)
-                cmd = [self.start_stage(s, unit, st, job)] + (
+                cmd = [self.start_stage(s, unit, st or own, job)] + (
                     list(cmd) if cmd and (isinstance(cmd[0], (list, tuple)) or callable(cmd[0])) else [cmd])
-            if st:
-                began = 'built-in start %s' % st if unit_starts(unit).get(st) else 'a fresh emulator'
+            if st or own:
+                began = 'built-in start %s' % (st or own) if unit_starts(unit).get(st or own) else 'a fresh emulator'
             if timing and timing['gate']:
                 stages = list(cmd) if cmd and (isinstance(cmd[0], (list, tuple)) or callable(cmd[0])) else [cmd]
                 cmd = stages + [self.cpu_gate_stage(s, unit, info, timing, job)]
         record = not info['emulator'] or info['settings'].get('record-refs', 'no') != 'yes'
-        record = record and not a.get('record_refs')
+        record = record and not a.get('record_refs') and not job.fail_at
         tainted = [h['what'] for h in before if h['taints']] if tgt == 'emulator' else []
+        # a failure is typed from the job log and, for a plan's flash, the flasher log in its run folder
+        job.failure_ctx = {'kind': None, 'flash_log': None,
+                           'expected_os': (info['settings'].get('flash-os') or flash_expected_os(info['flash']))
+                           if info['flash'] else None}
+        booted = None if tgt == 'hardware' else booted
         fresh_card = tgt == 'emulator' and bool((self.emulators.get((s.sid, unit)) or {}).get('card_clean'))
 
         def done(job, rc, out):
             lines = [l.strip() for l in out.splitlines() if l.strip()]
             # one verdict line per part a plan with power-cycle runs in, else one
-            ms = [re.search(r' - (.+)$', l) for l in lines if re.search(r': (PASS|FAIL) \(', l)]
+            ms = [re.search(r' - (.+)$', l) for l in lines if handover.VERDICT.search(l)]
             run_dirs = [m.group(1).strip() for m in ms if m]
-            run_dir = run_dirs[-1] if run_dirs else None
+            run_dir = job.run_dir = run_dirs[-1] if run_dirs else None
             summs = [read_json(os.path.join(d, 'summary.json'), {}) for d in run_dirs]
             summ = summs[-1] if summs else {}
-            parts = sum(1 for p in stage_parts(info['steps']) if p) if staged else 1
+            # the (last) part that ran the plan's flash: its run folder holds the flasher's log
+            fpart = next((i for i, x in reversed(list(enumerate(summs)))
+                          if any(st.get('step') == 'flash' for st in x.get('steps') or [])), None)
+            if fpart is not None:
+                job.failure_ctx['flash_log'] = lambda: read_from(os.path.join(run_dirs[fpart], 'elkflash.log'))
+            # a snapshot run's parts are those of the steps after the setup (setup_then_save adds
+            # no verdict line on a pass): counted on the whole plan, a rest that starts with a
+            # stage step has one part fewer and its pass would read as a fail
+            ran = info['steps'][info['setup']:] if snap else info['steps']
+            parts = sum(1 for p in stage_parts(plansections.before_cleanup(ran)) if p) + sum(
+                1 for sec in plansections.of(ran, 'always') for p in stage_parts([sec]) if p) if staged else 1
             ok = rc == 0 and len(summs) >= parts and all(x.get('pass') for x in summs)
-            job.state = 'pass' if ok else 'fail'
+            handed = handover.has(summs)           # such a run vouches for nothing, whatever its end
+            recovered = not ok and handover.recovered(rc, summs, parts)
+            # a plan's flash that failed: what is on it now. The plan stays failed: its steps did not run.
+            # Before the state is set: `status` waits for the end, and until then no claim may go
+            after = job.flash_after       # a stage of the run has looked already
+            if after:
+                job.failure_ctx['after_flash'] = after
+            elif fpart is not None and info['flash'] and not job.cancelled and \
+                    plan_flash_booked(summs[fpart], run_dirs[fpart]) in ('failed', 'stalled'):
+                after = self.after_flash(
+                    s, unit, tgt, unit_where(unit) if tgt == 'hardware' else where_args(addr), info['flash'],
+                    os.path.join(run_dirs[fpart], 'elkflash.log'), 0, job,
+                    cycled=bool((summs[fpart].get('stall') or {}).get('cycled')))
+                job.failure_ctx['after_flash'] = after
+            job.state = 'cancelled' if job.cancelled else 'pass' if ok else 'recovered' if recovered else 'fail'
+            if handed:
+                rec = next((x['failure'] for x in reversed(summs) if x.get('failure')), None)
+                job.failure_ctx['record'] = rec
+                if rec and recovered:
+                    job.failure, job.failure_line = rec, failure_line(rec)
+            elif plansections.used(info['steps']):    # the runner typed the first one before any cleanup
+                job.failure_ctx['record'] = next((x['failure'] for x in summs if x.get('failure')), None)
+            halfway = list(job.cleanup)       # between its parts: no summary has it
+            job.cleanup += [c for x in summs for c in x.get('cleanup') or [] if c.get('result') == 'failed']
             kept = [l for l in lines if not l.startswith(('claimed', 'already yours', 'last handoff',
                                                           'released', 'not yours', '  os:', 'os:'))]
             # Verdict line, then only what did not pass: a cap on all lines once cut off the
@@ -4511,14 +7845,18 @@ class Daemon:
             # screen-diff picture (+ lit only now, - lit only in the reference) stays, up to
             # 12 rows, as reading it costs less than opening the diff PNG.
             for d in run_dirs:                                    # the evidence line names them
-                kept = [l[:-len(' - ' + d)] if l.endswith(' - ' + d) and re.search(r': (PASS|FAIL) \(', l)
+                kept = [l[:-len(' - ' + d)] if l.endswith(' - ' + d) and handover.VERDICT.search(l)
                         else l for l in kept]
             oks = sum(l.startswith('ok ') for l in kept[1:])
             art = lambda l: re.fullmatch(r'[-+#.]+( \(saved .*)?', l)
             rest = [l for l in kept[1:] if not l.startswith('ok ') and not art(l)]
             pic = [l for l in kept[1:] if art(l)]
             pic = pic[:12] + (['(%d more rows)' % (len(pic) - 12)] if len(pic) > 12 else [])
-            job.lines = kept[:1] + (['%d step(s) ok' % oks] if oks else []) + rest[:12] + pic
+            tale = [l for l in rest if l.startswith(('handover ', 'repeated by elkbench, ', 'not handed over: ',
+                                                          'cleanup [', 'independent ['))]
+            rest = [l for l in rest if l not in tale]
+            job.lines = kept[:1] + (['%d step(s) ok' % oks] if oks else []) + rest[:12] + pic + tale
+            job.lines += screen_wait_lines(summs)
             job.lines.append('evidence: %s' % (', '.join(run_dirs) or job.log))
             for d in run_dirs:
                 job.lines.append('log: %s' % os.path.join(d, 'log.txt'))
@@ -4528,6 +7866,9 @@ class Daemon:
             if cycles:
                 job.lines += [('power cycled here (power-off save, cold boot on its card): ' if tgt == 'emulator'
                                else 'power cycled by hand: ') + c for c in cycles]
+            if tgt == 'hardware':                     # the emulator's are among the hand steps below
+                job.lines += ['USB replugged by hand (then pinged): ' + r for r in info['replugs']]
+                job.lines += ['USB audio played by hand: ' + r for r in info['usb_audio']]
             if tgt == 'emulator':
                 e_t = (self.emulators.get((s.sid, unit)) or {}).get('timing')
                 if e_t:
@@ -4538,12 +7879,44 @@ class Daemon:
                         if l and l not in job.lines:
                             job.lines.append(l)
                     ok = ok and gate['verdict'] in ('pass', 'risk')
-                    job.state = 'pass' if ok else 'fail'
+                    recovered = recovered and gate['verdict'] in ('pass', 'risk')
+                    job.state = 'pass' if ok else 'recovered' if recovered else 'fail'
                 job.lines += ['not tested here (skipped in the emulator): ' + h for h in hand_steps(info['steps'])]
                 job.lines += ['short here (%g s in the emulator, in full on the unit): %s' % (AUDIO_WAIT_EMULATOR, w)
                               for w in info['audio_waits']]
-            verdict = '%s %s (%s)' % (info['name'], 'PASS' if ok else 'FAIL', run_dir or job.log)
-            if tgt == 'emulator' and any(x.get('flash_sha256') for x in summs):
+            word = 'CANCELLED' if job.cancelled else 'PASS' if ok else handover.RECOVERED if recovered else 'FAIL'
+            if job.second_of and not job.cancelled:
+                word = secondtry.PASSED if ok else secondtry.FAILED if word == 'FAIL' else word + ' ON THE SECOND TRY'
+            verdict = '%s %s (%s)' % (info['name'], word, run_dir or job.log)
+            if job.second_of:
+                verdict += ', ' + secondtry.first_line(job.second_of)
+            if job.went_on:
+                verdict += ', its flash settled late'
+                job.lines.insert(1, job.went_on)
+            sections = plansections.story(summs + [{'cleanup': halfway}])
+            if sections:
+                verdict += '; ' + sections
+            if handed:
+                verdict += ': ' + handover.story(summs)
+                job.handovers = {'verdict': word, 'story': handover.story(summs),
+                                 'handovers': [h for x in summs for h in x.get('handovers') or []],
+                                 'repeated_reads': [r for x in summs for r in x.get('repeated_reads') or []]}
+                job.lines.append('verdict: %s; it counts as no pass: not for a gate, a start or a go' % word)
+                if any(h.get('steps') for h in job.handovers['handovers']):
+                    job.lines.append(handover.KEYS_NOTE)
+                left = s.os_left.get(unit) or ()
+                try:
+                    job.lines += self.repeat_offenders(
+                        job, info, handover.marks(summs), booted if tgt == 'emulator' else
+                        info['flash_sha'] or info['os_sha'] or (left[2] if len(left) > 2 else None))
+                except Exception as e:            # noqa: BLE001 - the run's own records below matter more
+                    job.lines.append('not compared with earlier recoveries: %s: %s' % (type(e).__name__, e))
+            if job.fail_at and not job.cancelled:
+                job.lines.append(self.note_cleanup(job, info, summs, halfway, booted))
+            if after:
+                job.lines.insert(1, after['line'])
+            runs_it = bool(after and (after.get('read') or {}).get('proven'))
+            if tgt == 'emulator' and (runs_it or any(x.get('flash_sha256') for x in summs)):
                 e = self.emulators.get((s.sid, unit)) or {}      # it runs the plan's flash now
                 if e.get('flashed'):
                     write_json(e['flashed'], {'image': os.path.basename(info['flash']), 'sha': info['flash_sha']})
@@ -4553,17 +7926,28 @@ class Daemon:
                     e['sha'] = info['flash_sha']
             if tgt == 'hardware':
                 s.done.setdefault(unit, []).append('plan ' + verdict)
-                if summ.get('flash_sha256'):
-                    s.os_left[unit] = (os.path.basename(info['flash']),
-                                       self.is_stock(unit, summ['flash_sha256']), summ['flash_sha256'])
-                    s.flashed_at[unit] = next(s.steps)
+                how = plan_flash_booked(summs[fpart], run_dirs[fpart]) if info['flash'] and fpart is not None \
+                    else None
+                if how:                     # as the flash tool books it
+                    prev = (os.path.basename(info['os_file']), self.is_stock(unit, info['os_sha']), info['os_sha']) \
+                        if info['os_sha'] else self.os_before(s, unit)
+                    self.book_flash_os(s, unit, info['flash'], summs[fpart].get('flash_sha256') or info['flash_sha'],
+                                       how, after, prev)
+                elif job.cancelled and info['flash']:
+                    # cancelled at a step after the flash, which the runner had checked (a failed one ends
+                    # the plan there); ended with it, the runner wrote no summary
+                    self.book_flash_os(s, unit, info['flash'], info['flash_sha'], 'ok')
+                if info['flash'] and (run_dirs or rc >= 0 and 'Traceback' not in out):   # else its flash is not known
+                    self.sync_restore(s, unit)
             else:
                 self.note_emu(s, unit, ('emulator plan ' if info['emulator'] else 'plan ') + info['name'],
-                              info['emulator'] and info['writes'])
+                              info['emulator'] and info['writes'] or any(x.get('handovers') for x in summs))
             if tgt == 'hardware':
                 pass
             elif st:
                 ok_st, line = start_run_verdict(want[st], ok, summs)
+                if handed:
+                    ok_st, line = False, 'the run needed a handover'
                 e = self.emulators.get((s.sid, unit)) or {}
                 if ok_st and not any(h['taints'] for h in e.get('history') or []):
                     self.record_start(info['key'], booted, st, {
@@ -4575,12 +7959,15 @@ class Daemon:
                                      'the emulator ran steps outside any gated plan'))
                 # as a start run, it went as expected: the job passes when the start run is recorded
                 job.state = 'pass' if ok_st else 'fail'
-            elif ok and record and (self.emulators.get((s.sid, unit)) or {}).get('from_start'):
+            elif ok and record and own and began != 'built-in start %s' % own:
+                job.lines.append('not recorded as the emulator pass: built-in start %s is not set up on this PC'
+                                 % own)
+            elif ok and record and not own and (self.emulators.get((s.sid, unit)) or {}).get('from_start'):
                 fs = self.emulators[(s.sid, unit)]['from_start']
                 job.lines.append('not recorded as the emulator pass: this emulator was built from start %s; '
                                  'give start = %s to record this plan\'s run from it, or build for a plain pass'
                                  % (fs, fs))
-            elif ok and record and info.get('home'):
+            elif ok and record and info.get('home') and not own:
                 job.lines.append('not recorded as the emulator pass: the plan starts from built-in start %s '
                                  '(start = %s), which a gate batch builds; run it with batch gate true'
                                  % (info['home'], info['home']))
@@ -4593,8 +7980,14 @@ class Daemon:
                 self.record_pass(info['key'], dict({'plan': info['path'], 'run_dir': run_dir, 'unit': unit,
                                                     'start': began, 'os': booted,
                                                     'after': [h['what'] for h in before]},
-                                                   **({'run_dirs': run_dirs, 'power_cycles': len(cycles)}
-                                                      if cycles else {})))
+                                                   **({'owner_protocol': s.owner_seen.get((unit, 'emulator')),
+                                                       'owner_start': (s.owner_run.get((unit, 'emulator')) or {}).get('start'),
+                                                       'owner_cleared_by': (s.owner_run.get((unit, 'emulator')) or {}).get('cleared_by'),
+                                                       'owner_put_back': bool(info.get('owner_putback'))}
+                                                      if info.get('owner_clear') else {}),
+                                                   **({'run_dirs': run_dirs} if cycles or info['replugs'] else {}),
+                                                   **({'power_cycles': len(cycles)} if cycles else {}),
+                                                   **({'replugs': len(info['replugs'])} if info['replugs'] else {})))
                 if info['flash_sha'] and booted:
                     self.record_pass(flash_key(unit, info['flash_sha'], booted),
                                      {'image': info['flash'], 'unit': unit, 'run_dir': run_dir, 'over': booted})
@@ -4605,6 +7998,20 @@ class Daemon:
                         'via': 'run_plan'}, began == 'a fresh emulator' and not before and fresh_card, job.lines)
             elif ok:
                 job.lines.append('references recorded; run again without record_refs for the pass')
+
+        if info.get('owner_clear'):
+            plain = done
+
+            def done(job, rc, out):
+                # go scope (decided 2026-12-20): no put-back at a plan's end, in the emulator or on the unit,
+                # passed or failed; the go's owner-mods put-back step or release puts the store back
+                plain(job, rc, out)
+                rec = ownerclear.pending(self.owner_state(s, unit, tgt))
+                if rec:
+                    job.lines.append('the owner store stays cleared for the go (by %s, backup %s): %s' % (
+                        rec.get('plan') or '?', os.path.dirname(rec.get('manifest') or '?'),
+                        'release puts it back' if tgt == 'hardware' else
+                        'the chain\'s next owner-mods plan on this emulator finds it so'))
 
         return started + self.start(job, cmd, ANALOGHEALTH, done, port)
 
@@ -4628,7 +8035,7 @@ class Daemon:
             # the plan's own stats are shown, not judged: they may be taken under load (notes
             # playing) or, in a flash plan, on the OS before the flash
             plan_r = []
-            for d in re.findall(r': (?:PASS|FAIL) \(.* - (.+)$', out, re.M):
+            for d in re.findall(r': (?:PASS|PASS AFTER RECOVERY|FAIL) \(.* - (.+)$', out, re.M):
                 try:
                     with open(os.path.join(d.strip(), 'log.txt'), encoding='utf-8', errors='replace') as fh:
                         plan_r += stats_readings(fh.read(), timing['settle'])
@@ -4688,32 +8095,49 @@ class Daemon:
 
     def t_flash(self, s, a):
         tgt = self.target(a.get('target'))
+        if a.get('second_try') and tgt != 'hardware':
+            raise Refused('second_try is for a unit flash under a go: an emulator flash is free to repeat')
         u = self.unit(a.get('unit'))
         img = os.path.abspath(a.get('image', ''))
         if not os.path.isfile(img) or not img.lower().endswith('.syx'):
             raise Refused('no OS .syx file %s' % img)
         d = sha256(img)
-        over, ran_before, clean, stall = None, [], False, False
+        over, ran_before, clean, stall, prev = None, [], False, False, None
         folder = s.folder(a['unit'])
         stamp = time.strftime('%H%M%S')
         # --verbose: every request and reply goes to the log too (--quiet sends all output there)
         tail = ['--yes', '--no-confirm', '--wait', '--quiet', '--verbose', '--log', os.path.join(folder, 'elkflash.log'),
                 '--screenshot', os.path.join(folder, 'after-flash-%s.png' % stamp)]
         base = [sys.executable, '-m', 'elkflash', 'upgrade', img] + chunk_args(a['unit'])
+        again = went = began = None
         if tgt == 'hardware':
-            self.check_hardware(s, [a['unit']])
+            self.check_hardware(s, [a['unit']], restore=self.rests(a['unit'], d), run=True)
+            self.check_owner_not_cleared(a['unit'], 'flash %s' % os.path.basename(img))
+            self.check_telos_before_stock(s, a['unit'], d, 'flash %s' % os.path.basename(img),
+                                          a.get('accept_stock_cleared'))
+            prev = self.os_before(s, a['unit'], a.get('over'))
             if not self.flash_pass(a['unit'], d, self.os_on_unit(s, a['unit'], a.get('over'))):
                 raise Refused('this file has not flashed over the OS on the unit and booted in the %s emulator: '
                               'flash target emulator first, on an emulator booted on that OS' % a['unit'])
             self.check_connected(a['unit'], tgt)
             item = ('flash', a['unit'], d)
-            self.use_approval(s, a.get('approval'), item, 'flash %s' % os.path.basename(img))
+            began = self.unit_left(s, a['unit'])
+            if a.get('second_try'):
+                what = 'flash %s' % os.path.basename(img)
+                again = self.second_item(s, a.get('approval'), item, what, a['unit'])
+                if again['first'].get('flash') != 'nothing sent':
+                    raise Refused('no second try of %s: the first did not prove that nothing was sent (%s)' % (
+                        what, again['first'].get('flash') or 'no flash result'))
+            else:
+                went = self.use_approval(s, a.get('approval'), item, 'flash %s' % os.path.basename(img))
             try:
                 port = self.busy_port(a['unit'], tgt, 'flash %s' % os.path.basename(img))
             except Refused:
-                self.give_back(a.get('approval'), item)
+                if not again:
+                    self.give_back(a.get('approval'), item)
                 raise
-            cmd = [sys.executable, ELKLOCK, 'run', a['unit'], '--'] + base + ['--port', u['port']] + tail
+            where = unit_where(a['unit'])
+            cmd = [sys.executable, ELKLOCK, 'run', a['unit'], '--'] + base + where + tail
             stall = True
         elif (u.get('emulator') in ('digiemu', 'fwcheck') and not a.get('build')
               and not self.emu_running(s, a['unit'])):
@@ -4728,13 +8152,16 @@ class Daemon:
             if emu.get('firmware'):                 # digiemu reboots from the file the flash was written from
                 shutil.copyfile(img, os.path.join(emu['firmware'], os.path.basename(img)))
                 tail = tail + ['--wait-timeout', '400']       # a reboot is a cold boot and a settle
-            if addr.startswith('tcp:'):
-                cmd = base + ['--port', addr] + tail
-            else:
-                i, o = addr.split(',')
-                cmd = base + ['--in-port', i, '--out-port', o] + tail
+            where = where_args(addr)
+            cmd = base + where + tail
         job = Job(s, 'flash', a['unit'], tgt, 'flash ' + os.path.basename(img))
         job.limit = FLASH_JOB_LIMIT.get(tgt)
+        if tgt == 'hardware':
+            job.nonce, job.began = (elklock.holder(a['unit']) or {}).get('nonce'), began
+            job.go_item, job.token = went, a.get('approval')
+            if again:
+                self.take_second(again, job, a.get('approval'))
+            self.restore_before_flash(s, a['unit'], img)
         flog = os.path.join(folder, 'elkflash.log')
         if tgt == 'hardware' and stall:
             cmd = [self.flash_stage(s, a['unit'], job, cmd, img, folder, flog)]
@@ -4744,10 +8171,13 @@ class Daemon:
         with open(flog, 'a', encoding='utf-8') as fh:
             fh.write(quiet + '\n')
         at = os.path.getsize(flog)                                      # elkflash appends to it
+        # a failure is typed from the job log and this flash's part of the shared flasher log
+        job.failure_ctx = {'kind': 'flash', 'expected_os': flash_expected_os(img),
+                           'flash_log': lambda: read_from(flog, at)}
 
         def done(job, rc, out):
+            flasher_rc = rc
             lines = [l.strip() for l in out.splitlines() if l.strip()]
-            job.state = 'pass' if rc == 0 else 'fail'
             # --quiet prints only the last line; the lines that say what happened are in the log
             try:
                 with open(flog, encoding='utf-8', errors='replace') as fh:
@@ -4756,30 +8186,53 @@ class Daemon:
                             if re.match(r'\s*(sent \d|Committed|back after|note:|Press YES|SUCCESS|no reply to PING)', l)]
             except OSError:
                 said = []
+            os_note = None
+            if rc == 0:
+                # the `back after N s: NAME, OS X` line is in the log, not in --quiet's one line of output
+                # after a stall branch the `back after` line is its readback's (in job.stall's lines)
+                rc, os_note = flash_os_check(said + lines + list((job.stall or {}).get('lines') or []), img)
+                if rc:                  # the daemon's own check failed it: the job log shows only a success
+                    job.failure_ctx['error'] = re.sub(r'^fail: the ', '', os_note)
+            # a flash that did not end cleanly, or whose good answer may be the old OS's: what is on it now
+            after = None
+            if rc or tgt == 'hardware' and not job.stall and self.answer_too_early(read_from(flog, at),
+                                                                                  flash_expected_os(img)):
+                after = self.after_flash(s, a['unit'], tgt, where, img, flog, at, job)
+                if tgt == 'hardware' and SECOND_TRY_ON_UNITS and (again or went or {}).get('second_try'):
+                    after = self.cycle_unknown(s, a['unit'], job, img, where, flog, at, after)
+                job.failure_ctx['after_flash'] = after
+                if after['kind'] == 'sent' and after.get('read'):
+                    rc = 0 if after['read']['proven'] and (LATE_FLASH_PASSES or not flasher_rc) else rc or 1
+                    if rc and after['read']['proven']:
+                        after['line'] += '; still a failed flash: the flasher gave up before it (late_flash_passes)'
+                    os_note = None if rc == 0 else os_note     # the first answer's verdict, now overtaken
+            job.state = 'pass' if rc == 0 else 'fail'
             job.lines = [quiet] + ([job.midisrv] if job.midisrv else []) + \
-                [l for l in said if not any(l in x for x in lines[-3:])] + lines[-3:] + ['log: %s' % flog]
+                [l for l in said if not any(l in x for x in lines[-3:])] + lines[-3:] + ['log: %s' % flog] + \
+                ([os_note] if os_note else [])
             if job.stall:
                 st = job.stall
                 job.lines = [quiet] + ([job.midisrv] if job.midisrv else []) + [l for l in said if l] + [
                     'STALL BRANCH: the %s stalled on its restart (on USB %s s after the commit, never left); '
                     'nothing was reflashed' % (a['unit'], st.get('after', '45'))] + \
                     ['  ' + l for l in st['lines']] + ['evidence: %s' % st['dir'], 'log: %s' % flog,
-                                                        'record the stall in the KB hardware-tests row']
+                                                        'record the stall in the KB hardware-tests row'] + \
+                    ([os_note] if os_note else [])
+            if after:
+                job.lines.insert(1, after['line'])
             if tgt == 'hardware' and job.stall and not job.stall.get('cycled'):
                 # still stalled: the OS on it is the new one, but nothing can be read or sent
-                s.os_left[a['unit']] = ('%s written, STALLED on its restart (power cycle by hand, then '
-                                        'stall_cycle)' % os.path.basename(img), False)
-                s.flashed_at[a['unit']] = next(s.steps)
+                self.book_flash_os(s, a['unit'], img, d, 'stalled')
                 s.done.setdefault(a['unit'], []).append('flash %s STALLED' % os.path.basename(img))
             elif tgt == 'hardware':
-                if rc == 0:
-                    s.os_left[a['unit']] = (os.path.basename(img), self.is_stock(a['unit'], d), d)
-                else:
-                    s.os_left[a['unit']] = ('unknown after a failed flash of %s' % os.path.basename(img), False)
-                s.flashed_at[a['unit']] = next(s.steps)
+                self.book_flash_os(s, a['unit'], img, d, 'ok' if rc == 0 else 'failed', after, prev)
                 s.done.setdefault(a['unit'], []).append('flash %s %s%s' % (
-                    os.path.basename(img), job.state.upper(),
+                    os.path.basename(img), job.state.upper() if not again else '%s, %s' % (
+                        secondtry.PASSED if rc == 0 else secondtry.FAILED, secondtry.first_line(job.second_of)),
+                    ' (OS read again)' if after and rc == 0 else
                     ' after a stall (power cycled by hand, read back)' if job.stall else ''))
+            elif rc == 0 and after:
+                job.lines.append('not recorded as an emulator pass: the flash was settled by reading the OS again')
             elif rc == 0 and over:
                 self.record_pass(flash_key(a['unit'], d, over), {'image': img, 'unit': a['unit'], 'over': over,
                                                                  'after': ran_before})
@@ -4788,6 +8241,8 @@ class Daemon:
                                                             'via': 'flash', 'log': flog}, clean, job.lines)
             elif rc == 0:
                 job.lines.append('not recorded as an emulator pass: which OS the emulator ran before is unknown')
+            if tgt == 'hardware':
+                self.sync_restore(s, a['unit'])
             if tgt == 'emulator' and rc == 0:
                 self.note_emu(s, a['unit'], 'flash ' + os.path.basename(img), False)
                 e = self.emulators.get((s.sid, a['unit'])) or {}
@@ -4806,6 +8261,230 @@ class Daemon:
                     job.lines.append('emulator log: %s' % kept)
 
         return (started if tgt == 'emulator' else []) + self.start(job, cmd, ELKFLASH, done, port)
+
+    def book_flash_os(self, s, unit, img, digest, how, after=None, prev=None):
+        """The OS this session leaves on `unit` after a hardware flash of `img`, the same for the flash tool
+        and a plan's flash: how is 'ok' (the flashed OS, checked), 'failed' (the flasher ran and failed) or
+        'stalled' (written, but stalled on its restart and not yet power cycled). A failed one is unknown
+        unless `after` (after_flash) says otherwise: nothing was sent (the record stays), or the OS was read
+        again. prev: the os_left entry of the OS before the flash, when known."""
+        name = os.path.basename(img)
+        if how == 'failed' and after and after['kind'] == 'nothing sent':
+            return
+        s.flash_open.pop(unit, None)
+        if how == 'ok':
+            s.os_left[unit] = (name, self.is_stock(unit, digest), digest)
+        elif how == 'stalled':
+            s.os_left[unit] = ('%s written, STALLED on its restart (power cycle by hand, then stall_cycle)'
+                               % name, False)
+        else:
+            read = (after or {}).get('read') or {}
+            s.os_left[unit] = ('unknown after a failed flash of %s' % name, False)
+            s.flash_open[unit] = {
+                'name': name, 'digest': digest, 'want': flash_expected_os(img), 'prev': prev,
+                'before': read.get('before') or (after or {}).get('before'),
+                'left_at': read.get('left_at'), 'committed': time.time() - (read.get('age') or 0),
+                'kind': (after or {}).get('kind'), 'nonce': (elklock.holder(unit) or {}).get('nonce')}
+            if read.get('os'):
+                self.settle_os(s, unit, read['os'])
+        s.flashed_at[unit] = next(s.steps)
+
+    def settle_os(self, s, unit, os_now, later=False):
+        """Settle the record of a failed flash from the OS the unit reports: `later`, one a call of the same
+        claim read after the run; else the one its own second look read twice. -> a line on what that
+        rests on, or None when no flash is open. An answer that may still come from the old OS with the
+        restart ahead leaves the record unknown."""
+        p = s.flash_open.get(unit)
+        if not p or p['nonce'] != (elklock.holder(unit) or {}).get('nonce'):
+            return None
+        age = time.time() - p['committed']
+        seen = flashsettle.restarted(p['left_at'])
+        basis = 'OS %s read %.0f s after the flash of %s' % (os_now, age, p['name'])
+        same_file = bool(p['prev']) and len(p['prev']) > 2 and p['prev'][2] == p['digest']
+        # nothing committed: no restart is ahead, so what answers is what was there
+        ended = seen or p['kind'] == 'not committed' or later and age >= FLASH_SETTLE['hardware']
+        if flashsettle.proven(os_now, p['want'], p['before'], p['left_at']) or same_file and os_now == p['want']:
+            left = (p['name'], self.is_stock(unit, p['digest']), p['digest'])
+        elif not ended:
+            return ('OS record: still unknown (%s, but its restart was not seen: the old OS may be answering '
+                    'with the restart still ahead)' % basis)
+        elif os_now == p['before'] and p['want'] and p['want'] != os_now and p['prev']:
+            left = p['prev']
+        else:                           # a version alone does not tell which file it is
+            left = ('OS %s, read after a failed flash of %s; which file that is was not shown' % (os_now, p['name']),
+                    False)
+        s.os_left[unit] = left
+        s.flash_open.pop(unit, None)
+        if later:
+            self.sync_restore(s, unit)
+        return 'OS record: %s (%s%s)' % (left[0], basis, '' if seen or os_now == p['want'] else
+                                         ', restart not seen' if p['kind'] != 'not committed' else
+                                         ', nothing was committed')
+
+    def note_os_read(self, s, unit, text):
+        """A hardware steps call that pinged the unit: its answer settles a failed flash's record. -> [line]"""
+        got = re.findall(r"^\s*ping: product 0x[0-9A-Fa-f]+ .*, OS (\S+)\s*$", text or '', re.M)
+        line = self.settle_os(s, unit, got[-1], later=True) if got else None
+        return [line] if line else []
+
+    def os_before(self, s, unit, over=None):
+        """The os_left entry of the OS a hardware flash goes over: the file `over` names, else this session's
+        record when it names a file; None when neither does."""
+        if over and os.path.isfile(over):
+            digest = sha256(over)
+            return os.path.basename(over), self.is_stock(unit, digest), digest
+        left = s.os_left.get(unit)
+        return left if left and len(left) > 2 else None
+
+    @staticmethod
+    def answer_too_early(log, want):
+        """A flash that ended well on an answer the old OS may have given: both report the same version, and
+        the unit left USB too soon after the commit for its restart."""
+        f = flashsettle.facts(log)
+        return bool(want) and f['before'] == want and f['left_at'] is not None and \
+            not flashsettle.restarted(f['left_at'])
+
+    def after_flash(self, s, unit, tgt, where, img, flog, at, job, cycled=False, text=None):
+        """What a flash that did not end cleanly left -> {'kind', 'line', ...}. kind: 'nothing sent' (proved by
+        the messages: the OS on record stays), 'stalled' (the stall branch has it), 'sent' (all of it: waited for
+        the restart and read the OS again, 'read' = flashsettle's result), 'not committed' (the upload
+        stopped: not read, no restart is ahead) or 'not known'. No second flash, whatever it finds.
+        text: what the run printed so far, when its log does not hold it yet."""
+        log = read_from(flog, at)
+        text = read_from(job.log) if text is None else text
+        rec, _ = failure_of(text, job.failure_ctx.get('kind'), job.failure_ctx.get('expected_os'), log or None,
+                            job.failure_ctx.get('error'))
+        f = flashsettle.facts(log)
+        res = {'before': f['before']}
+        cycled = cycled or bool(job.stall and job.stall.get('cycled'))
+        if job.stall and not cycled:
+            return dict(res, kind='stalled', line='flash result: sent, and it STALLED on its restart: power cycle '
+                                                  'by hand, then stall_cycle')
+        if rec.get('sent') == failtypes.NO:
+            return dict(res, kind='nothing sent', line='flash result: nothing was sent (%s); the OS on record '
+                                                       'stays' % rec.get('reason'))
+        if rec.get('flash_outcome') == failtypes.NOTHING_COMMITTED:
+            return dict(res, kind='not committed', line='flash result: sent in part and not committed (%s); the '
+                        'OS is unknown until `version` reads it' % rec.get('reason'))
+        committed = 'Committed:' in log or rec.get('sent') == failtypes.YES
+        if not committed:
+            return dict(res, kind='not known', line='flash result: not known whether anything was sent; the OS is '
+                                                    'unknown until `version` reads it')
+        if not cycled and (f['stuck'] or re.search(r'failed \(exit 4\)|killed after \d+ s|timed out after \d', text)):
+            return dict(res, kind='sent', line='flash result: sent, OS still unknown: the flasher hung on Windows '
+                        'MIDI, so no port was opened again; `version` settles it once the port works')
+        got = self.read_after_flash(s, unit, tgt, where, img, flog, at, job, cycled)
+        if got.get('error'):
+            return dict(res, kind='sent', line='flash result: sent, OS still unknown: %s' % got['error'])
+        word = 'the flashed OS %s runs' % got['os'] if got['proven'] else \
+            'OS still unknown' if not got['os'] else 'it answers as OS %s, which does not show the flashed OS' % got['os']
+        return dict(res, kind='sent', read=got, line='flash result: sent, %s (%s)' % (word, got['why']))
+
+    def read_after_flash(self, s, unit, tgt, where, img, flog, at, job, cycled):
+        """flashsettle.py on the unit (under the claim) or its emulator -> its result, or {'error': why}."""
+        limit = FLASH_SETTLE[tgt]
+        want = job.failure_ctx.get('expected_os')
+        cmd = [sys.executable, FLASHSETTLE] + where + ['--log', flog, '--at', str(at), '--limit', '%g' % limit] + \
+            (['--want', want] if want else []) + (['--flasher', ELKFLASH] if ELKFLASH else []) + \
+            (['--power-cycled'] if cycled else [])
+        if tgt == 'hardware':
+            cmd = [sys.executable, ELKLOCK, 'run', unit, '--'] + cmd
+        try:
+            rc, out, killed = run_limited(cmd, HERE, s.env(), limit + 180)
+        except OSError as e:
+            return {'error': 'the OS could not be read again (%s)' % e}
+        try:
+            with open(os.path.join(s.folder(unit), 'flash-settle.log'), 'a', encoding='utf-8') as fh:
+                fh.write('%s, flash of %s (%s)\n%s\n' % (stamp(), os.path.basename(img), job.id, out))
+        except OSError:
+            pass
+        last = next((l for l in reversed(out.splitlines()) if l.startswith('settled: ')), None)
+        try:
+            return json.loads(last[len('settled: '):])
+        except (TypeError, ValueError):
+            said = [l.strip() for l in out.splitlines() if l.strip()]
+            return {'error': 'the OS could not be read again (%s)' % (
+                'it did not end in time' if killed else said[-1] if said else 'exit %s' % rc)}
+
+    def cycle_unknown(self, s, unit, job, img, where, flog, at, after, text=None):
+        """All of a flash was sent and the unit gives no OS: the person power cycles it by hand, and its OS is read
+        twice. -> after_flash's result then, or `after` with why nothing was read. Not for a unit that answers
+        (its OS is known) or that went on answering without a restart (the hang on PREPARING, before the erase:
+        the run ends), nor for a stalled one (the stall branch has it).
+        The unit's USB is watched where it is on USB to begin with; a power cycle not seen there opens no port."""
+        if after['kind'] != 'sent' or job.stall or (after.get('read') or {}).get('os') or \
+                'has not restarted' in read_from(flog, at):
+            return after
+        ev = os.path.join(s.folder(unit), 'flash-cycle-%s' % time.strftime('%H%M%S'))
+        os.makedirs(ev, exist_ok=True)
+        stop, wlog = os.path.join(ev, 'usb-cycle.stop'), os.path.join(ev, 'usb-cycle.log')
+        with open(wlog, 'w', encoding='utf-8') as fh:
+            w = subprocess.Popen([sys.executable, ELKLOCK, 'run', unit, '--', sys.executable, '-m', 'elkflash',
+                                  'usb-cycle', '--port', UNITS[unit]['port'], '--timeout-total',
+                                  str(STALL_WATCH_LIMIT), '--stop-file', stop],
+                                 cwd=ELKFLASH, env=s.env(), stdout=fh, stderr=subprocess.STDOUT, **NOWIN)
+        job.rescue = True
+        cancelled = self.wait_by_hand(job, {'what': CYCLE_HAND % (unit, os.path.basename(img)), 'power_cycle': True})
+        until = time.time() + (0 if cancelled else STALL_SEEN_WAIT)
+        while w.poll() is None and time.time() < until:
+            time.sleep(0.5)
+        if w.poll() is None:
+            open(stop, 'w').close()
+            try:
+                w.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                kill_tree(w)
+        if cancelled:
+            return after
+        if w.returncode == 2:             # it was not on USB, or this elkflash cannot watch: their word, and its port
+            until = time.time() + STALL_SEEN_WAIT
+            while not self.on_usb(unit) and time.time() < until:
+                time.sleep(1)
+            how = 'not watched on USB, %s said it is done' % PERSON
+            seen = self.on_usb(unit)
+        else:
+            how, seen = 'seen on USB', w.returncode == 0
+        if not seen:
+            return dict(after, line=after['line'] + '; the power cycle by hand was not seen on USB, so nothing was '
+                                                    'read (%s)' % wlog)
+        got = self.after_flash(s, unit, 'hardware', where, img, flog, at, job, cycled=True, text=text)
+        return dict(got, by_hand=True, line='%s; after a power cycle by hand (%s)' % (got['line'], how))
+
+    def plan_flash_stage(self, s, info, job, cmd):
+        """A hardware plan that flashes, under a go with the flash line: when its flash did not end cleanly but the
+        flashed OS then runs, the plan runs again with its flash marked as done, so nothing is flashed twice."""
+        unit, img = info['unit'], info['flash']
+
+        def run(rc, out):
+            env = dict(job.env(), ANALOGRUN_LISTEN_FILE=job.listen_file,
+                       **({'DIGIRUN_PATH': os.path.join(DIGIHEALTH, 'tools')} if DIGIHEALTH else {}))
+            rc, said = run_held(job, cmd, ANALOGHEALTH, env)
+            dirs = [m.group(1).strip() for m in (re.search(r' - (.+)$', l) for l in said.splitlines()
+                                                 if handover.VERDICT.search(l)) if m]
+            d = dirs[-1] if dirs else None
+            if not rc or job.cancelled or not d or \
+                    plan_flash_booked(read_json(os.path.join(d, 'summary.json'), {}), d) != 'failed':
+                return rc, said
+            flog, where = os.path.join(d, 'elkflash.log'), unit_where(unit)
+            after = self.after_flash(s, unit, 'hardware', where, img, flog, 0, job, text=said)
+            after = job.flash_after = self.cycle_unknown(s, unit, job, img, where, flog, 0, after, said)
+            if job.cancelled or not (after.get('read') or {}).get('proven') or not LATE_FLASH_PASSES:
+                return rc, said
+            mark = getattr(testplan, 'FLASH_DONE_ENV', None)
+            if not mark:
+                after['line'] += '; the plan does not go on: this analoghealth has no FLASH_DONE_ENV'
+                return rc, said
+            job.flash_after = None
+            job.went_on = 'the plan\'s flash did not end cleanly (%s), then: %s. Its steps ran after that' % (
+                d, after['line'])
+            rc, more = run_held(job, cmd, ANALOGHEALTH, dict(env, **{mark: '%s %s' % (info['flash_sha'], after['line'])}))
+            return rc, more
+        run.__name__ = 'plan %s, its flash rescued once its OS is known' % info['name']
+        return run
+
+    def rests(self, unit, digest):
+        """Whether the OS file `digest` is one the unit may be left on: stock, or its `rest`."""
+        return self.is_stock(unit, digest) or self.is_rest(unit, digest)
 
     def flash_stage(self, s, unit, job, cmd, img, folder, flog):
         """The hardware flash as one stage: elkflash under the claim, killed after the job's limit;
@@ -4979,8 +8658,14 @@ class Daemon:
             if job.stall.get('cycled'):
                 left = s.os_left.get(u)
                 if left and 'STALLED' in left[0] and img:
-                    s.os_left[u] = (os.path.basename(img), self.is_stock(u, sha256(img)), sha256(img))
+                    read = any('readback: back after' in l for l in job.stall['lines'])
+                    good = read and flash_os_check(job.stall['lines'], img)[0] == 0
+                    got = [m.group('os') for m in map(flashsettle.BACK.search, job.stall['lines']) if m]
+                    self.book_flash_os(s, u, img, sha256(img), 'ok' if good else 'failed', {
+                        # after a power cycle by hand one answer is enough: nothing older can be running
+                        'kind': 'sent', 'read': {'os': got[-1] if got else None, 'left_at': flashsettle.EARLY}})
                 s.done.setdefault(u, []).append('stall cycle %s' % job.state.upper())
+                self.sync_restore(s, u)
         return self.start(job, [branch], ELKFLASH, done, port)
 
     def digiemu_check(self, s, unit, img, digest, folder):
@@ -5025,7 +8710,7 @@ class Daemon:
             return self.digirun_do(s, unit, tgt, steps, timeout)
         runner()
         if tgt == 'hardware':
-            self.check_hardware(s, [unit])
+            self.check_hardware(s, [unit], restore=reads_only(steps))
             self.check_connected(unit, tgt)
             where = UNITS[unit]['port']
             din = self.din_args(s, unit, tgt, steps.split(';'))
@@ -5038,6 +8723,7 @@ class Daemon:
         try:
             log = os.path.join(folder, 'steps.log')
             at = os.path.getsize(log) if os.path.exists(log) else 0
+            CALL.steps_log = (log, at)        # a failed steps call is typed from here on
             cmd = [sys.executable, RUNNER, '--port', where] + din + ['--quiet', '--log', log, 'do', steps,
                                                                      '--out', folder]
             if tgt == 'hardware':
@@ -5052,6 +8738,8 @@ class Daemon:
                     fh.seek(at)
                     said = [l.strip() for l in fh.read().splitlines() if re.match(r'  \D', l)]
                 line = '%d step(s) done%s' % (steps.count(';') + 1, ''.join('\n  ' + l for l in said[-4:]))
+                if tgt == 'hardware':
+                    line += ''.join('\n  ' + l for l in self.note_os_read(s, unit, '\n'.join(said)))
             return r.returncode == 0, line, folder
         finally:
             port.release()
@@ -5061,7 +8749,7 @@ class Daemon:
         script = os.path.join(need(DIGIHEALTH, 'digihealth', 'the Digitone/Digitakt runner (digihealth)'),
                               'tools', 'digirun.py')
         if tgt == 'hardware':
-            self.check_hardware(s, [unit])
+            self.check_hardware(s, [unit], restore=reads_only(steps))
             self.check_connected(unit, tgt)
             where = UNITS[unit]['port']
             din = self.din_args(s, unit, tgt, steps.split(';'))
@@ -5072,6 +8760,8 @@ class Daemon:
             port = self.busy_port('%s@%s' % (unit, where), tgt, 'steps')
         folder = s.folder(unit)
         try:
+            log = os.path.join(folder, 'steps.log')
+            CALL.steps_log = (log, os.path.getsize(log) if os.path.exists(log) else 0)
             cmd = [sys.executable, script, '--port', where] + din + ['do', steps, '--out', folder]
             if tgt == 'hardware':
                 cmd = [sys.executable, ELKLOCK, 'run'] + self.lock_devs(unit, din) + ['--'] + cmd
@@ -5084,7 +8774,9 @@ class Daemon:
                 return False, lines[-1] if lines else 'exit %d' % r.returncode, folder
             said = [l.strip() for l in r.stdout.splitlines() if re.match(r'  \D', l)]
             return True, '%d step(s) done%s' % (steps.count(';') + 1,
-                                                ''.join('\n  ' + l for l in said[-4:])), folder
+                                                ''.join('\n  ' + l for l in said[-4:] + (
+                                                    self.note_os_read(s, unit, r.stdout) if tgt == 'hardware' else []))), \
+                folder
         finally:
             port.release()
 
@@ -5096,15 +8788,23 @@ class Daemon:
         if not parts:
             raise Refused('no steps')
         total = 0.0
-        for p in parts:
-            w = shlex.split(p, comments=True)
+        reads = []                        # (index, kind) of the READ_STEPS lines, run by elkbench itself
+        for i, p in enumerate(parts):
+            w = modsteps.words(p) if modsteps.is_mods_step(p) else shlex.split(p, comments=True)
             if not w:
                 continue
             op = w[0].lower()
+            kind = read_step(w)
+            if kind:
+                reads.append((i, kind))
+                continue
             allowed = STEP_OPS - no_steps(a.get('unit'))
             if op not in allowed:
-                raise Refused('step %r is not allowed here (allowed: %s; screens: expect_screen)'
-                              % (op, ', '.join(sorted(allowed))))
+                raise Refused('step %r is not allowed here (allowed: %s; reads: %s; screens: expect_screen)'
+                              % (op, ', '.join(sorted(allowed)), ', '.join(READ_STEPS)))
+            why = plancheck.arg_error(w)
+            if why:
+                raise Refused(why)
             if op in ('shot', 'dump', 'capture') and re.search(r'[\\/:]', w[1 if op == 'capture' else -1]):
                 raise Refused('%s writes into this session\'s evidence folder: give a bare file name' % op)
             if op == 'capture':
@@ -5124,11 +8824,102 @@ class Daemon:
             self.check_stats(a['unit'], digest, {shlex.split(p, comments=True)[0].lower()
                                                  for p in parts if shlex.split(p, comments=True)},
                              'the OS on this %s' % tgt)
-        ok, line, folder = self.device_do(s, a.get('unit'), tgt, '; '.join(parts))
+        if reads:
+            return self.steps_with_reads(s, a, tgt, parts, dict(reads))
+        # a failure is typed from this call's part of the runner's steps.log (device_do notes where it
+        # starts in CALL.steps_log) and its last line
+        CALL.steps_log = None
+        try:
+            ok, line, folder = self.device_do(s, a.get('unit'), tgt, '; '.join(parts))
+        except Refused:
+            raise
+        except Exception as e:            # the handler's fail line; the type goes with it
+            self.sort_steps_failure(getattr(CALL, 'steps_log', None), '%s: %s' % (type(e).__name__, e))
+            raise
         if tgt == 'emulator' and a.get('unit') in UNITS:
             ops = {shlex.split(p, comments=True)[0].lower() for p in parts if shlex.split(p, comments=True)}
             self.note_emu(s, a['unit'], 'steps (%s)' % ', '.join(sorted(ops)), ops & set(plancheck.WRITE_OPS))
+        if not ok:
+            typed = self.sort_steps_failure(getattr(CALL, 'steps_log', None), line)
+            return ['fail: %s' % line] + ([typed] if typed else []) + ['folder: %s' % folder]
         return ['%s: %s' % ('ok' if ok else 'fail', line), 'folder: %s' % folder]
+
+    def steps_with_reads(self, s, a, tgt, parts, reads):
+        """A steps call holding READ_STEPS lines: the runs of analogrun steps between them go through
+        t_steps as before, each read runs here, in the order given; the first failure ends the call."""
+        unit = a.get('unit')
+        self.unit(unit)
+        for i, kind in reads.items():
+            if kind == 'mods':
+                if not UNITS[unit].get('mods'):
+                    raise Refused('%s: mods and telos reads run on the Rytm and the A4 (the Drive Loader)' % parts[i])
+                need(MODSGATE, 'modsgate', 'the +Drive /mods tool (modsgate.py)')
+                try:
+                    modsteps.parse(parts[i], s.folder(unit), unit)
+                except ValueError as e:
+                    raise Refused(str(e))
+            elif kind == 'version' and UNITS[unit].get('runner') == 'digirun' and 'ping' in no_steps(unit):
+                raise Refused('version is a ping, which this %s runner lacks' % unit)
+        out, group = [], []
+
+        def flush():
+            if group:
+                res = self.t_steps(s, dict(a, steps='; '.join(group)))
+                out.extend(res)
+                del group[:]
+                return res[0].startswith('ok')
+            return True
+        for i, p in enumerate(parts):
+            kind = reads.get(i)
+            if kind == 'version':
+                group.append('ping')      # the unit's product and OS, read by the runner
+                continue
+            if not kind:
+                group.append(p)
+                continue
+            if not flush():
+                return ['fail: a step before `%s` failed; it was not run' % p] + out
+            if kind == 'data':
+                res = self.t_data(s, dict(unit=unit, target=tgt, op='ls', path=shlex.split(p)[2]))
+                ok = res[0].startswith('ok')
+            else:
+                ok, res = self.read_mods_step(s, unit, tgt, p)
+            out += res
+            if not ok:
+                return ['fail: %s' % p] + out
+        if not flush():
+            return ['fail: the last steps failed'] + out
+        return ['ok: %d step(s), %d read(s) by elkbench' % (len(parts), len(reads))] + out
+
+    def read_mods_step(self, s, unit, tgt, line):
+        """One read-only Drive Loader step (telos info or list, expect-mods, expect-status,
+        expect-mods-file) through modsgate, as a plan runs it, under this session's claim or on its
+        emulator. -> (ok, lines)."""
+        if tgt == 'hardware':
+            self.check_hardware(s, [unit], restore=True)      # a read
+            self.check_connected(unit, tgt)
+            port = self.busy_port(unit, tgt, 'steps: %s' % line[:40])
+        else:
+            port = self.busy_port('%s@%s' % (unit, self.emu_port(s, unit)), tgt, 'steps: %s' % line[:40])
+        try:
+            rc, text = self.mods_stage(s, unit, tgt, line, s.folder(unit))(0, '')
+        finally:
+            port.release()
+        lines = [l for l in text.splitlines() if l.strip()]
+        return not rc, ['%s %s' % ('ok' if not rc else 'fail', line)] + ['  ' + l for l in lines]
+
+    def sort_steps_failure(self, where, line):
+        """Type a failed steps call from its part of steps.log (where: (path, offset), or None) and its
+        fail line: kept for the call log (CALL.failure) -> the line its result shows. Never raises."""
+        try:
+            # analogrun do ends on `failed: TYPE: message`: the message is the failure line
+            said = line[len('failed: '):] if line.startswith('failed: ') else line
+            rec, shown = failure_of(read_from(*where) if where else '', error=said)
+        except Exception as e:            # noqa: BLE001 - typing must never fail or hide a result
+            rec = {'error': '%s: %s' % (type(e).__name__, e)}
+            shown = failure_line(rec)
+        CALL.failure = {'record': rec, 'line': shown}
+        return shown
 
     def check_dumps(self, name, folder):
         """`send` only carries kit/sound/pattern dumps, never RPC traffic such as an OS upgrade."""
@@ -5171,8 +8962,56 @@ class Daemon:
         ok, line, folder = self.device_do(s, a['unit'], tgt, 'expect-screen %s %g' % (fwd(ref), wait),
                                           timeout=wait + 30, need='screen')
         if ok:
-            return ['pass: the screen equals %s' % os.path.basename(ref)]
+            # analoghealth with screen-wait logs `matched REF after N ms (M ms after the step before ended)`
+            m = re.search(r'matched \S+ after (\d+ ms)', line)
+            return ['pass: the screen equals %s%s' % (os.path.basename(ref), ' after %s' % m.group(1) if m else '')]
         return ['fail: %s' % line.replace('failed: AssertionError: ', ''), 'folder: %s' % folder]
+
+    def data_text(self, s, a, tgt, path):
+        """`data text /mods/NAME`: a /mods file read through modsgate's `get` (elekloader's datarpc,
+        which takes the route's container apart) into the evidence folder as plain bytes, and shown
+        as text. `data get` gives the data store's TEXT object as stored (compressed), so .status
+        reads only in part there. A read: no write policy, no emulator write noted."""
+        unit = a.get('unit')
+        if unit not in UNITS or not UNITS[unit].get('mods'):
+            raise Refused('text reads /mods through the Drive Loader route (Rytm and A4)')
+        rel = path[len('/mods/'):] if path.startswith('/mods/') else ''
+        if not rel or rel.endswith('/') or '..' in rel.split('/'):
+            raise Refused('text PATH: a file below /mods, such as /mods/.status or /mods/active')
+        slug = re.sub(r'[^\w-]+', '_', rel)[:40]
+        name = a.get('name') or 'data-text-%s-%s.txt' % (slug, time.strftime('%H%M%S'))
+        if re.search(r'[\\/:]', name):
+            raise Refused('name is a bare file name')
+        folder = s.folder(unit)
+        os.makedirs(folder, exist_ok=True)
+        out = os.path.join(folder, name)
+        if tgt == 'hardware':
+            self.check_hardware(s, [unit], restore=True)      # a read
+            self.check_connected(unit, tgt)
+            port = self.busy_port(unit, tgt, 'data text')
+        else:
+            port = self.busy_port('%s@%s' % (unit, self.emu_port(s, unit)), tgt, 'data text')
+        log = []
+        try:
+            proto = self.mods_protocol(s, unit, tgt, log)
+            if proto < 0:
+                return ['fail: ' + self.protocol_unknown('data text')]
+            if proto >= modsteps.READ_PROTOCOL and '/' in rel:
+                return ['fail: the loader answers TELOS protocol %d (no /mods route): READ reads a top-level name '
+                        '(%s or a listed entry), not %s' % (proto, ', '.join(modsteps.READ_NAMES), path)]
+            rc = self.mods_get(s, unit, tgt, log, rel, out, proto)
+        finally:
+            port.release()
+            with open(os.path.join(folder, 'steps.log'), 'a', encoding='utf-8') as fh:
+                fh.write('$ data text %s\n%s\n' % (path, '\n'.join(log)))
+        if rc or not os.path.isfile(out):
+            return ['fail: modsgate get %s exit %d (log in %s)' % (rel, rc, os.path.join(folder, 'steps.log'))]
+        with open(out, 'rb') as fh:
+            body = fh.read()
+        lines = body.decode('latin-1').splitlines()
+        cut = len(lines) > 60
+        return ['ok: %s, %d bytes, %d line(s)%s' % (out, len(body), len(lines), ', the first 60:' if cut else ':')] + \
+            ['  ' + l for l in lines[:60]]
 
     def t_data(self, s, a):
         """The data store on the unit or its emulator, into or from the evidence folder: ls and
@@ -5186,6 +9025,8 @@ class Daemon:
             raise Refused('op is one of %s' % ', '.join(DATA_OPS))
         if not path.startswith('/'):
             raise Refused("path is a data store path starting with '/' ('/' lists the roots)")
+        if op == 'text':
+            return self.data_text(s, a, tgt, path)
         u = self.unit(a.get('unit'), need_runner='data')
         write = op in ('put', 'clear', 'roundtrip')
         if a.get('to') and op != 'roundtrip':
@@ -5220,7 +9061,7 @@ class Daemon:
                 args += ['--to', a['to']] if a.get('to') else []
             args += (['--name', a['slot_name']] if a.get('slot_name') else []) + ['--yes']
         if tgt == 'hardware':
-            self.check_hardware(s, [a['unit']])
+            self.check_hardware(s, [a['unit']], restore=op == 'ls')
             self.check_connected(a['unit'], tgt)
             where = u['port']
             port = self.busy_port(a['unit'], tgt, 'data %s' % op)
@@ -5319,7 +9160,7 @@ class Daemon:
         name = a.get('name') or 'rec-%s' % time.strftime('%H%M%S')
         if re.search(r'[\\/:]', name):
             raise Refused('name is a bare file name')
-        self.check_hardware(s, [a['unit']])
+        self.check_hardware(s, [a['unit']], restore=not a.get('tone'))
         folder = s.folder(a['unit'])
         wav = os.path.join(folder, name if name.endswith('.wav') else name + '.wav')
         tool = (['asio_tone.py', u['asio'], wav, '%g' % secs, '0'] if a.get('tone')
@@ -5327,9 +9168,8 @@ class Daemon:
         tool[0] = os.path.join(USB_AUDIO, tool[0])
         port = self.busy_port('asio', 'hardware')
         try:
-            r = subprocess.run([sys.executable, ELKLOCK, 'run', a['unit'], '--'] + AUDIO_PY + tool, cwd=USB_AUDIO,
-                               env=s.env(), capture_output=True, text=True, timeout=secs + 60,
-                               **NOWIN)
+            r = run_tree([sys.executable, ELKLOCK, 'run', a['unit'], '--'] + AUDIO_PY + tool, secs + 60,
+                         cwd=USB_AUDIO, env=s.env())
         finally:
             port.release()
         lines = [l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]
@@ -5520,8 +9360,11 @@ class Daemon:
                 units.add(a.get('unit'))
             else:
                 x['info'] = info
+                if info.get('owner_clear'):
+                    raise Refused('%s has owner-mods = clear-for-run: batches do not clear and restore the owner '
+                                  'store; run it with run_plan target emulator' % info['name'])
                 if info['stages'] and not gate:
-                    raise Refused('%s has power-cycle or mods steps: batches do not run those yet, run it with '
+                    raise Refused('%s has power-cycle, replug-usb, usb-audio or mods steps: batches do not run those yet, run it with '
                                   'run_plan target emulator (a gate batch runs only its start runs)'
                                   % info['name'])
                 units.add(info['unit'])
@@ -5559,10 +9402,10 @@ class Daemon:
                 want, have = starts_needed(v['info']), unit_starts(u_)
                 if v['info']['stages']:
                     name = v['info']['name']
-                    if home:
-                        raise Refused('%s has power-cycle or mods steps and start = %s: its own pass needs a gate '
-                                      'batch, and batches do not run those yet' % (name, home))
-                    before = set()           # the sections wholly before the first power cycle or mods step
+                    if home:             # its own pass: run_plan builds the start, then runs its parts
+                        notes.append('%s: its own pass from start %s comes from run_plan target emulator with build '
+                                     '(it builds the start on a fresh emulator first)' % (name, home))
+                    before = set()          # the sections wholly before the first power cycle or mods step
                     for n, ls in v['info']['steps']:
                         if any(is_stage_step(l) for l in ls):
                             break
@@ -5899,13 +9742,13 @@ class Daemon:
 
     def plan_run_dir(self, out):
         """-> the run folder an analogrun run's verdict line names, or None."""
-        m = next((re.search(r' - (.+)$', l) for l in out.splitlines() if re.search(r': (PASS|FAIL) \(', l)), None)
+        m = next((re.search(r' - (.+)$', l) for l in out.splitlines() if handover.VERDICT.search(l)), None)
         return m.group(1).strip() if m else None
 
     def plan_outcome(self, rc, out):
         """-> (passed, line) of an analogrun run: its first failure, else its last line."""
         out = [l.strip() for l in out.splitlines() if l.strip()]
-        m = next((re.search(r' - (.+)$', l) for l in out if re.search(r': (PASS|FAIL) \(', l)), None)
+        m = next((re.search(r' - (.+)$', l) for l in out if handover.VERDICT.search(l)), None)
         summ = read_json(os.path.join(m.group(1).strip(), 'summary.json'), {}) if m else {}
         first = next((l[len('first failure, '):] for l in out if l.startswith('first failure, ')), None)
         return rc == 0 and bool(summ.get('pass')), first or next(
@@ -5919,7 +9762,7 @@ class Daemon:
         key = self.snapshot_key(info, v['build'])
         digi = UNITS[unit].get('emulator') == 'digiemu'
         # digiemu stores the pair (machine, +Drive) in its own home by key: here only its .json
-        v['store'] = store = os.path.join(STATE, 'snapshots', key + ('.digi' if digi else '.snap'))
+        v['store'] = store = os.path.join(SNAPS, key + ('.digi' if digi else '.snap'))
         if digi:
             v['digi_key'] = key
         if (digi or os.path.isfile(store)) and os.path.isfile(store + '.json'):
@@ -5954,7 +9797,7 @@ class Daemon:
                 return 'variant %s: its setup did not pass: %s (%s)' % (v['name'], line, work)
             if guard:
                 bad = project_changes(before, self.saved_projects(addr, os.path.join(work, 'projects', 'after')),
-                                      saved_slots(info['steps']))
+                                      plan_slots(info))
                 if bad:
                     return 'variant %s: its setup wrote outside the plan\'s slots: %s (%s)' % (
                         v['name'], '; '.join(bad), work)
@@ -6050,7 +9893,7 @@ class Daemon:
         st = v.get('start') or v['home']
         v['start_chain'] = v.get('start_chain') or start_chain(unit, st)
         key = self.start_key(unit, v['build'], v['start_chain'])
-        v['start_store'] = store = os.path.join(STATE, 'snapshots', 'start-%s-%s.snap' % (st, key[:32]))
+        v['start_store'] = store = os.path.join(SNAPS, 'start-%s-%s.snap' % (st, key[:32]))
         if os.path.isfile(store) and os.path.isfile(store + '.json'):
             os.utime(store + '.json')
             return None
@@ -6164,6 +10007,9 @@ class Daemon:
             if flash:
                 out = [l.strip() for l in p.stdout.splitlines() if l.strip()]
                 ok, line = p.returncode == 0, (out or ['exit %d' % p.returncode])[-1]
+                if ok:
+                    rc, note = flash_os_check(out, v['image'])
+                    ok, line = rc == 0, '%s (%s)' % (line, note)
             elif v.get('start'):                       # passes, or stops where its contrast says
                 ok, line = start_verdict(v['expect'], p.returncode, self.plan_run_dir(p.stdout))
             else:
@@ -6171,7 +10017,7 @@ class Daemon:
             if ok and before is not None:
                 try:
                     now = self.saved_projects(addr, os.path.join(work, 'projects', 'after'))
-                    bad = project_changes(before, now, saved_slots(v['info']['steps']))
+                    bad = project_changes(before, now, plan_slots(v['info']))
                 except (RuntimeError, OSError, subprocess.SubprocessError) as e:
                     bad = ['could not read the saved projects after the run: %s' % e]
                 if bad:
@@ -6244,6 +10090,9 @@ RESTORES = lambda: {'type': 'array', 'items': {'type': 'object', 'properties': {
     'unit': {'type': 'string'}, 'image': {'type': 'string', 'description': 'an image that exists now'},
     'take': {'type': 'string', 'description': 'instead of image: the name a recall_take under this go '
                                               'writes (the session run folder\'s {take}.bin)'}}}}
+CLEAR_SLOTS = lambda: {'type': 'array', 'items': {'type': 'string'}, 'description':
+                       'units whose test slots (clear_at_release, 121-128) may be copied to the run folder and '
+                       'emptied between plans with clear_slots, one clear per entry (a unit may be named twice)'}
 TIMING = lambda: dict(
     timing={'type': 'string', 'enum': ['off', 'unit', 'exact'],
             'description': 'emulator: analog-emu DTEMU_TIMING for a fresh emulator (default: the plan\'s timing =, '
@@ -6256,12 +10105,20 @@ TIMING = lambda: dict(
     cpu_fail={'type': 'number', 'description': 'CPU % at or above which a run fails (default 95)'})
 EMU_BUILD = lambda: {'type': 'string', 'description': 'emulator only: boot a fresh emulator of this OS '
                                                      '.syx first (replaces yours), instead of an emulator call'}
+SECOND_TRY = lambda: {'type': 'boolean', 'description': (     # noqa: E731
+    'ask that a plan ending in FAIL may run once more under this go (test slots emptied first; the first FAIL stays on '
+    'record), that a flash proven to have sent nothing is tried once more, and that a flash sent whole with no OS after '
+    'it is settled by a power cycle by hand; adds its lines to the go. Without it each item runs once')}
+AGAIN = lambda what: {'type': 'boolean', 'description': (     # noqa: E731
+    'hardware: the second try of %s under the same approval, when the go has the second-try line' % what)}
 TOOLS = [
     ('claim', 'Claim units through elklock before any hardware call (prints the last handoff). '
               'Overbridge Total Recall needs all three.',
      S(unit={'type': ['string', 'array'], 'items': {'type': 'string'}, 'req': True,
              'description': 'rytm, a4, digitone, digitakt, all, or a list'},
-       purpose={'type': 'string', 'req': True}, wait_minutes={'type': 'integer', 'description': '0-10, queue for a busy unit'})),
+       purpose={'type': 'string', 'req': True}, wait_minutes={'type': 'integer', 'description': '0-10, queue for a busy unit'},
+       clear_restore_lock={'type': 'string', 'description': 'the id or link of %s\'s own message that clears the restore '
+                           'lock of a unit another session left off its rest OS. Never without their word' % PERSON})),
     ('release', 'Release units: writes the elklock handoff note and a test-log row in the unit\'s runs folder. '
                 'Asks for the stock OS back first. Where the unit sets clear_at_release, backs up and erases '
                 'those test slots first and lists them empty; removes the +Drive ~T items this session\'s '
@@ -6275,29 +10132,47 @@ TOOLS = [
        accept_slots_left={'type': 'boolean', 'description': 'release although the test slots could not be '
                                                              'emptied (say why in note)'},
        accept_drive_left={'type': 'boolean', 'description': 'release although the run\'s +Drive items could '
-                                                             'not all be removed (say why in note)'})),
+                                                             'not all be removed (say why in note)'},
+       accept_stock_cleared={'type': 'boolean', 'description': 'on stock (no TELOS, no /mods route): release '
+                                                                'although no evidence of this session shows a run '
+                                                                'TELOS put, /mods folder or pending .store.new gone; '
+                                                                'it waives the proof, it does not clear the +Drive '
+                                                                '(say in note how you know)'})),
     ('status', 'This session\'s claims and runs, or one run (run_id): waits until that run ends '
                '(up to wait_s) and gives its verdict. Call it again if it still answers running.',
      S(run_id={'type': 'string'},
        wait_s={'type': 'number', 'description': 'how long to wait for the run to end, 0-600 (default 300)'})),
     ('approve_plan', 'Ask the person for one go covering a whole hardware run: plans, flashes, recall '
                      'restores. Each needs its emulator pass first. Returns the token, or with the popup '
-                     'fallback a run_id whose status gives it.',
+                     'fallback a run_id whose status gives it. With text_id and reply, records the typed '
+                     'yes the person already gave to the posted approval_text instead of asking again.',
      S(plans={'type': 'array', 'items': {'type': 'string'}}, purpose={'type': 'string', 'req': True},
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
-       recall_restores=RESTORES(),
+       recall_restores=RESTORES(), clear_slots=CLEAR_SLOTS(),
+       second_try=SECOND_TRY(),
+       handover={'type': 'boolean', 'description': 'ask that a run on the Rytm or A4 may pause at an unexpected state '
+                                                   'for this session to look, send a few steps and go on; adds one '
+                                                   'line to the go. Without it a run stops at its first failure'},
        drive_items={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'path': {'type': 'string', 'description': '/~T NAME at the +Drive root, or a ~T folder or file below /mods'}}},
            'description': 'the +Drive ~T folders and files the run creates (Rytm); the release removes them'},
-       text_id={'type': 'string', 'description': 'from approval_text: refuse if the request changed since'})),
-    ('approval_text', 'The go request approve_plan would make for the same arguments, word for word, and '
-                      'its text_id, without asking anyone: refuses now if approve_plan would. Post the text '
-                      'in your thread, and after %s\'s typed yes call approve_plan with the text_id.' % PERSON,
+       text_id={'type': 'string', 'description': 'from approval_text: refuse if the request changed since'},
+       reply={'type': 'string', 'description': 'the id or link of %s\'s typed yes to the approval_text you '
+              'posted (with its text_id): records that yes without asking again; only where '
+              'approval_fallback is thread or both' % PERSON})),
+    ('approval_text', 'The go request approve_plan would make for the same arguments, exactly, and '
+                      'its text_id, without asking anyone: refuses now if approve_plan would. Ask once in '
+                      'your thread with %s, and after %s\'s typed yes call approve_plan with the text_id '
+                      'and reply (their message id): no second request.' % (SHORT_REQUEST, PERSON),
      S(plans={'type': 'array', 'items': {'type': 'string'}}, purpose={'type': 'string', 'req': True},
        flashes={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'image': {'type': 'string'}, 'over': OVER()}}},
-       recall_restores=RESTORES(),
+       recall_restores=RESTORES(), clear_slots=CLEAR_SLOTS(),
+       second_try=SECOND_TRY(),
+       handover={'type': 'boolean', 'description': 'ask that a run on the Rytm or A4 may pause at an unexpected state '
+                                                   'for this session to look, send a few steps and go on; adds one '
+                                                   'line to the go. Without it a run stops at its first failure'},
        drive_items={'type': 'array', 'items': {'type': 'object', 'properties': {
            'unit': {'type': 'string'}, 'path': {'type': 'string', 'description': '/~T NAME at the +Drive root, or a ~T folder or file below /mods'}}},
            'description': 'the +Drive ~T folders and files the run creates (Rytm); the release removes them'})),
@@ -6340,10 +10215,30 @@ TOOLS = [
                     '%s has said in the thread that they have finished (or that the power cycle is done): pass '
                     'the id of that reply. Without one, the client asks them.' % PERSON,
      S(unit=UNIT(), message_id={'type': 'string', 'description': 'the id or link of their "finished" reply'})),
+    ('clear_slots', 'Between two plans of a go: copy the unit\'s test project slots (clear_at_release, 121-128) to the '
+                    'run folder, erase them and list them empty, so that the next plan can save there again. Needs '
+                    'the claim and a go with a clear_slots item for the unit; each item clears once.',
+     S(unit=UNIT(), approval={'type': 'string'})),
+    ('hold', 'After a hardware run that stopped: keep the claim for up to %d min to ask for a small addition with '
+             'approval_text and approve_plan (a go of its own for what is new). One hold a stop; the yes ends it. A '
+             'queued claim, an emulator call or the end of the time releases the unit with a handoff note.'
+             % (secondtry.HOLD_S // 60),
+     S(unit=UNIT())),
+    ('cancel', 'End your own hardware plan while it waits for %s at a listen, power-cycle, replug-usb or USB audio '
+               'step: its next steps, its cleanup too, do not run, no key is held, and the claim stays. Refused at any '
+               'other moment (never into a step or a flash, nor at a stalled flash\'s power cycle). The unit stays held '
+               'for %s until they say they have finished: message_id here, or listen_done later.' % (PERSON, PERSON),
+     S(run_id={'type': 'string', 'req': True}, note={'type': 'string', 'description': 'why, kept in the log'},
+       message_id={'type': 'string', 'description': 'the id or link of their message that they have finished, or '
+                                                    'that the run should stop'})),
     ('emulator', 'Start, stop or list the emulators (analog-emu for the Rytm / A4, digiemu for the '
                  'Digitone / Digitakt), always headless with their USB MIDI ports, on a fresh card copy; they end by '
-                 'themselves. Start one before any target emulator call; one per unit.',
+                 'themselves. Start one before any target emulator call; one per unit. stop succeeds when '
+                 'none of yours runs.',
      S(action={'type': 'string', 'enum': ['start', 'stop', 'status'], 'req': True},
+       replace={'type': 'boolean', 'description': 'start: stop your own emulator of this unit first if one runs '
+                                                  '(refused while a run of yours uses it); without it, start '
+                                                  'refuses while one runs'},
        unit={'type': 'string', 'enum': emulated_units()},
        build={'type': 'string', 'description': 'the OS .syx to boot (start); leave out with keep_flash'},
        minutes={'type': 'integer', 'description': 'how long it runs, 1-240 (default 60)'},
@@ -6353,6 +10248,10 @@ TOOLS = [
        power_off={'type': 'boolean', 'description': 'Rytm / A4 / Digitone: start it with the power-off save, so that a '
                                                     'plan with power-cycle steps can run on it later without '
                                                     'build (after the plans that set up its state)'},
+       usb_audio={'type': 'boolean', 'description': 'Rytm: start it with analog-emu --usb-audio: USB CONFIG becomes '
+                                                    'USB AUDIO/MIDI at 9 s and its class-compliant host enumerates '
+                                                    'and plays (ad-hoc checks; a plan switches USB CONFIG with keys '
+                                                    'and plays with usb-audio play SECS steps)'},
        **TIMING())),
     ('run_plan', 'Run a test plan (analogrun run, format 1) in the background; returns a run_id. target '
                  'emulator records the pass a hardware run needs; hardware needs the claim and an approval token. '
@@ -6360,17 +10259,44 @@ TOOLS = [
                  'on the unit the run waits at each until the person has done it by hand (status says so).',
      S(plan={'type': 'string', 'req': True, 'description': 'the hardware plan file (an emulator twin is made for you)'},
        target=TARGET(), approval={'type': 'string'}, build=EMU_BUILD(),
+       accept_stock_cleared={'type': 'boolean', 'description': 'hardware: flash stock although the run\'s TELOS '
+                                                                'or /mods items are not shown gone (release then '
+                                                                'needs accept_stock_cleared too)'},
        record_refs={'type': 'boolean', 'description': 'emulator only: save the reference screens'},
+       second_try=AGAIN('a plan that ended in FAIL'),
+       handover={'type': 'boolean', 'description': 'Rytm / A4: at an unexpected state pause, up to 15 min and 3 times '
+                                                   'a run, for the handover tool, instead of ending. On hardware only '
+                                                   'under a go with the handover line (then the default). Such a run '
+                                                   'ends as PASS AFTER RECOVERY at best, which records no pass'},
+       fail_on_purpose={'type': 'string', 'description': 'emulator only: the name of one of the plan\'s own sections, '
+                                                          'which then counts as failed after its steps passed, so that '
+                                                          'the run shows the always sections after a failure. The run '
+                                                          'is a FAIL and no emulator pass; the go says what it showed'},
        start={'type': 'string', 'description': 'emulator only: record this run as the plan\'s run from built-in '
                                                'start START (or fresh), for a plan whose start runs a gate batch '
                                                'cannot run (power-cycle or mods steps). With build, a fresh emulator '
                                                'builds the start first; without, the plan runs on the emulator a '
                                                'start run of the same start left (M1, the base over itself, M2)'},
        **TIMING())),
+    ('handover', 'Take over a plan of yours that status shows paused (handover:): find the cause, send a few steps by '
+                 'hand, then let it go on. Give steps (each set is answered with a new screenshot) or an action. Reads '
+                 'always; keys, turns and lines of the plan itself only with a test project read as active, and GLOBAL '
+                 'only as the plan has it; no flash. ' + handover.KEYS_NOTE[0].upper() + handover.KEYS_NOTE[1:] + '.',
+     S(run_id={'type': 'string', 'req': True},
+       steps={'type': 'string', 'description': 'analogrun steps, ; or one a line: at most %d' % handover.STEPS_MOST},
+       recover={'type': 'string', 'description': 'instead of steps: the name of a [recover NAME] section of the plan, '
+                                                 'sent as one set of steps under the same limits'},
+       action={'type': 'string', 'enum': ['retry', 'skip', 'end'],
+               'description': 'retry the stopped section (from the setup if it wrote to a slot), skip it (it stays '
+                              'FAIL), or end the run. The next section\'s first screen check has to match first'},
+       cause={'type': 'string', 'description': 'with action: what caused the stop; the result carries it'})),
     ('flash', 'Flash an OS .syx with elkflash (--no-confirm --wait) in the background; returns a run_id. '
               'Hardware: claim, a passing emulator flash of the same file over the same OS, and an approval token.',
      S(unit=UNIT(), image={'type': 'string', 'req': True}, target=TARGET(), approval={'type': 'string'},
-       over=OVER(), build=EMU_BUILD())),
+       over=OVER(), build=EMU_BUILD(), second_try=AGAIN('a flash that sent nothing'),
+       accept_stock_cleared={'type': 'boolean', 'description': 'hardware: flash stock although the run\'s TELOS '
+                                                                'or /mods items are not shown gone (release then '
+                                                                'needs accept_stock_cleared too)'})),
     ('batch', 'Emulator only (Rytm, A4; Digitone, Digitakt at most 3 at a time): run a plan or a flash many times across variants, each run on a '
               'fresh emulator of its own, a few at a time, round by round in shuffled order; returns a '
               'run_id. status gives progress, then a line per variant (pass count, 95% range), Fisher p '
@@ -6406,11 +10332,15 @@ TOOLS = [
               'description': 'gate: the hardware plan files (up to %d), each run once' % GATE_PLANS_MAX},
        force={'type': 'boolean', 'description': 'gate: run plans whose pass still stands too'},
        stop={'type': 'string', 'description': 'a batch run_id: start no more of its runs'})),
-    ('steps', 'analogrun steps (tap, hold, keys, turn, cc, nrpn, note, wait, stats, shot NAME, send FILE [din], '
+    ('steps', 'analogrun steps (tap, hold, keys, turn, cc, nrpn, note, spp BEATS (Song Position Pointer F2 lsb msb, '
+              '0-16383 MIDI beats, USB only; Rytm, A4), wait, stats, shot NAME, send FILE [din], '
               'capture NAME S [any|none] [din], capture NAME.txt S [any|none] short [nrpn=CH:MSB:LSB[:VAL]] [cc=CH:NUM[:VAL]] [din] (notes/CCs/NRPNs, '
-              'analoghealth with short-capture), ping, save-project, save-kit...) on a unit or its emulator, any '
+              'analoghealth with short-capture; add realtime, realtime=noclock or rt=XX to keep real-time bytes F8-FF, '
+              'analoghealth with realtime-capture), ping, save-project, save-kit...) on a unit or its emulator, any '
               'local write policy applied; up to 2 min. din: over the unit\'s DIN MIDI (Rytm, A4; Digitone/Digitakt with a digirun.py that has --din; '
-              'hardware: units.X.din in config).',
+              'hardware: units.X.din in config). Reads run too, in the order given: version (product and OS), '
+              'data ls PATH, and on the Rytm and A4 telos info, telos list, expect-mods, expect-status and '
+              'expect-mods-file, as in a plan; mods, telos and data steps that write are refused here.',
      S(unit=UNIT(), target=TARGET(), steps={'type': 'string', 'req': True})),
     ('shot', 'Screenshot into this session\'s evidence folder.',
      S(unit=UNIT(), target=TARGET(), name={'type': 'string', 'description': 'bare .png or .bin name'})),
@@ -6420,7 +10350,8 @@ TOOLS = [
        record={'type': 'boolean'})),
     ('data', 'The data store (analogrun / digirun data): ls PATH (\'/\' gives the roots), get PATH (one object '
              'as Transfer stores it, into the evidence folder); put FILE into PATH, clear PATH, roundtrip PATH '
-             '(read, write back or to `to`, read back, compare). Writes ask the local write policy first and '
+             '(read, write back or to `to`, read back, compare); text /mods/NAME (Rytm, A4: a /mods file such as .status read '
+             'through modsgate as plain text, where get gives the stored, compressed object). Writes ask the local write policy first and '
              'keep a copy of what they replace; hardware needs the claim.',
      S(unit=UNIT(), target=TARGET(), op={'type': 'string', 'enum': list(DATA_OPS), 'req': True},
        path={'type': 'string', 'req': True}, name={'type': 'string', 'description': 'ls/get: bare file name for the result'},
@@ -6484,7 +10415,9 @@ D = None
 SECRET = None
 STARTED = time.time()                     # main() sets it again
 GATE = threading.Lock()                   # one hello at a time decides on a restart
-CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, elklock.__file__)]
+CODE = [os.path.abspath(f) for f in (__file__, batch.__file__, plancheck.__file__, modsteps.__file__, emuruntime.__file__,
+                                       ownerclear.__file__, headroom.__file__, handover.__file__, secondtry.__file__, plansections.__file__, failtypes.__file__, flashsettle.__file__,
+                                       elklock.__file__)]
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -6517,6 +10450,7 @@ class Handler(socketserver.StreamRequestHandler):
                     continue
                 name, args = req.get('tool'), req.get('args') or {}
                 t0, err, extra = time.time(), False, {}
+                CALL.failure = None                     # set by a call that types its failure (steps)
                 try:
                     if req.get('method') == 'answer':          # the person's answer, via the launcher
                         name, args = '(approval answer)', {k: req.get(k) for k in ('request', 'accept', 'fallback')}
@@ -6538,8 +10472,13 @@ class Handler(socketserver.StreamRequestHandler):
                     lines, err = ['fail: timed out after %s s' % e.timeout], True
                 except Exception as e:            # noqa: BLE001 - one line back, detail in the call log
                     lines, err = ['fail: %s: %s' % (type(e).__name__, e)], True
-                D.log_line({'session': s.sid, 'tool': name, 'args': args, 'error': err,
-                            'ms': int(1000 * (time.time() - t0)), 'lines': lines[:3]})
+                typed = getattr(CALL, 'failure', None)
+                CALL.failure = None
+                if typed and err and typed['line'] not in lines:
+                    lines = lines + [typed['line']]     # a steps call that ended on an error
+                D.log_line(dict({'session': s.sid, 'tool': name, 'args': args, 'error': err,
+                                 'ms': int(1000 * (time.time() - t0)), 'lines': lines[:3]},
+                                **({'failure': typed['record']} if typed else {})))
                 self.reply(dict({'id': req.get('id'), 'text': '\n'.join(lines), 'error': err}, **extra))
         finally:
             with D.lock:
@@ -6628,6 +10567,7 @@ def main():
                 'approvals_kept': len(D.open_goes())})
     threading.Thread(target=idle_watch, daemon=True).start()
     D.prune_emu_copies_soon()
+    D.prune_emu_copies_every()
     if CFG['keep_awake']:
         threading.Thread(target=awake_watch, daemon=True).start()
     try:

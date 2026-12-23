@@ -53,6 +53,134 @@ class Rules(unittest.TestCase):
         lines = plancheck.go_lines(r)
         self.assertIn('evidence: [look]', lines[0])
 
+    def test_drive_put_needs_its_wait_in_the_same_part(self):
+        ok = GOOD + '[upload]\nsay proves works: it ends cut\ndrive-put /a.wav "/~T U/~T A"\ntap YES\n' \
+                    'wait 3\ndrive-put-wait 30 cut\n'
+        self.assertEqual(check(ok)['errors'], [])
+        self.assertIn(('upload', 'works'), check(ok)['proves'])      # drive-put-wait is an assertion
+        cases = {
+            'no wait': GOOD + '[u]\nsay proves evidence: x\ndrive-put /a.wav "/~T U/~T A"\n',
+            'wait alone': GOOD + '[u]\nsay proves works: x\ndrive-put-wait 3\n',
+            'two at once': GOOD + '[u]\nsay proves works: x\ndrive-put /a.wav "/~T U/~T A"\n'
+                                  'drive-put /a.wav "/~T U/~T B"\ndrive-put-wait 3\n',
+            'across a power cycle': GOOD + '[u]\nsay proves works: x\ndrive-put /a.wav "/~T U/~T A"\n'
+                                           'power-cycle\ndrive-put-wait 3\n',
+            'across a mods step': GOOD + '[u]\nsay proves works: x\ndrive-put /a.wav "/~T U/~T A"\n'
+                                         'expect-mods 1 loaded\ndrive-put-wait 3\n',
+        }
+        for why, text in cases.items():
+            with self.subTest(why=why):
+                self.assertTrue(any('drive-put' in e for e in check(text)['errors']), check(text)['errors'])
+
+    def test_telos_read_loop_needs_its_stop_in_the_same_part(self):
+        ok = GOOD + '[save under reads]\nsay proves works: the save ends, reads kept answered\n' \
+                    'telos-read-loop .status every=200\ntap YES\nwait 3\nexpect-screen built 20 settle\n' \
+                    'telos-read-loop-stop min=5 max-gap=10\n'
+        self.assertEqual(check(ok)['errors'], [])
+        self.assertIn(('save under reads', 'works'), check(ok)['proves'])
+        loop = 'telos-read-loop .status\n'
+        cases = {
+            'no stop': GOOD + '[u]\nsay proves evidence: x\n' + loop,
+            'stop alone': GOOD + '[u]\nsay proves works: x\ntelos-read-loop-stop\n',
+            'two at once': GOOD + '[u]\nsay proves works: x\n' + loop + 'telos-read-loop .build\n'
+                                  'telos-read-loop-stop\n',
+            'across a power cycle': GOOD + '[u]\nsay proves works: x\n' + loop + 'power-cycle\ntelos-read-loop-stop\n',
+            'across a mods step': GOOD + '[u]\nsay proves works: x\n' + loop + 'telos read .build\n'
+                                         'telos-read-loop-stop\n',
+            'beside a drive-put': GOOD + '[u]\nsay proves works: x\ndrive-put /a.wav "/~T U/~T A"\n' + loop +
+                                  'telos-read-loop-stop\ndrive-put-wait 3\n',
+            'in on fail': GOOD + '[on fail]\n' + loop + 'telos-read-loop-stop\n',
+        }
+        for why, text in cases.items():
+            with self.subTest(why=why):
+                self.assertTrue(any('telos-read-loop' in e for e in check(text)['errors']), check(text)['errors'])
+
+    def test_spp_beats_is_one_integer_0_to_16383(self):
+        for good in ('spp 0', 'spp 1', 'spp 127', 'spp 128', 'spp 16383', 'spp 0x3FFF'):
+            self.assertIsNone(plancheck.spp_error(good.split()), good)
+        for bad, why in (('spp -1', '0..16383'), ('spp 16384', '0..16383'), ('spp 1.5', 'an integer'),
+                         ('spp x', 'an integer'), ('spp', 'needs BEATS'), ('spp 1 2', 'one number'),
+                         ('spp 4 din', 'USB only')):
+            self.assertIn(why, plancheck.spp_error(bad.split()) or '', bad)
+        self.assertIn('spp', plancheck.WRITE_OPS)
+
+    def test_a_bad_spp_step_is_refused(self):
+        plan = GOOD.replace('cc 1 10 64', 'cc 1 10 64\nspp 96')
+        self.assertEqual(check(plan)['errors'], [])
+        for bad in ('spp -1', 'spp 16384', 'spp 2.5', 'spp'):
+            r = check(GOOD.replace('cc 1 10 64', bad))
+            self.assertTrue(any(e.startswith('[set the value] spp') for e in r['errors']), (bad, r['errors']))
+            # an emulator plan is checked for it too
+            r = check(GOOD.replace('cc 1 10 64', bad), emulator=True)
+            self.assertEqual(len(r['errors']), 1, (bad, r['errors']))
+
+    def test_tap_noreply_and_try_words(self):
+        for good in ('tap-noreply YES', 'tap-noreply YES 120', 'tap-noreply DOWN 0x40'):
+            self.assertIsNone(plancheck.tap_noreply_error(good.split()), good)
+        for bad, why in (('tap-noreply', 'KEY [MS]'), ('tap-noreply YES 1 2', 'KEY [MS]'),
+                         ('tap-noreply YES long', 'MS is a number')):
+            self.assertIn(why, plancheck.tap_noreply_error(bad.split()) or '', bad)
+        for good in ('try ping', 'try shot crash.png', 'try dump 0x4565fca8 348 k1.bin', 'try stats',
+                     'try peek-set x.txt'):
+            self.assertIsNone(plancheck.try_error(good.split()), good)
+        for bad in ('try', 'try tap NO', 'try cc 1 7 100', 'try try ping', 'try expect-screen x 1'):
+            self.assertIn('STEP is a readout', plancheck.try_error(bad.split()) or '', bad)
+        self.assertIn('tap-noreply', plancheck.KEY_OPS)
+        self.assertIn('tap-noreply', plancheck.WRITE_OPS)
+        self.assertIn('try', plancheck.READOUT_OPS)
+
+    CRASH = GOOD + '''[crash]
+say proves evidence: the key stops the firmware
+expect-screen crash-row 1 rows=8-15
+tap-noreply YES
+wait 4
+try shot crash.png
+try ping
+try dump 0x4565fca8 348 k1.bin
+say no answer expected
+listen the unit is silent allowed: none needs: nothing
+'''
+
+    def test_after_tap_noreply_only_try_say_wait_listen(self):
+        r = check(self.CRASH)
+        self.assertEqual(r['errors'], [])
+        self.assertTrue(any('[crash] tap-noreply YES: a key expected to stop the firmware' in f for f in r['flags']),
+                        r['flags'])
+        for bad in ('ping', 'shot x.png', 'tap NO', 'dump 0x40000000 4 a.bin', 'expect-screen home 2', 'cc 1 7 1',
+                    'tap-noreply NO'):
+            r = check(self.CRASH + bad + '\n')
+            self.assertTrue(any(e.startswith('[crash] %s after tap-noreply in [crash]' % ' '.join(bad.split()[:3]))
+                                for e in r['errors']), (bad, r['errors']))
+            # emulator plans too: the runner would wait on a unit that no longer answers
+            self.assertEqual(len(check(self.CRASH + bad + '\n', emulator=True)['errors']), 1, bad)
+        # into later sections and [on fail] sections too
+        r = check(self.CRASH + '[next]\nsay proves evidence: x\nshot x.png\n')
+        self.assertTrue(any('[next] shot x.png after tap-noreply in [crash]' in e for e in r['errors']), r['errors'])
+        r = check(self.CRASH + '[on fail]\nping\n')
+        self.assertTrue(any('[on fail] ping after tap-noreply' in e for e in r['errors']), r['errors'])
+        self.assertEqual(check(self.CRASH + '[on fail]\ntry ping\n')['errors'], [])
+
+    def test_a_power_cycle_or_replug_ends_the_dead_stretch(self):
+        for end in ('power-cycle', 'replug-usb'):
+            r = check(self.CRASH + '%s\nping\nexpect-screen home 2\n' % end)
+            self.assertEqual([e for e in r['errors'] if 'tap-noreply' in e], [], (end, r['errors']))
+
+    def test_try_is_no_assertion(self):
+        r = check(GOOD + '[alive]\nsay proves works: the unit answers\ntry ping\n')
+        self.assertTrue(any('[alive] says it proves works but has no machine assertion' in e for e in r['errors']),
+                        r['errors'])
+        self.assertFalse(plancheck.is_assert(['try', 'ping']))
+        self.assertEqual(check(GOOD + '[alive]\nsay proves works: the unit answers\nping\n')['errors'], [])
+
+    def test_tap_noreply_and_try_are_rytm_and_a4_only(self):
+        for unit in ('rytm', 'a4'):
+            self.assertEqual(check(self.CRASH, unit=unit)['errors'], [], unit)
+        r = check(self.CRASH, unit='digitone')
+        self.assertTrue(any('tap-noreply: the digitone runner has no tap-noreply or try' in e for e in r['errors']),
+                        r['errors'])
+        self.assertTrue(any('try: the digitone runner has no' in e for e in r['errors']), r['errors'])
+        self.assertTrue(check(GOOD + '[on fail]\ntry ping\n', unit='digitone', emulator=True)['errors'])
+
     def test_no_start_check_is_refused(self):
         r = check(GOOD.replace('expect-screen home 2 rows=0-6', 'ping'))
         self.assertTrue(any('no start check' in e for e in r['errors']), r['errors'])
@@ -60,6 +188,21 @@ class Rules(unittest.TestCase):
     def test_a_write_before_the_first_check_is_refused(self):
         r = check('[start]\nnrpn 1 1 35 5376\nexpect-screen home 2\n' + GOOD.split('[set the value]')[1].join(['[set the value]', '']))
         self.assertTrue(any('before the first expect-screen' in e for e in r['errors']), r['errors'])
+
+    def test_an_on_fail_section_reads_last_and_needs_no_proves_line(self):
+        readout = '[on fail: hang readout]\ndump 0x40000000 4 a.bin\nshot hang.png\nstats\n'
+        r = check(GOOD + readout)
+        self.assertEqual(r['errors'], [])
+        self.assertEqual(r['proves'][-1], ('on fail: hang readout', 'readout'))
+        self.assertTrue(any('[on fail: hang readout] run only after a failure' in f for f in r['flags']), r['flags'])
+        self.assertIn('readout: [on fail: hang readout]', plancheck.go_lines(r)[0])
+        r = check(GOOD + '[on fail]\ntap NO\nnrpn 1 1 35 5376\n')
+        self.assertTrue(any('[on fail] has nrpn, tap: an [on fail] section reads only' in e for e in r['errors']),
+                        r['errors'])
+        r = check(GOOD + readout + '[later]\nsay proves evidence: x\nshot x.png\n')
+        self.assertTrue(any('[later] comes after an [on fail] section' in e for e in r['errors']), r['errors'])
+        self.assertFalse(plancheck.on_fail('on failure'))
+        self.assertTrue(plancheck.on_fail('On fail'))
 
     def test_a_section_must_say_what_it_proves(self):
         r = check(GOOD.replace('say proves evidence: a shot for the person\n', ''))
@@ -84,6 +227,15 @@ class Rules(unittest.TestCase):
         self.assertEqual(check(base + 'capture k.txt 2 short cc=1:20\n')['errors'], [])
         self.assertEqual(check(base + 'capture k.txt 2 any short\n')['errors'], [])
         self.assertTrue(check(base + 'capture k.txt 2 short\n')['errors'])
+
+    def test_real_time_capture(self):
+        base = '[start]\nexpect-screen home\n[c]\nsay proves works: transport out\ntap PLAY\n'
+        self.assertEqual(check(base + 'capture t.txt 2 rt=FA realtime=noclock din\n')['errors'], [])
+        self.assertEqual(check(base + 'capture t.txt 2 any short realtime\n')['errors'], [])
+        self.assertTrue(check(base + 'capture t.txt 2 short realtime\n')['errors'])     # no assertion
+        self.assertTrue(check(base + 'capture t.txt 2 rt=F7\n')['errors'])
+        self.assertTrue(check(base + 'capture t.txt 2 any realtime=clock\n')['errors'])
+        self.assertTrue(check(base + 'capture t.txt 2 rt=F8 realtime=noclock\n')['errors'])
 
     def test_a_flash_plan_needs_no_start_check(self):
         r = check('[home screen]\nwait 2\nshot home.png\n', flash='/os/stock.syx', stock=True,
@@ -295,6 +447,44 @@ class BootState(unittest.TestCase):
         flags = plancheck.check(steps)['flags']
         self.assertTrue(any('leaves boot state changed (/mods/active)' in f for f in flags), flags)
         self.assertFalse(any('boot state' in f for f in plancheck.check(parse(GOOD))['flags']))
+
+
+class ModsSetSave(unittest.TestCase):
+    """A slot saved under one mod set, loaded after a TELOS restart changed it (KB Rytm T734)."""
+    SAVE = 'save-project 121 "~T NEW" GLOBAL,YES'
+    MODS = ['telos put "~T a.elemod" on', 'telos restart', 'expect-mods 1 loaded a']
+    LOAD = ['keys GLOBAL,YES', 'expect-screen proceed-with-loading 2 rows=21-44']
+
+    def flags(self, steps):
+        return plancheck.mods_set_save_flags(steps)
+
+    def test_saved_before_the_restart_then_a_load(self):
+        f = self.flags([('save', [self.SAVE]), ('mods', self.MODS), ('load', self.LOAD)])
+        self.assertEqual(len(f), 1, f)
+        self.assertIn('slot 121 was saved in [save]', f[0])
+        self.assertIn('LOAD PROJECT MODS AND RESTART', f[0])
+        self.assertIn('[load] loads a project after [mods]', f[0])
+        self.assertTrue(any('slot 121' in x for x in plancheck.check(
+            parse(GOOD) + [('save', [self.SAVE]), ('mods', self.MODS), ('load', self.LOAD)])['flags']))
+
+    def test_saved_again_after_the_restart(self):
+        self.assertEqual(self.flags([('save', [self.SAVE]), ('mods', self.MODS), ('resave', [self.SAVE]),
+                                     ('load', self.LOAD)]), [])
+
+    def test_no_load_after_the_restart(self):
+        self.assertEqual(self.flags([('save', [self.SAVE]), ('mods', self.MODS), ('look', ['shot x.png'])]), [])
+
+    def test_a_restart_that_changes_nothing(self):
+        self.assertEqual(self.flags([('save', [self.SAVE]), ('again', ['telos restart']), ('load', self.LOAD)]), [])
+
+    def test_saved_after_the_change_then_a_cleanup(self):
+        cleanup = ['telos set "~T a.elemod" off', 'telos restart']
+        self.assertEqual(self.flags([('mods', self.MODS), ('save', [self.SAVE]), ('load', self.LOAD),
+                                     ('cleanup', cleanup)]), [])
+
+    def test_once_per_slot(self):
+        f = self.flags([('save', [self.SAVE]), ('mods', self.MODS), ('load', self.LOAD), ('load2', self.LOAD)])
+        self.assertEqual(len(f), 1, f)
 
 
 if __name__ == '__main__':

@@ -14,6 +14,14 @@ person = "the person at this PC"
 # How many emulators batches (the batch tool) may run at once on this PC, across sessions.
 # batch_max_emulators = 8
 
+# The bulky folders, for a drive with room: each session's emulator folder (a card copy of ~1 GB, its
+# flash) and the setup snapshots. Default: emulators and snapshots in the data folder (ELKBENCH_DIR).
+# A session's emulator folder goes once its emulator stops and its client has exited; of those whose
+# session the daemon has not seen since it started, the newest emulator_keep (default 4) stay.
+# emulators_dir = 'D:\elkbench\emulators'
+# snapshots_dir = 'D:\elkbench\snapshots'
+# emulator_keep = 4
+
 # Where evidence goes when a unit sets no `evidence` of its own: <root>\<unit>\runs.
 # Default: Documents\elkbench.
 # evidence_root = 'C:\Users\me\Documents\elkbench'
@@ -21,6 +29,33 @@ person = "the person at this PC"
 # Refuse hardware calls unless analoghealth has a local write policy installed (its
 # writepolicy.py: ANALOGHEALTH_POLICY, else policy.py in %LOCALAPPDATA%\analoghealth).
 # require_write_policy = false
+
+# Let a go allow handovers on a unit: with `handover: true` in approve_plan the go says that a run may
+# pause at an unexpected state for its session to look, send a few steps by hand and go on (at most 3
+# times a run, 15 min each; the result is then PASS AFTER RECOVERY, no pass). Off: a unit run stops at
+# its first failure, and such a go is refused. Emulator runs take run_plan's handover without this.
+# handover_on_units = false
+
+# Let a stopped unit run cost no new go (secondtry.py): `second_try: true` in approve_plan adds the lines
+# that a plan ending in FAIL may run once more under the same go (its test slots emptied first), that a
+# flash proven to have sent nothing is tried once more, and that a flash sent whole with no OS after it
+# is settled by a power cycle by hand; and `hold` keeps the claim up to 30 min after a stop, to ask for
+# an addition. Off: a stopped run ends as always, such a go and `hold` are refused.
+# second_try_on_units = false
+
+# Let plans with independent, always and recover sections run on a unit (plansections.py): a run may then go on
+# after a failed independent check, and cleanup runs after a failure. Off: such a plan runs in the emulator only,
+# and a go for it is refused.
+# plan_sections_on_units = false
+
+# Whether a flash whose flasher gave up passes once the flashed OS has been read back twice. false: it
+# stays failed, with the OS on record.
+# late_flash_passes = true
+
+# The restore lock: a unit that a flash left on another OS than stock or its `rest` file can be claimed
+# only by the session that left it so, and only for the restore, until its rest OS is back or the person
+# clears it (elklock/README.md). elklock reads this too.
+# restore_lock = false
 
 # The built-in emulator starts (<folder>\<unit>\<start>.txt, emulator-only plans): a hardware
 # plan is also gated from these. Default: starts\ in this folder, which follows the example write

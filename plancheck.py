@@ -27,22 +27,59 @@ What a plan must carry (see docs/testing-practices.md, "Plan checker and templat
   `dirty`, `testslot`, `occupied`). Where the unit has built-in starts, the first section needs
   one: a start check that has never been seen to fail is not yet a check. Each start is named
   in one section at most.
+- **A readout after a failure (`[on fail ...]`).** Sections whose name starts with `on fail`
+  come last and hold only read-only steps (dump, peek-set, stats, ping, shot, wait, say). The
+  runner runs them only when an earlier section failed, at once, and they never change the
+  verdict, so they need no `say proves` line. A passing emulator run never runs them: a failing control does.
+- **Optional sections** (`[independent NAME]`, `[always NAME]`, `[recover NAME]`): plansections.py.
+- **A scripted host in the emulator (`runtime-start SCRIPT [ARGS]` ... `runtime-wait SECS`).**
+  elkbench runs SCRIPT (a .py file in the plan's folder or below it) as the host on the emulator's
+  USB MIDI port, through a proxy that hands it the box's SysEx with the runtime head (F0 7D 45 58)
+  and the plan's other steps everything else. `runtime-wait` passes when the script exits 0 within
+  SECS s: a machine assertion. Emulator only: a hardware go or run refuses a plan with them, so a
+  feature proved only this way is a named gap on the unit. Each start has its wait, with no power
+  cycle, replug or mods step between; never in the setup or a (hardware) section.
+- **A key that stops the firmware (`tap-noreply KEY`).** After it, until the next `power-cycle` or
+  `replug-usb`, the unit is expected not to answer: only `try` readouts (`try ping`, `try dump ...`,
+  `try shot ...`), `say`, `wait` and `listen` may follow. A `try` readout logs "no answer" instead of
+  failing, so it is a readout, never a machine assertion. Rytm and A4 (analogrun) only.
 """
 import os
 import shlex
 
 import modsteps
+import plansections
 
 PROVES = ('setup', 'set-and-kept', 'works', 'evidence')
 # steps whose failure stops the run: machine assertions
-ASSERT_OPS = ('expect-screen', 'audio-dropouts', 'audio-compare', 'stats', 'ping', 'expect-mods')
+ASSERT_OPS = ('expect-screen', 'audio-dropouts', 'audio-compare', 'stats', 'ping', 'expect-mods', 'expect-status',
+              'drive-put-wait', 'mods-clear-refused', 'telos', 'mods-backup', 'expect-mods-file',
+              'runtime-wait',         # runtime-wait: the scripted runtime's exit 0 (emulator only)
+              'telos-read-loop-stop')  # the background TELOS READ loop's verdict (analogrun telosread.py)
 # steps that change what the unit holds or a value on it (keys only move through the UI)
-WRITE_OPS = ('save-project', 'save-kit', 'send', 'cc', 'nrpn', 'note', 'bend', 'at', 'turn', 'pad', 'padplay',
-             'mods-put', 'mods-active', 'mods-remove')
+WRITE_OPS = ('save-project', 'save-kit', 'send', 'cc', 'nrpn', 'note', 'bend', 'at', 'pc', 'spp', 'turn', 'pad',
+             'padplay', 'mods-put', 'mods-active', 'mods-remove', 'tap-noreply', 'drive-put',
+             'mods-clear-refused', 'telos', 'mods-plant-armed', 'runtime-start')
 # steps that need a remote-key path in the OS (analoghealth, or a remote-only build)
-KEY_OPS = ('tap', 'hold', 'release', 'keys', 'turn', 'pad', 'padplay')
+KEY_OPS = ('tap', 'hold', 'release', 'keys', 'turn', 'pad', 'padplay', 'tap-noreply')
 # steps that only move through menus or look: nothing between a save and a check but these
 LOOK_OPS = ('tap', 'keys', 'wait', 'shot', 'hold', 'release', 'say')
+# an [on fail] section's steps (analoghealth testplan's READOUT_OPS): they read and change nothing
+READOUT_OPS = ('dump', 'peek-set', 'stats', 'ping', 'shot', 'wait', 'say', 'try')
+# the readouts a `try` step may wrap (analogrun's TRY_OPS): a timeout is logged, not a failure
+TRY_OPS = ('ping', 'dump', 'peek-set', 'stats', 'shot')
+# what may follow a `tap-noreply` until the next power cycle or USB replug: the unit is expected dead
+AFTER_NOREPLY = ('try', 'say', 'wait', 'listen', 'power-cycle', 'replug-usb')
+# the steps that end a part of a plan where the unit's connection starts again
+PART_ENDS = ('power-cycle', 'replug-usb')
+# the units whose runner (analogrun) has tap-noreply and try
+NOREPLY_UNITS = ('rytm', 'a4')
+
+
+def on_fail(name):
+    """An [on fail ...] section, run by testplan only after a failure."""
+    w = name.lower()
+    return w == 'on fail' or (w.startswith('on fail') and not (w[7].isalnum() or w[7] == '_'))
 
 
 def words(line):
@@ -52,13 +89,219 @@ def words(line):
         return line.split()
 
 
+def spp_error(w):
+    """Why an `spp BEATS` step's words `w` are wrong, or None. BEATS is one integer 0..16383 (MIDI
+    beats, 16th notes), read as the runner reads it (int(x, 0): 0x.. too); USB only, no din."""
+    if len(w) < 2:
+        return 'spp needs BEATS, a number 0..16383'
+    if len(w) > 2:
+        return 'spp takes one number, BEATS 0..16383 (USB only, no din): %r' % ' '.join(w)
+    try:
+        beats = int(w[1], 0)
+    except ValueError:
+        return 'spp BEATS is an integer 0..16383, not %r' % w[1]
+    if not 0 <= beats <= 16383:
+        return 'spp BEATS is 0..16383 (MIDI beats, 16th notes), not %d' % beats
+    return None
+
+
+def tap_noreply_error(w):
+    """Why a `tap-noreply KEY [MS]` step's words are wrong, or None."""
+    if not 2 <= len(w) <= 3:
+        return 'tap-noreply KEY [MS]: one key, and the tap length in ms if not the default: %r' % ' '.join(w)
+    if len(w) == 3:
+        try:
+            int(w[2], 0)
+        except ValueError:
+            return 'tap-noreply KEY [MS]: MS is a number, not %r' % w[2]
+    return None
+
+
+def try_error(w):
+    """Why a `try STEP...` step's words are wrong, or None: STEP is a readout (TRY_OPS), whose own
+    words must pass their check."""
+    if len(w) < 2 or w[1].lower() not in TRY_OPS:
+        return 'try STEP...: STEP is a readout (%s), not %r' % (', '.join(TRY_OPS), ' '.join(w[1:]) or 'nothing')
+    return arg_error(w[1:])
+
+
+# step -> its argument check: (words) -> why the runner would refuse them, or None
+ARG_CHECKS = {'spp': spp_error, 'tap-noreply': tap_noreply_error, 'try': try_error}
+
+
+def arg_error(w):
+    """Why a step's words `w` are refused by its ARG_CHECKS entry, or None."""
+    check = ARG_CHECKS.get(w[0].lower()) if w else None
+    return check(w) if check else None
+
+
+def arg_errors(steps):
+    """-> ['[section] why'] for steps whose arguments their runner would refuse (ARG_CHECKS)."""
+    out = []
+    for name, lines in steps:
+        for l in lines:
+            why = arg_error(words(l))
+            if why:
+                out.append('[%s] %s' % (name, why))
+    return out
+
+
+def noreply_rules(steps, unit):
+    """-> (errors, flags) for `tap-noreply` and `try`: only on the units analogrun drives, and after
+    a tap-noreply only AFTER_NOREPLY steps until the next power cycle or USB replug (the unit is
+    expected not to answer; [on fail] sections too)."""
+    errors, flags, dead = [], [], None
+    for name, lines in steps:
+        for l in lines:
+            w = words(l)
+            if not w:
+                continue
+            op = w[0].lower()
+            if op in ('tap-noreply', 'try') and unit not in NOREPLY_UNITS:
+                errors.append('[%s] %s: the %s runner has no tap-noreply or try (Rytm and A4 only)' % (name, op, unit))
+            if op in PART_ENDS:
+                dead = None
+            elif dead and op not in AFTER_NOREPLY:
+                errors.append('[%s] %s after tap-noreply in [%s]: the unit is expected not to answer until a '
+                              'power-cycle or replug-usb; read it with try (%s) only'
+                              % (name, ' '.join(w[:3]), dead, ', '.join('try ' + x for x in TRY_OPS)))
+            if op == 'tap-noreply':
+                dead = name
+                flags.append('[%s] tap-noreply %s: a key expected to stop the firmware; after it only try '
+                             'readouts, which log no answer instead of failing' % (name, ' '.join(w[1:])))
+    return errors, flags
+
+
+def drive_put_rules(steps):
+    """-> errors for `drive-put` (a +Drive upload in the background, analogrun's driveput.py): each
+    is followed by its `drive-put-wait` within the same part of the plan (the runner's process ends
+    at a power-cycle, replug-usb or elkbench's own mods steps, and the upload with it), one at a
+    time, and not in an [on fail] section; a drive-put-wait needs a drive-put before it."""
+    errors, open_ = [], None
+    for name, lines in steps:
+        for l in lines:
+            w = words(l)
+            if not w:
+                continue
+            op = w[0].lower()
+            if op == 'drive-put':
+                if on_fail(name):
+                    errors.append('[%s] drive-put: an [on fail] section reads only' % name)
+                if open_:
+                    errors.append('[%s] drive-put while the one in [%s] runs: drive-put-wait first'
+                                  % (name, open_))
+                open_ = name
+            elif op == 'drive-put-wait':
+                if not open_:
+                    errors.append('[%s] drive-put-wait with no drive-put before it' % name)
+                open_ = None
+            elif open_ and (op in PART_ENDS or op in modsteps.OPS):
+                errors.append('[%s] %s while the drive-put in [%s] runs: the runner (and the upload) ends '
+                              'there; drive-put-wait before it' % (name, op, open_))
+                open_ = None
+    if open_:
+        errors.append('[%s] drive-put with no drive-put-wait after it: say how it must end '
+                      '(drive-put-wait S completed|cut|error|any)' % open_)
+    return errors
+
+
+# Drive Loader steps that change which mods the next boot links (/mods/active), and the restarts after them
+SET_CHANGES = ('put', 'set', 'delete', 'format', 'store-send', 'link', 'unlink')
+LOADS = ('proceed-with-load', 'save-before-load')
+
+
+def mods_set_save_flags(steps):
+    """-> flags for a project saved under one mod set and loaded after a TELOS restart changed the
+    set. Once /mods/.store exists (every unit after its first +Drive link: only FORMAT removes it)
+    the Drive Loader records each save's mod list per slot, and LOAD FROM a slot whose list is not
+    the running one asks LOAD PROJECT MODS AND RESTART? Y/N. A fresh emulator card has no .store,
+    so it records nothing and never asks (KB Rytm T734, 2026-12-21). A plan cannot be seen to name
+    the slot a LOAD FROM reads (raw keys), so this flags each slot saved (save-project N) before a
+    set-changing restart, not saved again after it, when a project load (an expect-screen named
+    proceed-with-load* or save-before-load*) follows that restart."""
+    flags, gen, changed, saved, restart_at = [], 0, False, {}, None
+    for name, lines in steps:
+        if on_fail(name):
+            continue
+        for l in lines:
+            w = words(l)
+            if not w:
+                continue
+            op = w[0].lower()
+            sub = w[1].lower() if len(w) > 1 else ''
+            if op == 'telos' and sub in SET_CHANGES:
+                changed = True
+            elif op == 'mods-active':
+                changed = True
+            elif op == 'telos' and sub == 'restart':
+                if changed:
+                    gen, changed, restart_at = gen + 1, False, name
+            elif op == 'save-project' and len(w) > 1:
+                saved[w[1]] = (gen, name)
+            elif op == 'expect-screen' and len(w) > 1 and any(k in w[1].lower() for k in LOADS) and gen:
+                for slot, (g, where) in sorted(saved.items()):
+                    if g < gen:
+                        flags.append('[%s] loads a project after [%s] changed the mods by a TELOS restart, and slot '
+                                     '%s was saved in [%s] under the set before: on a used +Drive (the unit, the '
+                                     'used-drive emulator card) LOAD FROM %s asks LOAD PROJECT MODS AND RESTART? '
+                                     'Y/N. Save %s again after the restart' % (name, restart_at, slot, where, slot,
+                                                                              slot))
+                        saved[slot] = (gen, where)       # once per slot and set
+    return flags
+
+
+def read_loop_rules(steps):
+    """-> errors for `telos-read-loop NAME [every=MS]` (TELOS READ of a Drive Loader file in the
+    background, analogrun's telosread.py, protocol-2 loaders): each is followed by its
+    `telos-read-loop-stop [min=N] [max-gap=S]` (the machine assertion) within the same part of the
+    plan (the runner's process ends at a power-cycle, replug-usb or elkbench's own mods steps, and
+    the loop with it), one at a time, not beside a drive-put, not in an [on fail] section; a stop
+    needs a loop before it."""
+    errors, open_, put = [], None, None
+    for name, lines in steps:
+        for l in lines:
+            w = words(l)
+            if not w:
+                continue
+            op = w[0].lower()
+            if op == 'drive-put':
+                if open_:
+                    errors.append('[%s] drive-put while the telos-read-loop in [%s] runs: one background '
+                                  'job on the port at a time' % (name, open_))
+                put = name
+            elif op == 'drive-put-wait':
+                put = None
+            elif op == 'telos-read-loop':
+                if on_fail(name):
+                    errors.append('[%s] telos-read-loop: an [on fail] section has no background jobs' % name)
+                if open_:
+                    errors.append('[%s] telos-read-loop while the one in [%s] runs: telos-read-loop-stop first'
+                                  % (name, open_))
+                if put:
+                    errors.append('[%s] telos-read-loop while the drive-put in [%s] runs: drive-put-wait first'
+                                  % (name, put))
+                open_ = name
+            elif op == 'telos-read-loop-stop':
+                if not open_:
+                    errors.append('[%s] telos-read-loop-stop with no telos-read-loop before it' % name)
+                open_ = None
+            elif open_ and (op in PART_ENDS or op in modsteps.OPS):
+                errors.append('[%s] %s while the telos-read-loop in [%s] runs: the runner (and the loop) ends '
+                              'there; telos-read-loop-stop before it' % (name, op, open_))
+                open_ = None
+    if open_:
+        errors.append('[%s] telos-read-loop with no telos-read-loop-stop after it: the stop is what judges it '
+                      '(telos-read-loop-stop [min=N] [max-gap=S])' % open_)
+    return errors
+
+
 def is_assert(w):
     if not w:
         return False
     op = w[0].lower()
-    if op == 'capture':                      # capture FILE S [any|none] [short] [nrpn=..] [cc=..] [din]
+    if op == 'capture':      # capture FILE S [any|none] [short] [realtime[=noclock]] [nrpn=..] [cc=..] [rt=XX] [din]
         return (len(w) > 3 and w[3].lower() in ('any', 'none')
-                or any(x.lower().startswith(('nrpn=', 'cc=')) for x in w[3:]))
+                or any(x.lower().startswith(('nrpn=', 'cc=', 'rt=')) for x in w[3:]))
     return op in ASSERT_OPS
 
 
@@ -149,6 +392,17 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
     -> dict(errors=[...], flags=[...], proves=[(section, kind)], contrasts=[(section, start, why)])."""
     errors, flags, proves = [], [], []
     contrasts = contrasts_of(steps)
+    errors += arg_errors(steps)
+    e, f = plansections.check(steps, unit, here)
+    errors += e
+    flags += f
+    steps = plansections.flow(steps)     # the rules below follow a run, and recover sections are no part of one
+    errors += drive_put_rules(steps)
+    errors += read_loop_rules(steps)
+    e, f = noreply_rules(steps, unit)
+    errors += e
+    flags += f
+    flags += mods_set_save_flags(steps)
     if emulator:
         return dict(errors=errors, flags=flags, proves=proves, contrasts=contrasts)
     left = boot_state(steps)
@@ -180,10 +434,51 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
                               'anything is written' % ' '.join(w[:3]))
                 break
 
-    # 2. what each section proves
+    # real-time capture words (analoghealth realtime-capture): caught here, not mid-run
+    for name, w in all_words:
+        if not w or w[0].lower() != 'capture':
+            continue
+        for x in w[2:]:
+            lx = x.lower()
+            if lx.startswith('realtime') and lx not in ('realtime', 'realtime=noclock'):
+                errors.append('[%s] %s: give realtime or realtime=noclock' % (name, x))
+            elif lx.startswith('rt='):
+                try:
+                    b = int(lx[3:], 16)
+                except ValueError:
+                    b = -1
+                if not 0xF8 <= b <= 0xFF:
+                    errors.append('[%s] %s: give rt=XX, a real-time byte F8-FF in hex (FA start, FB continue, '
+                                  'FC stop)' % (name, x))
+                elif b == 0xF8 and 'realtime=noclock' in [y.lower() for y in w[2:]]:
+                    errors.append('[%s] rt=F8 asks for clock, which realtime=noclock drops' % name)
+
+    # 2. what each section proves; [on fail] sections come last and only read
+    readouts = [i for i, (name, _) in enumerate(steps) if on_fail(name)]
+    if readouts and readouts != list(range(len(steps) - len(readouts), len(steps))):
+        errors.append('[%s] comes after an [on fail] section: those come last' % next(
+            steps[i][0] for i in range(readouts[0], len(steps)) if i not in readouts))
+    if readouts and readouts[0] == 0:
+        errors.append('[%s] is the first section: an [on fail] section reads after the steps before it'
+                      % steps[0][0])
+    for i in readouts:
+        name, lines = steps[i]
+        bad = sorted({words(l)[0].lower() for l in lines if words(l) and words(l)[0].lower() not in READOUT_OPS})
+        if bad:
+            errors.append('[%s] has %s: an [on fail] section reads only (%s)'
+                          % (name, ', '.join(bad), ', '.join(READOUT_OPS)))
+    if readouts and readouts[0] > 0:
+        flags.append('%s run only after a failure: a passing emulator run never runs them, so a control that '
+                     'fails before them shows they work' % ', '.join('[%s]' % steps[i][0] for i in readouts))
     for i, (name, lines) in enumerate(steps):
         if i == 0:
             proves.append((name, 'start'))
+            continue
+        if i in readouts:
+            proves.append((name, 'readout'))
+            continue
+        if plansections.kind(name) == 'always':
+            proves.append((name, 'cleanup'))
             continue
         kind = proves_of(lines)
         if flash_only and not kind:
@@ -197,7 +492,8 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
             errors.append('[%s] proves %r: KIND is one of %s' % (name, kind, ', '.join(PROVES)))
         elif kind in ('set-and-kept', 'works') and not has:
             errors.append('[%s] says it proves %s but has no machine assertion (expect-screen, '
-                          'capture any/none, audio-compare, audio-dropouts, stats, ping, expect-mods): a shot alone is '
+                          'capture any/none, audio-compare, audio-dropouts, stats, ping, expect-mods, expect-status, '
+                          'expect-mods-file): a shot alone is '
                           'judged by eye, so mark it evidence or add a check' % (name, kind))
         elif kind == 'evidence' and not flash_only:
             flags.append('[%s] judged by eye (evidence: shots only)' % name)
@@ -241,17 +537,17 @@ def check(steps, unit='rytm', refs=None, flash=None, stock=False, emulator=False
                       'before the flash; its emulator pass is of that transition, booted on that file)'
                       % os.path.basename(flash))
     if flash and stock:
-        bad = sorted({w[0].lower() for _, w in all_words if w and w[0].lower() in KEY_OPS + ('dump', 'stats')})
+        bad = sorted({w[0].lower() for _, w in all_words if w and w[0].lower() in KEY_OPS + ('dump', 'peek-set', 'stats')})
         if bad:
             errors.append('the plan flashes the stock OS and then uses %s: stock has no remote keys or '
                           'reads; flash a build with analoghealth, or a remote-only build' % ', '.join(bad))
     # 5b. Drive Loader steps (modsteps.py): parse, none after a stock flash, expect-mods after a reboot
     if any(w and w[0].lower() in modsteps.OPS for _, w in all_words):
         e, f = modsteps.plan_rules(steps, stock_flash=bool(flash and stock),
-                                   here=here or (os.path.dirname(refs) if refs else '.'))
+                                   here=here or (os.path.dirname(refs) if refs else '.'), unit=unit)
         errors += e
         flags += f
-    if not flash and any(w and w[0].lower() in KEY_OPS + ('dump',) for _, w in all_words):
+    if not flash and any(w and w[0].lower() in KEY_OPS + ('dump', 'peek-set') for _, w in all_words):
         flags.append('key or dump steps on the OS the unit has: check with unit_state that it has a '
                      'remote-key path (analoghealth or a remote-only build)')
     if unit == 'rytm':
@@ -386,7 +682,7 @@ def go_lines(result):
     for name, kind in result['proves']:
         by.setdefault(kind, []).append(name)
     out = ['  proves: ' + '; '.join('%s: %s' % (k, ', '.join('[%s]' % n for n in by[k]))
-                                    for k in ('start',) + PROVES if k in by)] if by else []
+                                    for k in ('start',) + PROVES + ('readout',) if k in by)] if by else []
     out += ['  contrast: from %s it stops in [%s] (%s)' % (start, name, why)
             for name, start, why in result.get('contrasts') or []]
     return out + ['  CHECK: ' + f for f in result['flags']]

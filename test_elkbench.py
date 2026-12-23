@@ -81,7 +81,68 @@ a = sys.argv[sys.argv.index('--port') + 2:]
 op, rest = a[0], a[1:]
 def save():
     json.dump(m, open(st, 'w'))
+if op == 'telos':
+    # TELOS as a protocol-2 loader answers it (FAKE_TELOS: {protocol, entries {name: {on, data hex}},
+    # files {.status: text}, stuck [names a DELETE answers OK for and keeps]}); none: no TELOS answer
+    tp = os.environ.get('FAKE_TELOS')
+    if not tp:
+        sys.exit(0)
+    T = json.load(open(tp))
+    ents = T.setdefault('entries', {})
+    T.setdefault('calls', []).append(rest)
+    sub = rest[0]
+    if sub == 'info':
+        print('TELOS INFO OK entries=%d protocol=%d version=0.6' % (len(ents), T['protocol']))
+    elif sub == 'list':
+        for i, n in enumerate(sorted(ents)):
+            print('ENTRY %d flags=%d state=1 code=0 size=%d crc=00000000 name=%s|title=x'
+                  % (i, ents[n]['on'], len(bytes.fromhex(ents[n]['data'])), n))
+        print('TELOS LIST OK %d' % len(ents))
+    elif sub == 'read':
+        n = rest[1]
+        out = rest[rest.index('--out') + 1] if '--out' in rest else None
+        if n == 'active':
+            body = ''.join(k + '\\n' for k in sorted(ents) if ents[k]['on']).encode()
+        elif n.startswith('.'):
+            body = T.get('files', {}).get(n)
+            body = body.encode('latin-1') if body is not None else None
+        else:
+            body = bytes.fromhex(ents[n]['data']) if n in ents else None
+        if body is None:
+            print('TELOS READ NOT_FOUND %s' % n)
+        else:
+            if out:
+                open(out, 'wb').write(body)
+            print('TELOS READ OK %s (%d bytes, crc 00000000)' % (n, len(body)))
+    elif sub in ('delete', 'set'):
+        n = rest[1]
+        if not n.startswith('~T '):
+            print('refused (write policy): telos %s %r: only ~T names' % (sub, n)); sys.exit(3)
+        if n not in ents:
+            print('TELOS %s NOT_FOUND %s' % (sub.upper(), n))
+        elif sub == 'set':
+            ents[n]['on'] = int(rest[2] == 'on'); print('TELOS SET OK %s %s' % (n, rest[2]))
+        elif ents[n]['on']:
+            print('TELOS DELETE IN_USE %s' % n)
+        else:
+            if n not in T.get('stuck', []):
+                ents.pop(n)
+            print('TELOS DELETE OK %s' % n)
+    elif sub == 'put':
+        n = os.path.basename(rest[1])
+        ents[n] = {'on': int('--on' in rest), 'data': open(rest[1], 'rb').read().hex()}
+        print('TELOS PUT OK %s' % n)
+    elif sub == 'store-send':                # protocol 3: kept as .store.new for the next boot
+        T.setdefault('files', {})['.store.new'] = open(rest[1], 'rb').read().decode('latin-1')
+        print('TELOS STORE-SEND OK .store')
+    elif sub == 'restart':                   # the boot puts a pending .store.new in place
+        T.setdefault('files', {}).pop('.store.new', None)
+        print('TELOS RESTART OK')
+    json.dump(T, open(tp, 'w'))
+    sys.exit(0)
 if op == 'ls':
+    if os.environ.get('FAKE_LS_FAIL') in ('*', rest[0] if rest else ''):   # the listing cannot be read
+        print('REFUSED: no answer'); sys.exit(2)
     pre = rest[0] + '/' if rest else ''
     names = sorted({k[len(pre):].split('/')[0] + ('/' if '/' in k[len(pre):] else '') for k in m if k.startswith(pre)})
     for n in names:
@@ -91,17 +152,38 @@ elif op == 'mkdir':
     m[rest[0] + '/.dir'] = ''; save()
 elif op == 'put':
     into = rest[1]
+    pend = os.environ.get('FAKE_PENDING')   # 'new': a 0.12 pin (exit 0), 'old': an older pin (exit 2)
     for f in rest[2:]:
-        m[into + '/' + os.path.basename(f)] = open(f, 'rb').read().hex()
+        k = into + '/' + os.path.basename(f)
+        if pend and k in m:                 # a file in use: the route keeps the upload as NAME.new
+            m[k + '.new'] = open(f, 'rb').read().hex(); save()
+            if pend == 'old':
+                print('REFUSED: the unit did not save /mods/%s: pending restart: %s' % (k, k))
+                sys.exit(2)
+            print('UPLOADED /mods/%s (3 bytes, CRC-32 0); in use, so it replaces the running file at the next restart' % k)
+        else:
+            m[k] = open(f, 'rb').read().hex()
     save()
 elif op == 'active':
     m['active'] = '\\n'.join(rest); save()
 elif op == 'get':
     body = open(os.environ['FAKE_STATUS']).read() if rest[0] == '.status' else m[rest[0]]
     open(rest[2], 'w').write(body)
+elif op == 'plant-armed':
+    armed = os.environ.get('FAKE_ARMED', '')
+    if armed == 'policy':
+        print('refused (write policy): no'); sys.exit(3)
+    if armed == 'route':                    # not a DL_TEST_ARMED build: the route refuses dot names
+        print('REFUSED: /mods/.armed: Invalid name'); sys.exit(2)
+    if armed != 'hidden':                   # hidden: taken but never listed (a route that hides dot files)
+        m['.armed'] = '61726d65640a'
+    save(); print('UPLOADED /mods/.armed')
 elif op == 'restore-active':
     m['active'] = open(rest[0]).read(); save()
 elif op == 'rm':
+    if rest[0] in os.environ.get('FAKE_HELD', '').split('|'):   # a file in use: the unit refuses the Clear
+        print('REFUSED: /mods/%s is in use (its mod runs with a payload the unit keeps): restart the unit first' % rest[0])
+        sys.exit(2)
     if rest[0] in m:
         m.pop(rest[0])
     else:
@@ -118,6 +200,33 @@ os.makedirs(os.environ['ELKLOCK_DIR'])
 sys.path.insert(0, HERE)
 import daemon      # noqa: E402
 
+RUN_TREE = daemon.run_tree
+
+
+def run_tree_through_run(cmd, timeout, cwd=None, env=None):
+    """The tests stand in for tools by replacing daemon.subprocess.run, so run_tree goes through it
+    here and they still see each call; MidiStall tests the real run_tree (RUN_TREE)."""
+    r = daemon.subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', timeout=timeout)
+    r.timed_out = False
+    return r
+
+
+daemon.run_tree = run_tree_through_run
+
+class ScreenWaits(unittest.TestCase):
+    def test_lines_from_summaries(self):
+        summs = [{'screen_waits': [{'step': 'save', 'ref': 'saved.bin', 'ms': 1830, 'since_step_before_ms': 1902}]},
+                 {}, {'screen_waits': [{'step': 'boot', 'ref': 'home.bin', 'ms': 12, 'since_step_before_ms': None}]}]
+        self.assertEqual(daemon.screen_wait_lines(summs), [
+            'screen wait [save] saved.bin: 1830 ms (1902 ms after the step before ended)',
+            'screen wait [boot] home.bin: 12 ms'])
+        many = [{'screen_waits': [{'step': 's', 'ref': 'r.bin', 'ms': i, 'since_step_before_ms': i} for i in range(23)]}]
+        out = daemon.screen_wait_lines(many)
+        self.assertEqual((len(out), out[-1]), (21, '(3 more screen waits in summary.json)'))
+        self.assertEqual(daemon.screen_wait_lines([{'steps': []}]), [])        # an older analoghealth
+
+
 class ModsSteps(unittest.TestCase):
     """The Drive Loader steps elkbench runs between a plan's parts (modsteps.py), against a stand-in
     modsgate, and the rest OS release accepts."""
@@ -127,6 +236,8 @@ class ModsSteps(unittest.TestCase):
         self.s = daemon.Session('test-session-mods', os.getpid(), TMP)
         self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
         self.dir = tempfile.mkdtemp(dir=TMP)
+        os.environ.pop('FAKE_TELOS', None)
+        self.addCleanup(os.environ.pop, 'FAKE_TELOS', None)
         os.environ['FAKE_MODS'] = os.path.join(self.dir, 'mods.json')
         os.environ['FAKE_STATUS'] = os.path.join(self.dir, 'status.txt')
         with open(os.environ['FAKE_MODS'], 'w') as fh:
@@ -140,6 +251,176 @@ class ModsSteps(unittest.TestCase):
     def mods(self):
         with open(os.environ['FAKE_MODS']) as fh:
             return json.load(fh)
+
+    def telos(self, protocol=2, entries=None, files=None, stuck=()):
+        os.environ['FAKE_TELOS'] = os.path.join(self.dir, 'telos.json')
+        with open(os.environ['FAKE_TELOS'], 'w') as fh:
+            json.dump(dict(protocol=protocol, entries=entries or {}, files=files or {}, stuck=list(stuck)), fh)
+
+    def telos_state(self):
+        with open(os.environ['FAKE_TELOS']) as fh:
+            return json.load(fh)
+
+    def test_protocol_2_status_by_read(self):
+        """Protocol 2 (no /mods route): expect-status and expect-mods READ .status; no route call."""
+        self.telos(files={'.status': 'drive-loader 0.21\nboot: 1 mods\ndl256-001 loaded 0 0\n'})
+        os.environ['FAKE_STATUS'] = os.path.join(self.dir, 'no-such-status.txt')   # a route get would fail
+        rc, out = self.run_step('expect-status "boot: 1 mods"')
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_step('expect-mods 1 loaded dl256-001')
+        self.assertEqual(rc, 0, out)
+        calls = [c[0] for c in self.telos_state()['calls']]
+        self.assertEqual(calls, ['info', 'read', 'info', 'read'])
+
+    def test_protocol_unknown_fails_the_step(self):
+        """INFO answered, but not OK (BUSY past the wait, say): route or no route is not known, so the
+        step fails without touching /mods."""
+        self.telos(protocol=2)
+        gate = os.path.join(self.dir, 'busy-gate.py')
+        real = self.d.modsgate
+
+        def busy(s, unit, tgt, log, *args, timeout=900):
+            if args[:2] == ('telos', 'info'):
+                return 0, 'TELOS INFO BUSY\n'
+            return real(s, unit, tgt, log, *args, timeout=timeout)
+        self.d.modsgate = busy
+        try:
+            rc, out = self.run_step('expect-status "boot"')
+        finally:
+            self.d.modsgate = real
+        self.assertEqual(rc, 1, out)
+        self.assertIn('TELOS INFO was not answered OK', out)
+        self.assertEqual([c[0] for c in self.telos_state().get('calls', [])], [])
+
+    def test_protocol_1_keeps_the_route(self):
+        """A loader answering protocol 1 (or no TELOS at all) reads .status over the route as before."""
+        self.telos(protocol=1)
+        with open(os.environ['FAKE_STATUS'], 'w') as fh:
+            fh.write('boot: 2 mods\n')
+        rc, out = self.run_step('expect-status "boot: 2 mods"')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([c[0] for c in self.telos_state()['calls']], ['info'])
+
+    def test_protocol_2_route_only_steps_fail_naming_telos(self):
+        self.telos()
+        for line, use in (('mods-put "~T BASE" a.elemod', 'telos put'),
+                          ('mods-remove "~T BASE"', 'telos delete'),
+                          ('mods-active "~T BASE/a.elemod"', 'telos set'),
+                          ('mods-plant-armed', 'no TELOS command')):
+            rc, out = self.run_step(line)
+            self.assertEqual(rc, 1, line)
+            self.assertIn('TELOS protocol 2', out)
+            self.assertIn(use, out)
+        self.assertNotIn('~T BASE/a.elemod', self.mods())
+
+    def test_protocol_2_expect_mods_file(self):
+        self.telos(entries={'~T a-0.1.elemod': {'on': 1, 'data': '00'}, 'hello-0.1.elemod': {'on': 0, 'data': '01'}},
+                   files={'.status': 'x', '.build': 'b'})
+        rc, out = self.run_step('expect-mods-file "~T a-0.1.elemod" not=".units" active not="~T B-0.1.elemod"')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok /mods/.units not there (READ NOT_FOUND)', out)
+        rc, out = self.run_step('expect-mods-file not="~T A-0.1.ELEMOD"')       # any case, as the route's
+        self.assertEqual(rc, 1, out)
+        rc, out = self.run_step('expect-mods-file "~T BASE/a.elemod"')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('no /mods folders over TELOS', out)
+
+    def test_protocol_2_backup_and_read_step(self):
+        self.telos(entries={'~T a-0.1.elemod': {'on': 1, 'data': '616263'}, 'hello-0.1.elemod': {'on': 0, 'data': '68'}},
+                   files={'.status': 'boot: 1 mods\n', '.build': 'B', '.store': 'S'})
+        rc, out = self.run_step('mods-backup')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('PARTIAL, TELOS protocol 2', out)
+        dest = re.search(r'into (\S+mods-backup-\d+)', out).group(1)
+        with open(os.path.join(dest, '~T a-0.1.elemod'), 'rb') as fh:
+            self.assertEqual(fh.read(), b'abc')
+        with open(os.path.join(dest, 'INDEX.tsv'), encoding='utf-8') as fh:
+            index = fh.read()
+        self.assertIn('# PARTIAL', index)
+        self.assertIn('.units\t-\tNOT_FOUND\t-', index)
+        self.assertIn('hello-0.1.elemod\t1\t1\t', index)
+        rc, out = self.run_step('telos read .status save st.txt')
+        self.assertEqual(rc, 0, out)
+        with open(os.path.join(self.s.folder('rytm'), 'emulator', 'st.txt')) as fh:
+            self.assertEqual(fh.read(), 'boot: 1 mods\n')
+        rc, out = self.run_step('telos read .units')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('answered NOT_FOUND, expected OK', out)
+        rc, out = self.run_step('telos read .units expect=NOT_FOUND')
+        self.assertEqual(rc, 0, out)
+
+    def test_protocol_2_active_saved_and_set_back(self):
+        """telos put on saves active by READ (and which entries are on); mods-active restore sets the
+        ~T entries back by SET and reads active back byte for byte."""
+        self.telos(entries={'hello-0.1.elemod': {'on': 1, 'data': '68'}})
+        with open(os.path.join(self.dir, '~T b-0.1.elemod'), 'wb') as fh:
+            fh.write(b'mod')
+        rc, out = self.run_step('telos put "~T b-0.1.elemod" on')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('saved /mods/active by READ', out)
+        self.assertEqual(self.telos_state()['entries']['~T b-0.1.elemod']['on'], 1)
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('set back by TELOS SET: ~T b-0.1.elemod off; read back byte for byte', out)
+        self.assertEqual(self.telos_state()['entries']['hello-0.1.elemod']['on'], 1)    # the owner's: untouched
+        self.assertNotIn(('rytm', 'emulator'), self.s.mods_saved)
+
+    def route_saved_active(self, body):
+        """/mods/active as a protocol-1 (route) mods step saved it, before a flash onto protocol 2."""
+        path = None
+        if body is not None:
+            path = os.path.join(self.dir, 'mods-active-saved-route.bin')
+            with open(path, 'wb') as fh:
+                fh.write(body)
+        self.s.mods_saved[('rytm', 'emulator')] = path
+
+    def test_route_saved_restored_on_protocol_2(self):
+        """active saved over the route (0.20), the loader now protocol 2 (0.21): the ~T entries go back
+        by SET to the saved lines, active read back; the owner's untouched; no route call."""
+        self.route_saved_active(b'.lib/hello-0.1.elemod 1a2b3c4d\n.lib/~T a-0.1.elemod 00ff00ff\n')
+        self.telos(entries={'hello-0.1.elemod': {'on': 1, 'data': '68'}, '~T a-0.1.elemod': {'on': 1, 'data': '61'},
+                            '~T b-0.1.elemod': {'on': 1, 'data': '62'}})
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('saved over the route', out)
+        self.assertIn('set back by TELOS SET: ~T b-0.1.elemod off', out)
+        self.assertIn('~T lines as saved (~T a-0.1.elemod)', out)
+        self.assertNotIn('owner\'s lines differ', out)
+        st = self.telos_state()
+        self.assertEqual(st['entries']['hello-0.1.elemod']['on'], 1)
+        self.assertFalse([c for c in st['calls'] if c[0] == 'set' and not c[1].startswith('~T ')])
+        self.assertNotIn(('rytm', 'emulator'), self.s.mods_saved)
+
+    def test_route_saved_owner_differs_reported(self):
+        """The owner's lines changed (the move, the owner's own entries): reported, not failed."""
+        self.route_saved_active(b'.lib/hello-0.1.elemod 1a2b3c4d\n')
+        self.telos(entries={'hello-0.1.elemod': {'on': 0, 'data': '68'}, 'other-0.2.elemod': {'on': 1, 'data': '6f'},
+                            '~T a-0.1.elemod': {'on': 1, 'data': '61'}})
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('set back by TELOS SET: ~T a-0.1.elemod off', out)
+        self.assertIn('owner\'s lines differ, left as the loader has them', out)
+        self.assertIn('saved hello-0.1.elemod, now other-0.2.elemod', out)
+        self.assertEqual(self.telos_state()['entries']['other-0.2.elemod']['on'], 1)
+
+    def test_route_saved_none_on_protocol_2(self):
+        """No active before the run (route), now protocol 2: the ~T entries set off, no route rm."""
+        self.route_saved_active(None)
+        self.telos(entries={'~T a-0.1.elemod': {'on': 1, 'data': '61'}})
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('there was none', out)
+        self.assertEqual(self.telos_state()['entries']['~T a-0.1.elemod']['on'], 0)
+
+    def test_route_saved_t_entry_gone_fails(self):
+        """A ~T entry on in the saved active and no longer listed: not as saved, so it fails (the
+        claim is kept at release)."""
+        self.route_saved_active(b'.lib/~T a-0.1.elemod 00ff00ff\n')
+        self.telos(entries={})
+        rc, out = self.run_step('mods-active restore')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('no longer listed: ~T a-0.1.elemod', out)
+        self.assertIn(('rytm', 'emulator'), self.s.mods_saved)
 
     def test_put_active_expect_restore(self):
         rc, out = self.run_step('mods-put "~T BASE" a.elemod')
@@ -173,6 +454,218 @@ class ModsSteps(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('not there', out)
 
+    def test_clear_refused(self):
+        """mods-clear-refused: a Clear of a file in use is refused, the file is listed at the same size
+        and its payload line stays; a file not in use is never sent a Clear; a Clear that deletes fails."""
+        self.addCleanup(os.environ.pop, 'FAKE_HELD', None)
+        self.assertEqual(self.run_step('mods-put "~T BASE" a.elemod')[0], 0)
+        with open(os.environ['FAKE_STATUS'], 'w') as fh:
+            fh.write('payloads: 1 kept, 0 lost\npayload 163e1d60 3 /mods/~T BASE/a.elemod\n')
+        os.environ['FAKE_HELD'] = '~T BASE/a.elemod'
+        rc, out = self.run_step('mods-clear-refused "~T BASE" a.elemod')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('the Clear was refused (REFUSED: /mods/~T BASE/a.elemod is in use', out)
+        self.assertIn('still listed at 6 bytes', out)   # the stand-in keeps hex
+        self.assertIn('~T BASE/a.elemod', self.mods())
+        os.environ['FAKE_HELD'] = ''                            # the unit would delete it
+        rc, out = self.run_step('mods-clear-refused "~T BASE" a.elemod')
+        self.assertEqual(rc, 1)
+        self.assertIn('not refused as in use', out)
+        self.assertNotIn('~T BASE/a.elemod', self.mods())
+        with open(os.environ['FAKE_STATUS'], 'w') as fh:        # not in use: nothing sent
+            fh.write('payloads: 0 kept, 0 lost\n')
+        self.assertEqual(self.run_step('mods-put "~T BASE" a.elemod')[0], 0)
+        rc, out = self.run_step('mods-clear-refused "~T BASE" a.elemod')
+        self.assertEqual(rc, 1)
+        self.assertIn('not in use', out)
+        self.assertIn('~T BASE/a.elemod', self.mods())
+        rc, out = self.run_step('mods-clear-refused "~T BASE" b.elemod')
+        self.assertEqual(rc, 1)
+        self.assertIn('not listed before', out)
+
+    def test_put_pending(self):
+        """mods-put --pending: an upload over a file in use, kept as NAME.new (0.12 pin: exit 0; older
+        pin: exit 2 with the route's pending restart note); both listed after."""
+        self.addCleanup(os.environ.pop, 'FAKE_PENDING', None)
+        rc, out = self.run_step('mods-put "~T BASE" --pending a.elemod')    # nothing there to be in use
+        self.assertEqual(rc, 1)
+        self.assertIn('is not there', out)
+        self.assertEqual(self.run_step('mods-put "~T BASE" a.elemod')[0], 0)
+        rc, out = self.run_step('mods-put "~T BASE" --pending a.elemod')    # saved in place: not pending
+        self.assertEqual(rc, 1)
+        self.assertIn('not all of a.elemod, a.elemod.new', out)
+        for pin in ('new', 'old'):
+            m = self.mods()
+            m.pop('~T BASE/a.elemod.new', None)
+            with open(os.environ['FAKE_MODS'], 'w') as fh:
+                json.dump(m, fh)
+            os.environ['FAKE_PENDING'] = pin
+            rc, out = self.run_step('mods-put "~T BASE" --pending a.elemod')
+            self.assertEqual(rc, 0, (pin, out))
+            self.assertIn('kept as .new', out)
+            self.assertIn('exit %d' % (0 if pin == 'new' else 2), out)
+            self.assertIn('~T BASE/a.elemod.new', self.mods())
+            rc, out = self.run_step('mods-put "~T BASE" --pending a.elemod')    # a .new already there
+            self.assertEqual(rc, 1)
+            self.assertIn('no .new of them before the put', out)
+        os.environ['FAKE_PENDING'] = 'old'                    # the plain form still fails on exit 2
+        rc, out = self.run_step('mods-put "~T BASE" a.elemod')
+        self.assertEqual(rc, 1)
+        self.assertIn('exit 2', out)
+
+    def test_plain_put_refuses_a_file_in_use(self):
+        """A plain mods-put saves in place or fails (decided 2026-11-22): over a file in use it is refused
+        before the upload when .status names the file, else after it on either pin; --pending is the way."""
+        self.addCleanup(os.environ.pop, 'FAKE_PENDING', None)
+        self.assertEqual(self.run_step('mods-put "~T BASE" a.elemod')[0], 0)
+        rc, out = self.run_step('mods-put "~T BASE" a.elemod')                # in place, again: still fine
+        self.assertEqual(rc, 0, out)
+        with open(os.environ['FAKE_STATUS'], 'w') as fh:                      # .status: the file is in use
+            fh.write('drive-loader route\npayloads: 1 kept, 0 lost\npayload 163e1d60 3 /mods/~T BASE/a.elemod\n')
+        os.environ['FAKE_PENDING'] = 'new'
+        rc, out = self.run_step('mods-put "~T BASE" a.elemod')
+        self.assertEqual(rc, 1)
+        self.assertIn('/mods/~T BASE/a.elemod in use', out)
+        self.assertIn('nothing sent', out)
+        self.assertIn('--pending', out)
+        self.assertNotIn('~T BASE/a.elemod.new', self.mods())                 # refused before the upload
+        os.remove(os.environ['FAKE_STATUS'])                                   # no .status to go by: after it
+        for pin, code in (('new', 0), ('old', 2)):
+            m = self.mods()
+            m.pop('~T BASE/a.elemod.new', None)
+            with open(os.environ['FAKE_MODS'], 'w') as fh:
+                json.dump(m, fh)
+            os.environ['FAKE_PENDING'] = pin
+            rc, out = self.run_step('mods-put "~T BASE" a.elemod')
+            self.assertEqual(rc, 1, (pin, out))
+            self.assertIn('exit %d: the unit kept the upload as .new' % code, out)
+            self.assertIn('mods-put "~T BASE" --pending', out)
+        m = self.mods()
+        m.pop('~T BASE/a.elemod.new', None)
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump(m, fh)
+        rc, out = self.run_step('mods-put "~T BASE" --pending a.elemod')      # --pending as before
+        self.assertEqual(rc, 0, out)
+
+    def test_expect_status(self):
+        with open(os.environ['FAKE_STATUS'], 'w') as fh:
+            fh.write('drive-loader route\nboot: 1 us (checks 0, link 0, inits 0)\npayloads: 1 kept, 0 lost\n'
+                     'updates at boot: 1 applied, 0 failed\npending /mods/~T PAY/~T p-0.1.elemod\np loaded 0 0\n')
+        rc, out = self.run_step('expect-status "updates at boot: 1 applied" "pending /mods/~T PAY/~T p-0.1.elemod"')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok expect-status: 2 text(s) found', out)
+        rc, out = self.run_step('expect-status "updates at boot: 2 applied"')
+        self.assertEqual(rc, 1)
+        self.assertIn('/mods/.status as read:', out)
+        self.assertIn('  | payloads: 1 kept, 0 lost', out)
+        rc, out = self.run_step('expect-mods 2 loaded')                     # a failed expect-mods shows it too
+        self.assertEqual(rc, 1)
+        self.assertIn('  | p loaded 0 0', out)
+
+    def test_plant_armed(self):
+        """mods-plant-armed: modsgate plant-armed, then /mods listed with .armed in it; a policy refusal
+        (exit 3), a route refusal (exit 2: not a DL_TEST_ARMED build) or no .armed listed after fails."""
+        self.addCleanup(os.environ.pop, 'FAKE_ARMED', None)
+        for armed, says in (('policy', 'the write policy refused /mods/.armed (refused (write policy): no)'),
+                            ('route', 'not a DL_TEST_ARMED build'),
+                            ('hidden', 'uploaded, but /mods does not list it')):
+            os.environ['FAKE_ARMED'] = armed
+            rc, out = self.run_step('mods-plant-armed')
+            self.assertEqual(rc, 1, (armed, out))
+            self.assertIn(says, out)
+            self.assertNotIn('.armed', self.mods())
+        self.assertNotIn(('rytm', 'emulator'), self.s.mods_dots)
+        os.environ['FAKE_ARMED'] = ''
+        rc, out = self.run_step('mods-plant-armed')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok mods-plant-armed: /mods/.armed planted and listed', out)
+        self.assertIn('.armed', self.mods())
+        self.assertIn(('rytm', 'emulator'), self.s.mods_dots)
+
+    def test_plant_armed_cut_listing(self):
+        """A /mods listing of 254+ rows after the plant may be cut: not shown planted."""
+        m = self.mods()
+        m.update({'~T F%03d.elemod' % i: '00' for i in range(260)})
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump(m, fh)
+        rc, out = self.run_step('mods-plant-armed')
+        self.assertEqual(rc, 1)
+        self.assertIn('the listing may be cut', out)
+
+    def test_expect_mods_file(self):
+        """expect-mods-file: present and absent, in folders, from fresh listings; a folder not listed
+        is never listed itself; an unreadable or cut listing fails either form."""
+        self.assertEqual(self.run_step('mods-put "~T BASE" a.elemod')[0], 0)
+        rc, out = self.run_step('expect-mods-file OWNER.elemod "~T BASE/a.elemod" "~T BASE/" '
+                                '"not=~T BASE/b.elemod" "not=~T NONE/x.elemod" not=owner.elemod.new')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ok expect-mods-file: 6 path(s)', out)
+        self.assertIn('its folder /mods/~T NONE is not listed', out)
+        with open(os.path.join(self.s.folder('rytm'), 'emulator', 'mods-steps.log'), encoding='utf-8') as fh:
+            self.assertNotIn('ls ~T NONE', fh.read())               # never asked for a folder not listed
+        for line, says in (('expect-mods-file "~T BASE/b.elemod"', 'FAIL: /mods/~T BASE/b.elemod not listed'),
+                           ('expect-mods-file "~T BASE"', 'not listed (listed as ~T BASE/)'),   # a folder, not a file
+                           ('expect-mods-file not=owner.ELEMOD', 'listed as OWNER.elemod'),       # any case
+                           ('expect-mods-file "~T NONE/x.elemod"', 'its folder is not listed')):
+            rc, out = self.run_step(line)
+            self.assertEqual(rc, 1, (line, out))
+            self.assertIn(says, out)
+            self.assertIn('/mods as listed:', out)
+        self.addCleanup(os.environ.pop, 'FAKE_LS_FAIL', None)
+        os.environ['FAKE_LS_FAIL'] = '~T BASE'                       # the folder's listing fails
+        rc, out = self.run_step('expect-mods-file "not=~T BASE/b.elemod"')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('/mods/~T BASE could not be listed, so nothing is judged from it', out)
+        os.environ['FAKE_LS_FAIL'] = '*'
+        rc, out = self.run_step('expect-mods-file not=nothing.elemod')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('FAIL: not=/mods/nothing.elemod: /mods could not be listed', out)
+
+    def test_expect_mods_file_cut_listing(self):
+        m = self.mods()
+        m.update({'F%03d.elemod' % i: '00' for i in range(253)})     # 255 rows with OWNER and active
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump(m, fh)
+        for line in ('expect-mods-file OWNER.elemod', 'expect-mods-file not=nothing.elemod'):
+            rc, out = self.run_step(line)
+            self.assertEqual(rc, 1, (line, out))
+            self.assertIn('lists 255 rows, where a listing may be cut (254)', out)
+
+    def test_expect_mods_file_dots(self):
+        """not=.armed passes only after a listing this session showed a dot file (a DL_TEST_ARMED 0.1
+        route): a route that hides dot files would show it absent whatever it holds."""
+        rc, out = self.run_step('expect-mods-file not=.armed')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('absence not shown', out)
+        self.assertEqual(self.run_step('mods-plant-armed')[0], 0)
+        rc, out = self.run_step('expect-mods-file .armed')
+        self.assertEqual(rc, 0, out)
+        m = self.mods()
+        m.pop('.armed')                                     # the boot deleted it
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump(m, fh)
+        rc, out = self.run_step('expect-mods-file not=.armed not=.status.bak')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('absent, as expected: not=/mods/.armed', out)
+
+    def test_data_text(self):
+        """data text /mods/NAME: the file read through modsgate get, shown as plain text."""
+        self.s.folder = lambda unit: self.dir
+        rc = self.d.data_text(self.s, {'unit': 'rytm', 'name': 'act.txt'}, 'emulator', '/mods/active')
+        self.assertTrue(rc[0].startswith('ok: '), rc)
+        self.assertIn('  OWNER.elemod', rc)
+        with open(os.path.join(self.dir, 'act.txt')) as fh:
+            self.assertEqual(fh.read(), 'OWNER.elemod')
+        with open(os.environ['FAKE_STATUS'], 'w') as fh:
+            fh.write('drive-loader route\npayloads: 1 kept, 0 lost\n')
+        rc = self.d.data_text(self.s, {'unit': 'rytm'}, 'emulator', '/mods/.status')
+        self.assertIn('  payloads: 1 kept, 0 lost', rc)
+        for bad in ('/mods/', '/projects/1', '/mods/../x'):
+            with self.assertRaises(daemon.Refused):
+                self.d.data_text(self.s, {'unit': 'rytm'}, 'emulator', bad)
+        with self.assertRaises(daemon.Refused):
+            self.d.data_text(self.s, {'unit': 'digitone'}, 'emulator', '/mods/.status')
+
     def test_emulator_backup_never_reaches_the_unit(self):
         self.assertEqual(self.run_step('mods-active none')[0], 0)
         self.assertIn(('rytm', 'emulator'), self.s.mods_saved)
@@ -190,6 +683,32 @@ class ModsSteps(unittest.TestCase):
         rc, out = self.run_step('mods-active restore')
         self.assertEqual(rc, 0, out)
         self.assertNotIn('active', self.mods())
+
+    def test_a4_steps_name_the_unit(self):
+        """On the A4, modsgate gets --unit a4 (the policy records in the A4 claim's manifest); the
+        Rytm's calls stay as they were. The steps themselves run the same."""
+        cmd, _env = self.d.mods_cmd(self.s, 'a4', 'emulator', 'ls')
+        self.assertEqual(cmd[cmd.index(daemon.MODSGATE) + 1:], ['--unit', 'a4', '--port', 'tcp:127.0.0.1:1', 'ls'])
+        cmd, _env = self.d.mods_cmd(self.s, 'rytm', 'emulator', 'ls')
+        self.assertNotIn('--unit', cmd)
+        cmd, _env = self.d.mods_cmd(self.s, 'a4', 'hardware', 'ls')
+        self.assertEqual(cmd[cmd.index(daemon.MODSGATE) + 1:], ['--unit', 'a4', '--port', 'Analog Four', 'ls'])
+        step = lambda line: self.d.mods_stage(self.s, 'a4', 'emulator', line, self.dir)(0, '')  # noqa: E731
+        rc, out = step('mods-put "~T BASE" a.elemod')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('~T BASE/a.elemod', self.mods())
+        rc, out = step('mods-active "~T BASE/a.elemod"')
+        self.assertEqual(rc, 0, out)
+        self.assertIn(('a4', 'emulator'), self.s.mods_saved)
+        self.assertEqual(step('mods-active restore')[0], 0)
+        self.assertEqual(self.mods()['active'], 'OWNER.elemod')
+        self.assertEqual(step('mods-remove "~T BASE"')[0], 0)
+
+    def test_mods_steps_only_on_loader_units(self):
+        plan = [('load', ['mods-put "~T BASE" a.elemod'])]
+        self.d.check_mods_steps('a4', plan, None, 0, self.dir)
+        with self.assertRaisesRegex(daemon.Refused, 'Rytm and the A4'):
+            self.d.check_mods_steps('digitone', plan, None, 0, self.dir)
 
     def test_emulator_writes_use_scratch_locks(self):
         _cmd, env = self.d.mods_cmd(self.s, 'rytm', 'emulator', 'ls')
@@ -218,6 +737,33 @@ class ModsSteps(unittest.TestCase):
         self.assertEqual(len(info['stages']), 4)
         self.assertEqual([os.path.basename(f) for f, _d, _n in info['mods_files']], ['a.elemod'])
         self.assertEqual(len(daemon.stage_parts(info['steps'])), 5)
+
+    def test_snapshot_rest_splits_at_mods_steps(self):
+        """snapshot-after with mods steps after the setup: the rest runs in parts with a mods
+        stage between (T488: it ran as one testplan part, which failed at 'unknown step mods-put')."""
+        plan = os.path.join(self.dir, 'p.txt')
+        with open(plan, 'w') as fh:
+            fh.write('format = 1\nname = m\nunit = rytm\nsnapshot-after = setup\n\n[setup]\nexpect-screen s\n\n'
+                     '[load]\nsay proves setup: mods\nmods-put "~T BASE" a.elemod\nexpect-screen t\n')
+        try:
+            info = self.d.plan_info(plan)
+        except daemon.Refused as e:
+            self.skipTest('plan_info needs testplan here: %s' % e)
+        self.assertEqual(info['setup'], 1)
+        self.assertFalse(info['power_cycles'] or info['replugs'])
+        self.d.twin = lambda info, rec, sid, sections=None, tag='', **k: [n for n, _ in sections]
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
+        self.d.emulators[(self.s.sid, 'rytm')] = {}
+        for have in (True, False):
+            started = []
+            st = self.d.snapshot_stages(self.s, info, {'have': have, 'store': os.path.join(self.dir, 'none')},
+                                        'tcp:127.0.0.1:1', started)
+            names = [getattr(x, '__name__', None) for x in st]
+            rest = names[-3:]
+            self.assertEqual(rest[0], 'part 1 of the plan', names)
+            self.assertTrue(callable(st[-2]) and rest[1] != 'part 2 of the plan', names)   # the mods stage
+            self.assertEqual(rest[2], 'part 2 of the plan', names)
+            self.assertEqual(len(st), 3 if have else 4, names)
 
 
 needs_runner = unittest.skipUnless(ANALOGHEALTH, 'no analoghealth checkout (ELKBENCH_TEST_ANALOGHEALTH)')
@@ -279,7 +825,8 @@ class OverMcp(unittest.TestCase):
             self.assertEqual(init['result']['serverInfo']['name'], 'elkbench')
             names = [t['name'] for t in L.rpc('tools/list')['result']['tools']]
             self.assertIn('approve_plan', names)
-            self.assertEqual(len(names), 24)
+            self.assertEqual(len(names), 28)
+            self.assertTrue({'cancel', 'clear_slots'} <= set(names), names)
             self.assertIn('stall_cycle', names)
             text, err = L.call('status')
             self.assertTrue(text.startswith('ok: 0 claim'), text)
@@ -320,7 +867,8 @@ class RestartForNewerCode(unittest.TestCase):
         self.code = os.path.join(TMP, 'code')
         shutil.rmtree(self.code, ignore_errors=True)
         os.makedirs(self.code)
-        for f in ('daemon.py', 'launcher.py', 'batch.py', 'plancheck.py', 'modsteps.py'):
+        for f in ('daemon.py', 'launcher.py', 'batch.py', 'plancheck.py', 'modsteps.py', 'emuruntime.py', 'ownerclear.py', 'headroom.py', 'handover.py',
+                  'failtypes.py', 'flashsettle.py', 'secondtry.py', 'plansections.py'):
             shutil.copy(os.path.join(HERE, f), self.code)
         shutil.copytree(os.path.join(HERE, 'elklock'), os.path.join(self.code, 'elklock'),
                         ignore=shutil.ignore_patterns('__pycache__'))
@@ -522,6 +1070,162 @@ class MidiGuard(unittest.TestCase):
         rc, out = got[0]
         self.assertNotEqual(rc, 0)
         self.assertIn('killed after 1 s', out)
+
+
+class MidiStall(unittest.TestCase):
+    """A tool stuck in a MIDI call can't hold elkbench (2026-12-09: a modsgate stuck in winmm held a
+    job until it was killed by hand): run_tree kills the whole tree and limits the wait for its
+    output, `elklock run --timeout` kills its command, and a TELOS restart stops retrying once
+    Windows MIDI looks stuck."""
+
+    def grandchild(self, marker, escape=False):
+        # a child that starts a grandchild holding stdout, as elklock run starts modsgate; with
+        # escape the grandchild leaves the process group (a process that can't be killed)
+        return ('import subprocess, sys, time; p = subprocess.Popen([sys.executable, "-c", '
+                '"import time; time.sleep(60)"]%s); open(%r, "w").write(str(p.pid)); print("started", '
+                'flush=True); time.sleep(60)' % (', start_new_session=True' if escape else '', marker))
+
+    def gone(self, pid):
+        for _ in range(50):
+            if os.name == 'nt':                 # os.kill(pid, 0) would kill it there
+                r = subprocess.run(['tasklist', '/FI', 'PID eq %d' % pid, '/NH'], capture_output=True,
+                                   text=True, errors='replace')
+                if str(pid) not in r.stdout:
+                    return True
+            else:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return True
+            time.sleep(0.1)
+        return False
+
+    def test_run_tree_kills_the_tree(self):
+        marker = os.path.join(TMP, 'tree-grandchild.pid')
+        t0 = time.monotonic()
+        r = RUN_TREE([sys.executable, '-c', self.grandchild(marker)], 1.5, cwd=TMP)
+        self.assertLess(time.monotonic() - t0, 20)
+        self.assertTrue(r.timed_out)
+        self.assertEqual(r.returncode, daemon.TIMED_OUT)
+        self.assertIn('started', r.stdout)
+        self.assertIn('killed with every process it started', r.stderr)
+        with open(marker) as fh:
+            self.assertTrue(self.gone(int(fh.read())), 'the grandchild was not killed')
+        r = RUN_TREE([sys.executable, '-c', 'import sys; print(1); print(2, file=sys.stderr)'], 30)
+        self.assertEqual((r.returncode, r.stdout, r.stderr, r.timed_out), (0, '1\n', '2\n', False))
+
+    @unittest.skipIf(os.name == 'nt', 'taskkill /T reaches a grandchild in a new session too')
+    def test_run_tree_gives_up_a_pipe_held_by_a_survivor(self):
+        marker = os.path.join(TMP, 'tree-survivor.pid')
+        saved, daemon.DRAIN = daemon.DRAIN, 1
+        try:
+            t0 = time.monotonic()
+            r = RUN_TREE([sys.executable, '-c', self.grandchild(marker, escape=True)], 1, cwd=TMP)
+            self.assertLess(time.monotonic() - t0, 15)
+        finally:
+            daemon.DRAIN = saved
+            with open(marker) as fh:
+                os.kill(int(fh.read()), 9)
+        self.assertTrue(r.timed_out)
+        self.assertIn('output was given up', r.stderr)
+
+    def test_elklock_run_timeout(self):
+        marker = os.path.join(TMP, 'elklock-run-grandchild.pid')
+        env = dict(os.environ, ELKBENCH_SESSION_ID='midi-stall-test')
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'digitone', '--for', 'elkbench test'],
+                       env=env, capture_output=True, timeout=60)
+        try:
+            t0 = time.monotonic()
+            r = subprocess.run([sys.executable, daemon.ELKLOCK, 'run', 'digitone', '--timeout', '2', '--',
+                                sys.executable, '-c', self.grandchild(marker)],
+                               env=env, capture_output=True, text=True, timeout=60)
+            self.assertLess(time.monotonic() - t0, 30)
+            self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
+            self.assertIn('ran over --timeout', r.stderr)
+            with open(marker) as fh:
+                self.assertTrue(self.gone(int(fh.read())), 'the grandchild was not killed')
+            r = subprocess.run([sys.executable, daemon.ELKLOCK, 'run', 'digitone', '--', sys.executable, '-c',
+                                'raise SystemExit(5)'], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        finally:
+            subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'digitone', '--no-snapshot'],
+                           env=env, capture_output=True, timeout=60)
+
+    @unittest.skipUnless(os.name == 'nt', 'the job object is Windows only')
+    def test_elklock_run_command_ends_with_elklock(self):
+        # elklock killed on its own (not its tree): its job object ends the command with it
+        marker = os.path.join(TMP, 'elklock-job-child.pid')
+        env = dict(os.environ, ELKBENCH_SESSION_ID='midi-stall-test')
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'digitone', '--for', 'elkbench test'],
+                       env=env, capture_output=True, timeout=60)
+        try:
+            p = subprocess.Popen([sys.executable, daemon.ELKLOCK, 'run', 'digitone', '--', sys.executable, '-c',
+                                  'import os, time; open(%r, "w").write(str(os.getpid())); time.sleep(60)' % marker],
+                                 env=env)
+            for _ in range(100):
+                if os.path.exists(marker) and os.path.getsize(marker):
+                    break
+                time.sleep(0.1)
+            with open(marker) as fh:
+                child = int(fh.read())
+            subprocess.run(['taskkill', '/F', '/PID', str(p.pid)], capture_output=True, timeout=30)
+            p.wait(timeout=30)
+            self.assertTrue(self.gone(child), 'the command outlived elklock')
+        finally:
+            subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'digitone', '--no-snapshot'],
+                           env=env, capture_output=True, timeout=60)
+
+    def restart(self, answers, protocol=1):
+        d = daemon.Daemon()
+        calls = []
+
+        def modsgate(s, unit, tgt, log, *args, timeout=900):
+            if args[:2] == ('telos', 'info'):        # the protocol, asked before RESTART
+                return 0, 'TELOS INFO OK entries=0 protocol=%d version=0.6\n' % protocol
+            calls.append(args)
+            return answers[min(len(calls) - 1, len(answers) - 1)]
+        d.modsgate = modsgate
+        step = dict(op='telos', telos='restart', expect=0, on=False, name=None, file=None, code=None,
+                    back=600, has=[], nothas=[], entries=None)
+        saved = daemon.time.sleep
+        daemon.time.sleep = lambda s: None
+        try:
+            return d.telos_step(None, 'a4', 'hardware', [], TMP, step), calls
+        finally:
+            daemon.time.sleep = saved
+
+    def test_restart_stops_on_a_stuck_midi_call(self):
+        (rc, text), calls = self.restart([
+            (0, 'TELOS RESTART OK\n'),
+            (2, 'REFUSED: Windows MIDI did not return from midiInOpen in 20 s: the MIDI service looks stuck\n')])
+        self.assertEqual(rc, 1)
+        self.assertIn('not retried', text)
+        self.assertIn('midiInOpen', text)
+        self.assertEqual(len(calls), 2)
+
+    def test_restart_stops_on_a_timed_out_ls(self):
+        (rc, text), calls = self.restart([
+            (0, 'TELOS RESTART OK\n'),
+            (daemon.TIMED_OUT, 'elkbench: no end in 60 s: killed with every process it started\n')])
+        self.assertEqual(rc, 1)
+        self.assertIn('no end in 60 s', text)
+        self.assertEqual(len(calls), 2)
+
+    def test_restart_retries_while_the_unit_boots(self):
+        (rc, said), calls = self.restart([
+            (0, 'TELOS RESTART OK\n'), (2, 'REFUSED: no MIDI port named like \'Analog Four\'\n'),
+            (2, 'REFUSED: no reply from the unit to command 0x01\n'), (0, '')])
+        self.assertEqual(rc, 0, said)
+        self.assertEqual(len(calls), 4)
+        self.assertIn('/mods listed again after the restart', said)
+
+    def test_restart_on_protocol_2_reads_status_again(self):
+        (rc, said), calls = self.restart([
+            (0, 'TELOS RESTART OK\n'), (2, 'TELOS READ NOREPLY no reply to READ (seq 3) within 10 s\n'),
+            (0, 'boot: 0 mods\nTELOS READ OK .status (13 bytes, crc 00000000, to x)\n')], protocol=2)
+        self.assertEqual(rc, 0, said)
+        self.assertEqual([c[:3] for c in calls[1:]], [('telos', 'read', '.status')] * 2)   # never `ls`
+        self.assertIn('/mods/.status read again (READ, protocol 2) after the restart', said)
 
 
 class Timing(unittest.TestCase):
@@ -762,6 +1466,46 @@ class InProcess(unittest.TestCase):
         job.state, job.lines = 'pass', ['PASS x']
         self.d.save_jobs()
         self.assertEqual(daemon.Daemon().t_status(self.s, {'run_id': job.id})[1:], ['PASS x'])
+
+    def test_status_shows_a_failed_runs_fail_line(self):
+        # r-b23a23: the put-back's fail line came after a dozen kept lines, so status showed none of it
+        why = ("fail owner-mods put-back: owner store put back from X, and it reads back DIFFERENT: "
+               ".tree: 'D ~T P3/' is new")
+        steps = [lambda rc, out: (0, ''.join('P%d part %d of 48 on the emulator: PASS (1 steps, 0 s) - D:\\r\\p%d\n'
+                                             % (i, i, i) for i in range(20))),
+                 lambda rc, out: (1, 'ok ~T /mods/active first\n%s\nuploaded 0 mod(s)\n' % why)]
+
+        def done(job, rc, out):                    # the plan's cap: the first lines only
+            job.state = 'fail'
+            job.lines = [l for l in out.splitlines() if l][:12]
+        job = daemon.Job(self.s, 'plan', 'rytm', 'emulator', 'p3.txt')
+        daemon.Daemon.start(self.d, job, steps, TMP, done)      # the real one: setUp captures it
+        res = self.d.t_status(self.s, {'run_id': job.id, 'wait_s': 20})
+        self.assertTrue(res[0].startswith('fail: ' + job.id), res)
+        self.assertEqual(res[1], 'fail line: ' + why)
+        self.assertNotIn(why, job.lines)
+        listed = self.d.t_status(self.s, {})
+        at = [i for i, l in enumerate(listed) if l.startswith('fail: ' + job.id)]
+        self.assertEqual(len(at), 1, listed)
+        self.assertEqual(listed[at[0] + 1], '  fail line: ' + why)
+        self.d.save_jobs()                         # and after a restart for newer code
+        self.assertEqual(daemon.Daemon().t_status(self.s, {'run_id': job.id})[1], 'fail line: ' + why)
+        job.lines.append(why)                      # held already: not twice
+        self.assertEqual(job.summary().count(why), 1)
+
+    def test_fail_lines(self):
+        out = ('$ cmd\nok a\nP part 1 of 2 on the emulator: PASS (1 steps, 0 s) - D:\\r\\1\n'
+               '  FAIL STORE CHECK, after telos list\nP part 2 of 2 on the emulator: FAIL (2 steps, 4 s) - D:\\r\\2\n'
+               'refused later\n')
+        self.assertEqual(daemon.fail_lines(out), ['failed at: P part 2 of 2 on the emulator: FAIL (2 steps, 4 s)',
+                                                  'fail line: FAIL STORE CHECK, after telos list'])
+        self.assertEqual(daemon.fail_lines('refused: the owner store is cleared\n'),
+                         ['fail line: refused: the owner store is cleared'])
+        self.assertEqual(daemon.fail_lines('ok x\nfailed to say\nPASS\n'), [])
+        self.assertTrue(daemon.fail_lines('fail ' + 'x' * 900)[0].endswith(' ...'))
+        job = daemon.Job(self.s, 'plan', 'rytm', 'emulator', 'x')
+        job.state, job.lines, job.fail = 'pass', ['PASS'], ['fail line: x']
+        self.assertEqual(job.summary()[1:], ['PASS'])     # only a failed run shows them
 
     def test_keeps_the_pc_awake_while_a_unit_is_claimed_or_a_run_goes(self):
         self.assertEqual(self.d.keeps_awake(), [])
@@ -1118,6 +1862,47 @@ class InProcess(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(seen, [body])
 
+    @needs_runner
+    def test_one_post_one_yes(self):
+        # the typed yes to the posted approval_text is the go: no second request (owner, 2026-11-30)
+        plan = os.path.join(PLANS, 'menus.txt')
+        self.fake_pass(self.d.plan_info(plan))
+        go = {'plans': [plan], 'purpose': 't'}
+        popups = []
+        daemon.ask_person = lambda title, text: popups.append(text) or False
+        saved = daemon.FALLBACK
+        try:
+            daemon.FALLBACK = 'popup'
+            tid = re.search(r'text_id (\w+)', self.d.t_approval_text(self.s, go)[0]).group(1)
+            with self.assertRaisesRegex(daemon.Refused, 'only the popup'):
+                self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='cmsg_yes'))
+            daemon.FALLBACK = 'thread'
+            out = self.d.t_approval_text(self.s, go)
+            self.assertIn('no second request', out[1])
+            with self.assertRaisesRegex(daemon.Refused, 'needs the text_id'):
+                self.d.t_approve_plan(self.s, dict(go, reply='cmsg_yes'))
+            with self.assertRaisesRegex(daemon.Refused, 'not its words'):
+                self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='yes'))
+            with self.assertRaisesRegex(daemon.Refused, 'changed since approval_text'):
+                self.d.t_approve_plan(self.s, dict(go, purpose='other', text_id=tid, reply='cmsg_yes'))
+            other = daemon.Session('other-session', 1, self.s.cwd)   # its text names its own session
+            with self.assertRaisesRegex(daemon.Refused, 'changed since approval_text'):
+                self.d.t_approve_plan(other, dict(go, text_id=tid, reply='cmsg_yes'))
+            self.d.texts['%s %s' % (self.s.sid, tid)] -= daemon.DIALOG_TIMEOUT + 1
+            with self.assertRaisesRegex(daemon.Refused, 'is a No after'):
+                self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='cmsg_yes'))
+            self.d.t_approval_text(self.s, go)                # posted again: a fresh 30 min
+            out = self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='cmsg_yes'))
+            self.assertTrue(out[0].startswith('ok: token: ap-'), out)
+            self.assertEqual(popups, [])                      # nobody was asked a second time
+            token = out[0].split()[2]
+            self.assertIn(token, self.d.approvals)
+            self.d.t_end_go(self.s, {'approval': token})
+            with self.assertRaisesRegex(daemon.Refused, 'not given text_id'):   # one yes, one go
+                self.d.t_approve_plan(self.s, dict(go, text_id=tid, reply='cmsg_yes'))
+        finally:
+            daemon.FALLBACK = saved
+
     def test_unit_state_reads_nothing_from_the_unit(self):
         out = self.d.t_unit_state(self.s, {'unit': 'rytm'})
         self.assertTrue(out[0].startswith('ok: rytm as known now'), out)
@@ -1285,6 +2070,42 @@ class InProcess(unittest.TestCase):
         before(0, '')
         self.assertEqual(after(0, '')[0], 0)
 
+    def test_writes_header_lets_stock_write_listed_test_slots_only(self):
+        # writes = 128 (decided 2026-11-11): stock's own write into 128 passes, one into 127 fails
+        self.assertEqual(daemon.stock_write_slots('128'), {128})
+        self.assertEqual(daemon.stock_write_slots('121-122, 128'), {121, 122, 128})
+        self.assertEqual(daemon.stock_write_slots(None), set())
+        for bad in ('5', '120-121', '129', 'all', '128-127'):
+            with self.assertRaises(ValueError):
+                daemon.stock_write_slots(bad)
+        info = {'steps': [('s', ['save-project 121 "~T X" YES'])], 'stock_writes': {128}}
+        self.assertEqual(daemon.plan_slots(info), {121, 128})
+        reads = [{121: ('~T X', 'a')}, {121: ('~T X', 'b'), 128: ('NEW PROJECT', 'c')}]
+        self.d.saved_projects = lambda addr, folder: reads.pop(0)
+        before, run, after = self.d.guard_projects(info, 'tcp:127.0.0.1:7399', ['run'], TMP)
+        before(0, '')
+        self.assertEqual(after(0, '')[0], 0)
+        reads[:] = [{121: ('~T X', 'a')}, {121: ('~T X', 'a'), 127: ('NEW PROJECT', 'c')}]
+        before(0, '')
+        rc, out = after(0, '')
+        self.assertEqual(rc, 1)
+        self.assertIn("project 127 added ('NEW PROJECT')", out)
+
+    @needs_runner
+    def test_plan_info_reads_the_writes_header(self):
+        text = read(os.path.join(PLANS, 'menus.txt'))
+        plan = os.path.join(PLANS, 'writes-hdr.txt')
+        self.addCleanup(lambda: os.path.exists(plan) and os.remove(plan))
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write('writes = 128' + chr(10) + text)
+        info = self.d.plan_info(plan)
+        self.assertEqual(info['stock_writes'], {128})
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write('writes = 5' + chr(10) + text)
+        with self.assertRaises(daemon.Refused) as e:
+            self.d.plan_info(plan)
+        self.assertIn('only the test slots 121-128', str(e.exception))
+
     def test_every_unit_with_a_runner_guards_its_saved_projects(self):
         for unit in ('rytm', 'a4', 'digitone', 'digitakt'):
             if unit in daemon.UNITS:
@@ -1345,7 +2166,7 @@ class InProcess(unittest.TestCase):
         proc = type('P', (), {'poll': lambda self: None, 'pid': 99, 'terminate': lambda self: calls.append('stop'),
                               'wait': lambda self, t: 0})()
 
-        def start(s, a, snapshot=None, power_off=False):
+        def start(s, a, snapshot=None, power_off=False, usb_audio=False):
             calls.append(('start', a['build']))
             self.d.emulators[(s.sid, a['unit'])] = dict(proc=proc, session=s.sid, build='b',
                                                         address='tcp:127.0.0.1:7400')
@@ -1868,6 +2689,364 @@ class InProcess(unittest.TestCase):
         self.assertIn('POWER CYCLE BY HAND', body)
         self.assertIn('[kept] power-cycle', body)
 
+    def test_replug_usb_parts(self):
+        steps = [('a', ['tap NO', 'replug-usb', 'ping']), ('b', ['power-cycle']), ('c', ['expect-screen x 1'])]
+        self.assertTrue(daemon.is_replug_usb('replug-usb  # by hand'))
+        self.assertFalse(daemon.is_replug_usb('say replug-usb'))
+        self.assertTrue(daemon.is_stage_step('replug-usb'))
+        self.assertEqual(daemon.stage_parts(steps), [[('a', ['tap NO'])], [('a, after the USB replug', ['ping'])],
+                                                     [('c', ['expect-screen x 1'])]])
+        self.assertEqual(daemon.stage_steps(steps), ['replug-usb', 'power-cycle'])
+        self.assertEqual(daemon.replugs(steps), ['[a] replug-usb'])
+        self.assertEqual(daemon.power_cycles(steps), ['[b] power-cycle'])
+        hand = daemon.hand_steps(steps)
+        self.assertEqual(len(hand), 1)
+        self.assertTrue(hand[0].startswith('[a] replug-usb (') and 'not tested in the emulator' in hand[0], hand)
+
+    def test_usb_audio_play_parts(self):
+        """`usb-audio play SECS` is a stage step: the plan runs in parts around it; it needs the
+        seconds (1-600), a line of its own, the Rytm, and no (hardware) section or setup."""
+        steps = [('a', ['tap NO', 'usb-audio play 4  # speakers', 'expect-screen x 1']), ('b', ['usb-audio play 4'])]
+        self.assertTrue(daemon.is_usb_audio_play('usb-audio play 4'))
+        self.assertFalse(daemon.is_usb_audio_play('say usb-audio play 4'))
+        self.assertTrue(daemon.is_stage_step('usb-audio play 4'))
+        self.assertEqual(daemon.usb_audio_secs('usb-audio play 4  # x'), 4)
+        for bad in ('usb-audio play', 'usb-audio play 0', 'usb-audio play 601', 'usb-audio play x', 'usb-audio play 4 5'):
+            self.assertIsNone(daemon.usb_audio_secs(bad), bad)
+        self.assertEqual(daemon.stage_steps(steps), ['usb-audio play 4  # speakers', 'usb-audio play 4'])
+        self.assertEqual(len(daemon.stage_parts(steps)), 3)
+        self.assertEqual(daemon.usb_audio_plays(steps), ['[a] usb-audio play 4', '[b] usb-audio play 4'])
+        self.d.check_usb_audio('rytm', steps, 0)
+        for unit, st, setup, why in (
+                ('a4', steps, 0, 'runs on the Rytm'),
+                ('rytm', [('a', ['usb-audio play'])], 0, 'takes the seconds'),
+                ('rytm', [('a', ['usb-audio play 4; wait 1'])], 0, 'on a line of its own'),
+                ('rytm', [('a (hardware)', ['usb-audio play 4'])], 0, r'\(hardware\) section'),
+                ('rytm', [('a', ['usb-audio play 4']), ('b', ['ping'])], 1, 'in the setup')):
+            with self.assertRaisesRegex(daemon.Refused, why, msg=why):
+                self.d.check_usb_audio(unit, st, setup)
+
+    def test_usb_audio_emulator_args(self):
+        """The plan's play steps start analog-emu idle (it plays only in them); the emulator tool's
+        usb_audio switches USB CONFIG at 9 s; a build without the host is refused."""
+        self.assertEqual(self.d.emu_usb_audio_args('rytm', False), [])
+        self.d.emu_help = lambda unit: 'usage: rytm [--usb-audio [SECS]] [--usb-audio-idle]'
+        self.assertEqual(self.d.emu_usb_audio_args('rytm', True), ['--usb-audio-idle'])
+        self.assertEqual(self.d.emu_usb_audio_args('rytm', False, True), ['--usb-audio'])
+        self.d.emu_help = lambda unit: 'usage: rytm [--usb-midi-real]'
+        with self.assertRaisesRegex(daemon.Refused, 'has no USB AUDIO/MIDI host'):
+            self.d.emu_usb_audio_args('rytm', True)
+
+    def replug_sample(self, unit='rytm'):
+        """power-cycle.txt with its power-cycle step a USB replug, for `unit`."""
+        path = os.path.join(PLANS, 'replug-usb-%s.txt' % unit)
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(read(self.sample('power-cycle.txt', unit)).replace('power-cycle\n', 'replug-usb\n').replace(
+                'after a power cycle', 'after a USB replug').replace('name = power cycle', 'name = replug usb').replace(
+                'out = runs', 'out = runs-replug'))
+        return path
+
+    @needs_runner
+    def test_replug_usb_plans_refused(self, unit='rytm'):
+        plan = self.replug_sample(unit)
+        text = read(plan)
+        info = self.d.plan_info(plan)
+        self.assertEqual(info['replugs'], ['[kept] replug-usb'])
+        self.assertEqual(info['power_cycles'], [])
+        self.assertEqual(info['stages'], ['replug-usb'])
+        refs = 'refs = %s' % os.path.join(PLANS, 'refs', 'menus')
+        for change, why in (
+                (lambda t: t + 'replug-usb\n', 'USB replug 2 has no machine assertion'),
+                (lambda t: t + 'replug-usb\ntry ping\n', 'USB replug 2 has no machine assertion.*try'),
+                (lambda t: t.replace('replug-usb', 'replug-usb now'), 'takes nothing more'),
+                (lambda t: t.replace('replug-usb', 'replug-usb; wait 1'), 'on a line of its own'),
+                (lambda t: t.replace('[kept]', '[kept (hardware)]'), r'in a \(hardware\) section'),
+                (lambda t: t.replace('format = 1', 'format = 1\nsnapshot-after = kept') + '\n[after]\nsay done\n',
+                 'in the setup'),
+                (lambda t: t.replace('unit = %s' % unit, 'unit = digitone'), 'Rytm and A4|digihealth'),
+                (lambda t: t.replace('format = 1', 'format = 1\nflash = %s' % os.path.join(TMP, 'os', 'test-build.syx')),
+                 'cannot flash')):
+            bad = os.path.join(TMP, 'replug-bad.txt')
+            with open(bad, 'w', encoding='utf-8') as fh:
+                fh.write(change(text).replace('refs = refs/menus', refs))
+            with self.assertRaisesRegex(daemon.Refused, why, msg=why):
+                self.d.plan_info(bad)
+        with self.assertRaisesRegex(daemon.Refused, 'replug-usb runs on the Rytm and A4'):
+            self.d.check_replugs('digitone', info['steps'], None, 0)   # with digihealth set up too
+        # a ping after the replug is the machine assertion it needs (no screen check)
+        ping = os.path.join(TMP, 'replug-ping.txt')
+        with open(ping, 'w', encoding='utf-8') as fh:
+            fh.write(text.rsplit('replug-usb', 1)[0].replace('refs = refs/menus', refs) + 'replug-usb\nping\n')
+        self.assertEqual(self.d.plan_info(ping)['replugs'], ['[kept] replug-usb'])
+        # a power cycle after the replug: the replug's assertion must come before it
+        early = os.path.join(TMP, 'replug-early.txt')
+        with open(early, 'w', encoding='utf-8') as fh:
+            fh.write(text.replace('refs = refs/menus', refs).replace('replug-usb\n', 'replug-usb\npower-cycle\n'))
+        with self.assertRaisesRegex(daemon.Refused, 'USB replug 1 has no machine assertion'):
+            self.d.plan_info(early)
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        build = os.path.join(TMP, 'os', 'test-build.syx')
+        with self.assertRaisesRegex(daemon.Refused, 'replug-usb, usb-audio or mods steps: batches do not run those yet'):
+            self.d.t_batch(self.s, {'plan': plan, 'variants': [{}], 'build': build})
+
+    def test_runtime_steps_are_stage_steps(self):
+        steps = [('a', ['tap NO', 'runtime-start rt/host.py --x 1', 'expect-screen x 1', 'runtime-wait 20', 'ping'])]
+        self.assertTrue(daemon.is_stage_step('runtime-start rt/host.py'))
+        self.assertTrue(daemon.is_stage_step('runtime-wait 20'))
+        self.assertEqual(daemon.stage_steps(steps), ['runtime-start rt/host.py --x 1', 'runtime-wait 20'])
+        self.assertEqual(len(daemon.stage_parts(steps)), 3)
+
+    @needs_runner
+    def test_runtime_plan_emulator_only(self, unit='rytm'):
+        """A plan with runtime-start / runtime-wait: its script's sha256 is part of the pass key;
+        the go request, a hardware run_plan and a hardware stage list refuse it (emulator only);
+        while a runtime runs, the next parts reach the emulator through its proxy."""
+        script = os.path.join(PLANS, 'rt', 'host.py')
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, 'w', encoding='utf-8') as fh:
+            fh.write('import sys\nsys.exit(0)\n')
+        plan = os.path.join(PLANS, 'runtime-%s.txt' % unit)
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write(read(self.sample('power-cycle.txt', unit)).replace(
+                'power-cycle\n', 'runtime-start rt/host.py --expect session\nexpect-screen global-menu 2\nruntime-wait 20\n').replace(
+                'name = power cycle', 'name = runtime').replace('out = runs', 'out = runs-runtime'))
+        info = self.d.plan_info(plan)
+        self.assertEqual([os.path.basename(p) for p, _a in info['runtime']], ['host.py'])
+        self.assertEqual(info['stages'], ['runtime-start rt/host.py --expect session', 'runtime-wait 20'])
+        key = info['key']
+        with open(script, 'a', encoding='utf-8') as fh:
+            fh.write('# changed\n')
+        self.assertNotEqual(self.d.plan_info(plan)['key'], key)
+        with self.assertRaisesRegex(daemon.Refused, 'emulator only'):
+            self.d.go_request(self.s, {'plans': [plan]})
+        with self.assertRaisesRegex(daemon.Refused, 'emulator only'):
+            self.d.plan_stages(self.s, info, None, 'hardware', info['steps'])
+        for change, why in ((lambda t: t.replace('runtime-wait 20\n', ''), 'no runtime-wait after it'),
+                            (lambda t: t.replace('rt/host.py', '../host.py'), 'plan\'s folder|no such file'),
+                            (lambda t: t.replace('--expect session', '--port tcp:127.0.0.1:1'), 'gives the script'),
+                            (lambda t: t.replace('unit = %s' % unit, 'unit = digitone'), 'Rytm and A4|digihealth')):
+            bad = os.path.join(PLANS, 'runtime-bad.txt')
+            with open(bad, 'w', encoding='utf-8') as fh:
+                fh.write(change(read(plan)))
+            with self.assertRaisesRegex(daemon.Refused, why, msg=why):
+                self.d.plan_info(bad)
+
+        class Rt:                                   # a runtime of this session: emu_port gives its proxy
+            proxy = types.SimpleNamespace(stopped=False, analogrun_addr='tcp:127.0.0.1:9')
+        self.d.emulators[(self.s.sid, unit)] = {'proc': types.SimpleNamespace(poll=lambda: None),
+                                                'address': 'tcp:127.0.0.1:8'}
+        try:
+            self.d.runtimes[(self.s.sid, unit)] = Rt()
+            self.assertEqual(self.d.emu_port(self.s, unit), 'tcp:127.0.0.1:9')
+            Rt.proxy.stopped = True
+            self.assertEqual(self.d.emu_port(self.s, unit), 'tcp:127.0.0.1:8')
+        finally:
+            self.d.runtimes.pop((self.s.sid, unit), None)
+            self.d.emulators.pop((self.s.sid, unit), None)
+
+    @needs_runner
+    def test_runtime_only_plan_runs_in_parts(self, unit='rytm'):
+        """A plan whose only stage steps are runtime-start / runtime-wait runs in parts in the
+        emulator: no part the runner gets holds a runtime step (it knows none: 'unknown step');
+        run_plan target hardware still refuses it."""
+        self.fake_power_off_emulator(unit)
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        script = os.path.join(PLANS, 'rt', 'host.py')
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, 'w', encoding='utf-8') as fh:
+            fh.write('import sys\nsys.exit(0)\n')
+        plan = os.path.join(PLANS, 'runtime-only-%s.txt' % unit)
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write(read(self.sample('power-cycle.txt', unit)).replace(
+                'power-cycle\n', 'runtime-start rt/host.py --root D:\\Development\\x\nexpect-screen global-menu 2\n'
+                'runtime-wait 20\n').replace('name = power cycle', 'name = runtime only').replace(
+                'out = runs', 'out = runs-runtime-only'))
+        info = self.d.plan_info(plan)
+        self.assertFalse(info['power_cycles'] or info['replugs'] or info['usb_audio'] or info['mods_steps'])
+        self.assertEqual(info['runtime'][0][1], ['--root', 'D:\\Development\\x'])   # the Windows path as written
+        build = os.path.join(TMP, 'os', 'test-build.syx')
+        self.d.guard_projects = lambda info, addr, cmd, folder: cmd
+        given, twin = [], self.d.twin
+        self.d.twin = lambda info, *a, **k: given.append(k.get('sections')) or twin(info, *a, **k)
+        self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator', 'build': build})
+        job, cmd = self.started[-1]
+        names = [c.__name__ if callable(c) else 'runner' for c in cmd]
+        self.assertIn('runtime-start host.py (emulator only)', names)
+        self.assertIn('runtime-wait 20 s', names)
+        self.assertLess(names.index('runtime-start host.py (emulator only)'), names.index('runtime-wait 20 s'))
+        self.assertTrue(given and all(given), given)               # only parts, never the whole plan
+        for sections in given:
+            self.assertFalse([l for _, ls in sections for l in ls if l.startswith('runtime-')], sections)
+        with self.assertRaisesRegex(daemon.Refused, 'emulator only'):
+            self.d.t_run_plan(self.s, {'plan': plan, 'target': 'hardware'})
+
+    @needs_runner
+    def test_replug_usb_run_plan(self, unit='rytm'):
+        """A replug-usb step splits the plan into parts. In the emulator: the same emulator goes on
+        (no quit, no cold boot) and the next part reconnects; on the unit: the run waits for the
+        person (listen_done), then for the port to answer a ping. Both name the step in the go
+        request, the emulator's as not tested there."""
+        self.fake_power_off_emulator(unit)
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        plan = self.replug_sample(unit)
+        build = os.path.join(TMP, 'os', 'test-build.syx')
+        self.d.guard_projects = lambda info, addr, cmd, folder: cmd
+        self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator', 'build': build})
+        job, cmd = self.started[-1]
+        self.assertEqual([c.__name__ for c in cmd], ['part 1 of the plan',
+                                                     'USB replug 1 (emulator: not tested, same emulator)',
+                                                     'part 2 of the plan'])
+        e = self.d.emulators[(self.s.sid, unit)]
+        self.assertNotIn('--power-off', e['cmd'])                # a replug needs no power-off build
+        proc, boots, addr = e['proc'], e.get('boots'), e['address']
+        rc, line = cmd[1](0, '')
+        self.assertEqual(rc, 0, line)
+        self.assertIn('not tested in the emulator', line)
+        self.assertIn('reconnecting to the same emulator at %s' % addr, line)
+        self.assertIs(e['proc'], proc)                            # not quit, not restarted
+        self.assertIsNone(proc.poll())
+        self.assertEqual((e.get('boots'), e['address']), (boots, addr))
+        self.d.wait_for_os = lambda addr, tries=30: False         # an emulator that stopped answering
+        rc, line = cmd[1](0, '')
+        self.assertEqual(rc, 1)
+        self.assertIn('the emulator did not answer', line)
+        info = self.d.plan_info(plan)
+        import testplan
+        hw = self.d.plan_stages(self.s, info, job, 'hardware', info['steps'])
+        self.assertTrue(isinstance(hw[0], list) and callable(hw[1]) and isinstance(hw[2], list))
+        self.assertEqual(hw[1].__name__, 'USB replug 1 (by hand, waits for the person)')
+        part2 = testplan.parse(hw[2][-1])
+        self.assertEqual([n for n, _ in part2[1]], ['kept, after the USB replug'])
+        self.assertNotIn('replug-usb', ''.join(l for _, ls in part2[1] for l in ls))
+        pinged = []
+        self.d.ping_after_replug = lambda s, u, wait=None: (
+            pinged.append((u, os.path.exists(job.listen_file))) or (True, 'after 3 s, try 2'))
+        res = []
+        t = threading.Thread(target=lambda: res.append(hw[1](0, '')))
+        t.start()
+        for _ in range(50):
+            if os.path.exists(job.listen_file):
+                break
+            time.sleep(0.1)
+        flag = daemon.read_json(job.listen_file, {})
+        self.assertTrue(flag['replug_usb'])
+        self.assertFalse(flag.get('power_cycle'))
+        self.assertIn("replug the %s's USB cable by hand" % unit, flag['what'])
+        self.assertIn('not a power cycle', flag['what'])
+        time.sleep(0.3)
+        self.assertEqual(pinged, [])                              # no ping before the person's word
+        os.remove(job.listen_file)                                # listen_done
+        t.join(5)
+        self.assertEqual(res[0][0], 0, res)
+        self.assertIn('answered a ping again (after 3 s, try 2)', res[0][1])
+        self.assertEqual(pinged, [(unit, False)])
+        self.d.ping_after_replug = lambda s, u, wait=None: (False, '45 tries, last: no port')
+        res = []
+        t = threading.Thread(target=lambda: res.append(hw[1](0, '')))
+        t.start()
+        for _ in range(50):
+            if os.path.exists(job.listen_file):
+                break
+            time.sleep(0.1)
+        os.remove(job.listen_file)
+        t.join(5)
+        self.assertEqual(res[0][0], 1)
+        self.assertIn('did not answer a ping within %d s' % daemon.REPLUG_WAIT, res[0][1])
+        self.fake_pass(info)
+        _, body = self.d.go_request(self.s, {'plans': [plan]})
+        self.assertIn('USB REPLUG BY HAND, not a power cycle', body)
+        self.assertIn('not tested in the emulator', body)
+        self.assertIn('NOT TESTED IN THE EMULATOR: [kept] replug-usb', body)
+        self.assertNotIn('POWER CYCLE BY HAND', body)
+
+    @needs_runner
+    def test_replug_and_power_cycle_pass_is_recorded(self, unit='rytm'):
+        """An emulator pass of a plan with a USB replug and a power cycle: one verdict per part,
+        the pass recorded with both counts, and the replug named as not tested in the emulator."""
+        self.fake_power_off_emulator(unit)
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        self.d.guard_projects = lambda info, addr, cmd, folder: cmd
+        self.d.saved_projects = lambda addr, folder: {}
+        plan = os.path.join(TMP, 'replug-and-cycle.txt')
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write(read(self.replug_sample(unit)).replace('refs = refs/menus', 'refs = %s' % os.path.join(
+                PLANS, 'refs', 'menus')) + 'power-cycle\nping\n')
+        info = self.d.plan_info(plan)
+        self.assertEqual((info['replugs'], info['power_cycles']), (['[kept] replug-usb'], ['[kept] power-cycle']))
+        self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator',
+                                   'build': os.path.join(TMP, 'os', 'test-build.syx')})
+        job, cmd = self.started[-1]
+        self.assertEqual([c.__name__ for c in cmd], [
+            'part 1 of the plan', 'USB replug 1 (emulator: not tested, same emulator)', 'part 2 of the plan',
+            'power cycle 1 (emulator: power-off save, cold boot)', 'part 3 of the plan'])
+        out = ''
+        for n in range(3):
+            d = os.path.join(TMP, 'replug-cycle-run-%d' % n)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, 'summary.json'), 'w') as fh:
+                json.dump({'emulator': True, 'pass': True}, fh)
+            out += 'replug usb on the emulator: PASS (4 steps, 1 s) - %s\n' % d
+        self.done(job, 0, out)
+        self.assertEqual(job.state, 'pass', job.lines)
+        self.assertIn('recorded as the emulator pass for this plan', job.lines)
+        self.assertTrue(any(l.startswith('not tested here (skipped in the emulator): [kept] replug-usb (')
+                            and 'not tested in the emulator' in l for l in job.lines), job.lines)
+        ep = self.d.find_pass(info['key'])
+        self.assertEqual((ep['power_cycles'], ep['replugs'], len(ep['run_dirs'])), (1, 1, 3))
+
+    @needs_runner
+    def test_tap_noreply_plans(self):
+        """A plan whose key stops the firmware: tap-noreply, try readouts after it, then a USB
+        replug and the machine assertion that the unit answers again."""
+        text = read(self.replug_sample('rytm')).replace('refs = refs/menus', 'refs = %s' % os.path.join(
+            PLANS, 'refs', 'menus'))
+        crash = text.replace('replug-usb\n', 'tap-noreply YES\nwait 4\ntry shot crash.png\ntry ping\n'
+                             'try dump 0x4565fca8 348 k1.bin\nreplug-usb\n')
+        path = os.path.join(TMP, 'noreply.txt')
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(crash)
+        info = self.d.plan_info(path)
+        self.assertEqual(info['replugs'], ['[kept] replug-usb'])
+        self.assertTrue(any('tap-noreply YES: a key expected to stop the firmware' in f for f in info['check']['flags']),
+                        info['check'])
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(crash.replace('try ping\n', 'ping\n'))
+        self.assertEqual(info['check']['errors'], [])
+        errors = self.d.plan_info(path)['check']['errors']        # the plan checker's errors refuse the go
+        self.assertTrue(any('[kept] ping after tap-noreply in [kept]' in e for e in errors), errors)
+        with open(path, 'w', encoding='utf-8') as fh:     # nothing ends the dead stretch before the readback
+            fh.write(crash.replace('replug-usb\n', ''))
+        errors = self.d.plan_info(path)['check']['errors']
+        self.assertTrue(any('tap NO after tap-noreply' in e for e in errors), errors)
+
+    def test_ping_after_replug(self):
+        """The ping after a replug: a new runner process each try (under the claim) until one
+        answers, or the wait is over."""
+        count = os.path.join(TMP, 'replug-pings')
+        if os.path.exists(count):
+            os.remove(count)
+        fake = os.path.join(TMP, 'fake-elklock-ping.py')
+        with open(fake, 'w', encoding='utf-8') as fh:
+            fh.write('import os, sys\n'
+                     'p = %r\n'
+                     'n = (int(open(p).read()) if os.path.exists(p) else 0) + 1\n'
+                     'open(p, "w").write(str(n))\n'
+                     'assert sys.argv[1:3] == ["run", "rytm"] and sys.argv[-2:] == ["do", "ping"], sys.argv\n'
+                     'print("ping: product 0x10" if n >= int(os.environ.get("FAKE_PINGS", "3")) else "no port named X")\n'
+                     'sys.exit(0 if n >= int(os.environ.get("FAKE_PINGS", "3")) else 1)\n' % count)
+        saved = daemon.ELKLOCK
+        daemon.ELKLOCK = fake
+        self.addCleanup(setattr, daemon, 'ELKLOCK', saved)
+        ok, said = self.d.ping_after_replug(self.s, 'rytm', wait=30)
+        self.assertTrue(ok, said)
+        self.assertIn('try 3', said)
+        os.remove(count)
+        os.environ['FAKE_PINGS'] = '99'
+        self.addCleanup(lambda: os.environ.pop('FAKE_PINGS', None))
+        ok, said = self.d.ping_after_replug(self.s, 'rytm', wait=0)
+        self.assertFalse(ok)
+        self.assertEqual(said, '1 tries, last: no port named X')
+
     @needs_runner
     def test_batch_snapshot(self):
         saved = daemon.ANALOG_EMU, daemon.ELKFLASH
@@ -1966,6 +3145,36 @@ class InProcess(unittest.TestCase):
             self.assertFalse(os.path.exists(p), p)
         for p in stay + [busy]:
             self.assertTrue(os.path.exists(p), p)
+
+    def test_idle_emulator_folders_go(self):
+        emus, now = tempfile.mkdtemp(dir=TMP), time.time()        # no other test's emulator folders
+        self.addCleanup(setattr, daemon, 'EMUS', daemon.EMUS)
+        daemon.EMUS = emus
+
+        def folder(name, age_s, *files):
+            d = os.path.join(emus, name)
+            os.makedirs(d, exist_ok=True)
+            for f in files:
+                with open(os.path.join(d, f), 'wb') as fh:
+                    fh.write(b'x' * 10)
+                os.utime(os.path.join(d, f), (now - age_s,) * 2)
+            return d
+        ended = daemon.Session('e' * 36, 99999999, '')            # its client has exited
+        alive = daemon.Session('f' * 36, os.getpid(), '')
+        self.d.sessions.update({ended.sid: ended, alive.sid: alive})
+        gone = folder('rytm-' + 'e' * 8, 60, 'card.img', 'card.img.bak', 'emulator.log')
+        live = folder('a4-' + 'f' * 8, 60, 'card.img', 'flash.img', 'emulator.log')
+        # sessions not seen since the daemon started: the newest emulator_keep stay
+        unseen = [folder('rytm-%08d' % i, 60 * (i + 2), 'card.img') for i in range(daemon.CFG['emulator_keep'] + 2)]
+        try:
+            self.assertEqual(self.d.prune_emu_copies(), 50)
+        finally:
+            for sid in (ended.sid, alive.sid):
+                self.d.sessions.pop(sid, None)
+        self.assertFalse(os.path.exists(gone))
+        self.assertTrue(os.path.isfile(os.path.join(live, 'flash.img')))    # it may restart from its flash
+        self.assertTrue(all(os.path.isdir(d) for d in unseen[:daemon.CFG['emulator_keep']]))
+        self.assertFalse(any(os.path.exists(d) for d in unseen[daemon.CFG['emulator_keep']:]))
 
     def test_a_saved_start_leaves_no_emulator_copies(self):
         folder = tempfile.mkdtemp(dir=TMP)
@@ -2511,6 +3720,14 @@ class InProcess(unittest.TestCase):
                         '/mods/~T NAV/.armed', '/mods/~T NAV/~T A/active', '/mods/~T .', '/mods/~T NAV/..'):
                 with self.assertRaisesRegex(daemon.Refused, 'not a /mods test item|modsgate'):
                     daemon.drive_items({'drive_items': [{'unit': 'rytm', 'path': bad}]})
+            self.assertEqual(daemon.drive_items({'drive_items': [{'unit': 'a4', 'path': '/mods/~T DL/'}]}),
+                             {'a4': ['/mods/~T DL']})
+            with self.assertRaisesRegex(daemon.Refused, 'no \\+Drive sample tool'):
+                daemon.drive_items({'drive_items': [{'unit': 'a4', 'path': '/~T DL'}]})
+            with self.assertRaisesRegex(daemon.Refused, 'not a /mods test item'):
+                daemon.drive_items({'drive_items': [{'unit': 'a4', 'path': '/mods/DRUMS'}]})
+            with self.assertRaisesRegex(daemon.Refused, 'no Drive Loader /mods'):
+                daemon.drive_items({'drive_items': [{'unit': 'digitone', 'path': '/mods/~T DL'}]})
             daemon.MODSGATE = None
             with self.assertRaisesRegex(daemon.Refused, 'tools.modsgate is not set'):
                 daemon.drive_items({'drive_items': [{'unit': 'rytm', 'path': '/mods/~T NAV'}]})
@@ -2570,14 +3787,16 @@ class InProcess(unittest.TestCase):
         self.assertEqual(ran[-1], ('ls',))               # /mods listed last
         self.assertTrue(daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid))
 
-    def release_with_manifest(self, tree, manifest, refuse=()):
+    def release_with_manifest(self, tree, manifest, refuse=(), unit='rytm'):
         """Claim, write `manifest` as the claim's (as the write policy would), release with a
         fake modsgate over `tree`; rm of a name in `refuse` exits 3 (the policy). -> (ran, result
         or the Refused text, the handoff note)."""
-        ran = []
+        ran, units = [], []
 
         def fake(cmd, **kw):
-            args = cmd[cmd.index(daemon.MODSGATE) + 3:]
+            at = cmd.index(daemon.MODSGATE)
+            args = cmd[cmd.index('--port', at) + 2:]
+            units.append(cmd[cmd.index('--unit', at) + 1] if '--unit' in cmd[at:] else 'rytm')
             ran.append(tuple(args))
             if args[0] == 'ls':
                 rel = args[1] if len(args) > 1 else ''
@@ -2594,9 +3813,9 @@ class InProcess(unittest.TestCase):
         with open(daemon.MODSGATE, 'w') as fh:
             fh.write('# stand-in\n')
         self.d.check_connected = lambda unit, target: None
-        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', unit, '--for', 'elkbench test'],
                        env=self.s.env(), capture_output=True)
-        nonce = daemon.elklock.holder('rytm')['nonce']
+        nonce = daemon.elklock.holder(unit)['nonce']
         mpath = os.path.join(daemon.elklock.DIR, 'manifests', '%s.json' % nonce)
         os.makedirs(os.path.dirname(mpath), exist_ok=True)
         with open(mpath, 'w', encoding='utf-8') as fh:
@@ -2606,17 +3825,105 @@ class InProcess(unittest.TestCase):
                                                    else real_run(cmd, **kw))
         try:
             try:
-                res = self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+                res = self.d.t_release(self.s, {'unit': unit, 'note': 'x'})
             except daemon.Refused as e:
                 res = str(e)
         finally:
             daemon.MODSGATE, daemon.subprocess.run = saved
             del self.d.check_connected
         try:
-            note = json.loads(read(os.path.join(daemon.elklock.DIR, 'rytm.handoff.json')))['note']
+            note = json.loads(read(os.path.join(daemon.elklock.DIR, '%s.handoff.json' % unit)))['note']
         except (OSError, ValueError):
             note = ''
+        self.assertEqual(set(units), {unit})            # modsgate asked about this unit's claim
         return ran, res, note
+
+    def release_telos(self, telos, manifest, saved=None):
+        """Claim the Rytm, write `manifest` as the claim's, release through the stand-in modsgate
+        answering TELOS protocol 2 from `telos` (FAKE_TELOS). -> (result or Refused text, TELOS state,
+        the stand-in's route calls)"""
+        tp = os.path.join(TMP, 'release-telos.json')
+        with open(tp, 'w') as fh:
+            json.dump(telos, fh)
+        route = os.path.join(TMP, 'release-telos-mods.json')
+        with open(route, 'w') as fh:
+            json.dump({}, fh)
+        env = dict(FAKE_TELOS=tp, FAKE_MODS=route)
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        saved_gate, saved_clear = daemon.MODSGATE, daemon.clears_at_release
+        daemon.MODSGATE = os.path.join(TMP, 'fake-modsgate.py')
+        daemon.clears_at_release = lambda u: False
+        self.d.check_connected = lambda unit, target: None
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],
+                       env=self.s.env(), capture_output=True)
+        nonce = daemon.elklock.holder('rytm')['nonce']
+        mpath = os.path.join(daemon.elklock.DIR, 'manifests', '%s.json' % nonce)
+        os.makedirs(os.path.dirname(mpath), exist_ok=True)
+        with open(mpath, 'w', encoding='utf-8') as fh:
+            json.dump(dict(manifest, claim=nonce), fh)
+        if saved is not None:
+            self.s.mods_saved[('rytm', 'hardware')] = saved
+        try:
+            try:
+                res = self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+            except daemon.Refused as e:
+                res = str(e)
+        finally:
+            daemon.MODSGATE, daemon.clears_at_release = saved_gate, saved_clear
+            del self.d.check_connected
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        with open(tp) as fh:
+            state = json.load(fh)
+        with open(route) as fh:
+            mods = json.load(fh)
+        if daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid):
+            subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                           env=self.s.env(), capture_output=True)
+        return res, state, mods
+
+    def test_release_on_protocol_2_sets_back_and_deletes_by_telos(self):
+        """Protocol 2 (no /mods route): release sets the run's ~T entry back off (SET), reads active back
+        as saved, deletes the claim's manifest names by TELOS DELETE and shows them gone in the TELOS
+        list; the owner's entry is never set or deleted, and no route call is made."""
+        keep = os.path.join(TMP, 'active-saved.bin')
+        with open(keep, 'wb') as fh:
+            fh.write(b'drive-hello-0.1.elemod\n')
+        telos = dict(protocol=2, entries={'drive-hello-0.1.elemod': {'on': 1, 'data': '00'},
+                                          '~T a-0.1.elemod': {'on': 1, 'data': '01'},
+                                          '~T b-0.1.elemod': {'on': 0, 'data': '02'}})
+        manifest = {'files': {'~T a-0.1.elemod': {'put': 't'}, '~T b-0.1.elemod': {'put': 't'}}, 'folders': {}}
+        res, state, mods = self.release_telos(telos, manifest, saved=dict(active=keep, on=['drive-hello-0.1.elemod']))
+        self.assertIn('ok: released rytm', res[0], res)
+        self.assertEqual(sorted(state['entries']), ['drive-hello-0.1.elemod'])
+        self.assertEqual(state['entries']['drive-hello-0.1.elemod']['on'], 1)
+        touched = [c[1] for c in state['calls'] if c[0] in ('set', 'delete')]
+        self.assertNotIn('drive-hello-0.1.elemod', touched)
+        self.assertIn(['set', '~T a-0.1.elemod', 'off'], state['calls'])
+        self.assertTrue(any('read back byte for byte' in l for l in res), res)
+        self.assertTrue(any('gone from the TELOS list (protocol 2)' in l for l in res), res)
+        self.assertEqual(mods, {})                  # the route's stand-in never ran (no ls, no rm)
+        self.assertFalse(daemon.elklock.holder('rytm'))
+
+    def test_release_on_protocol_2_keeps_claim_when_entry_stays(self):
+        telos = dict(protocol=2, entries={'~T a-0.1.elemod': {'on': 0, 'data': '01'}}, stuck=['~T a-0.1.elemod'])
+        res, state, _mods = self.release_telos(telos, {'files': {'~T a-0.1.elemod': {'put': 't'}}, 'folders': {}})
+        self.assertIn('claim is kept', res)
+        self.assertIn('still in the TELOS list: ~T a-0.1.elemod', res)
+
+    def test_release_on_protocol_2_route_folder_not_shown_gone(self):
+        """A route-era ~T folder in the manifest: its files go by TELOS DELETE, but the folder is not
+        visible over TELOS, so the claim is kept and the release says why."""
+        telos = dict(protocol=2, entries={'~T c-0.1.elemod': {'on': 0, 'data': '01'}})
+        manifest = {'files': {'~T NAV/~T c-0.1.elemod': {'put': 't'}}, 'folders': {'~T NAV': {'first': 't'}}}
+        res, state, _mods = self.release_telos(telos, manifest)
+        self.assertIn('claim is kept', res)
+        self.assertIn('no /mods folders over TELOS', res)
+        self.assertEqual(state['entries'], {})
 
     def test_release_removes_claim_manifest(self):
         """With no drive_items in any go, release removes what the claim's manifest records: its
@@ -2652,6 +3959,27 @@ class InProcess(unittest.TestCase):
         self.assertTrue(daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid))
         subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
                        env=self.s.env(), capture_output=True)
+
+    def test_release_removes_a4_claim_manifest(self):
+        """On the A4 (its Drive Loader serves /mods through the same route), release removes what
+        the A4 claim's manifest records through modsgate --unit a4, and leaves the owner's items."""
+        tree = {'': [('drive-hello-0.1.elemod', False), ('dl-a4-0.1.elemod', False), ('~T A4', True)],
+                '~T A4': [('~T x-0.1.elemod', False)]}
+        manifest = {'files': {'dl-a4-0.1.elemod': {'put': 't', 'unit': 'a4'},
+                              '~T A4/~T x-0.1.elemod': {'put': 't', 'unit': 'a4'}},
+                    'folders': {'~T A4': {'first': 't', 'unit': 'a4'}}}
+        saved = daemon.clears_at_release
+        daemon.clears_at_release = lambda u: False      # the test slots: their own tests
+        try:
+            ran, res, note = self.release_with_manifest(tree, manifest, unit='a4')
+        finally:
+            daemon.clears_at_release = saved
+        self.assertEqual([a[1] for a in ran if a[0] == 'rm'], ['~T A4/~T x-0.1.elemod', '~T A4',
+                                                               'dl-a4-0.1.elemod'])
+        self.assertEqual(tree[''], [('drive-hello-0.1.elemod', False)])
+        self.assertIn('ok: released a4', res[0])
+        self.assertIn('/mods/dl-a4-0.1.elemod', note)
+        self.assertFalse(daemon.elklock.holder('a4'))
 
     def release_after_mods_remove(self, flash_after=True, put_again=False, stock=True):
         """A hardware mods-put and mods-remove of "~T BASE" through the stand-in modsgate (a go named
@@ -2694,7 +4022,10 @@ class InProcess(unittest.TestCase):
         ran = []
 
         def fake(cmd, **kw):                    # stock: no Drive Loader to answer a /mods listing
-            ran.append(tuple(cmd[cmd.index(daemon.MODSGATE) + 3:]))
+            args = tuple(cmd[cmd.index(daemon.MODSGATE) + 3:])
+            if args[:2] == ('telos', 'info'):    # nor TELOS: modsgate's NOREPLY, so the route path
+                return subprocess.CompletedProcess(cmd, 2, 'TELOS INFO NOREPLY no reply to INFO (seq 1) within 5 s\n', '')
+            ran.append(args)
             return subprocess.CompletedProcess(cmd, 1, '', 'no reply from the Drive Loader\n')
         saved = daemon.MODSGATE, daemon.subprocess.run
         daemon.MODSGATE = os.path.join(TMP, 'modsgate.py')
@@ -2731,17 +4062,268 @@ class InProcess(unittest.TestCase):
         self.assertNotIn('rytm', self.s.mods_gone)
 
     def test_release_on_stock_without_record_refuses(self):
-        """A removal before an earlier flash, not the last one, proves nothing: release lists /mods,
-        which stock cannot, and keeps the claim."""
+        """A removal before an earlier flash, not the last one, proves nothing: on stock, which cannot
+        list /mods, release asks nothing of the unit, names the folder not shown gone and keeps the
+        claim; accept_stock_cleared is the owner's choice it names."""
         res, ran, _note = self.release_after_mods_remove(flash_after=False)
-        self.assertIn(('ls',), ran)
+        self.assertEqual(ran, [])
         self.assertIn('claim is kept', res)
+        self.assertIn('/mods/~T BASE NOT shown gone', res)
+        self.assertIn('accept_stock_cleared', res)
         self.assertTrue(daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid))
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
 
     def test_release_mods_put_after_remove_voids_record(self):
         res, ran, _note = self.release_after_mods_remove(put_again=True)
-        self.assertIn(('ls',), ran)
+        self.assertEqual(ran, [])
+        self.assertIn('/mods/~T BASE NOT shown gone', res)
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
+
+    def telos_run_then_stock(self, tgt='hardware', put_after=False, read_store=True, stock=True, accept=False):
+        """T735 (2026-12-21) as it ran: the stored pre-go INFO says protocol 2, run start's INFO answers 3;
+        two ~T puts (the write policy records them in the claim manifest), the Mod Shop view replaces them
+        (not through modsgate), the successors deleted, a whole TELOS list with neither, a store-send, a
+        restart, READ .store.new NOT_FOUND; then the flash onto stock and release, where nothing answers
+        TELOS. tgt: whose calls those were (an emulator pass is no evidence). -> (pre-flash refusal or
+        None, release result or Refused text, the modsgate calls release made, the handoff note)"""
+        d = tempfile.mkdtemp(dir=TMP)
+        tp = os.path.join(d, 'telos.json')
+        with open(tp, 'w') as fh:
+            json.dump(dict(protocol=3, entries={}, files={}), fh)
+        a_, b_ = '~T comp-preview-1.0.elemod', '~T velocity-humanise-1.1.elemod'
+        for n in (a_, b_, 'store-a'):
+            with open(os.path.join(d, n), 'wb') as fh:
+                fh.write(b'mod')
+        saved_env = os.environ.get('FAKE_TELOS')
+        os.environ['FAKE_TELOS'] = tp
+        os.environ['FAKE_MODS'] = os.path.join(d, 'mods.json')    # the route's stand-in: never used here
+        with open(os.environ['FAKE_MODS'], 'w') as fh:
+            json.dump({}, fh)
+        info_p = os.path.join(daemon.STATE, 'unit-state', 'rytm-telos.json')
+        daemon.write_json(info_p, {'protocol': 2, 'time': 0})       # the last hardware INFO before the go
+        self.addCleanup(lambda: os.path.exists(info_p) and os.remove(info_p))
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],
+                       env=self.s.env(), capture_output=True)
+        nonce = daemon.elklock.holder('rytm')['nonce']
+        mpath = os.path.join(daemon.elklock.DIR, 'manifests', '%s.json' % nonce)
+        os.makedirs(os.path.dirname(mpath), exist_ok=True)
+        with open(mpath, 'w', encoding='utf-8') as fh:     # modsgate's put records these (INFO 3 >= 2)
+            json.dump({'claim': nonce, 'files': {a_: {'put': 't'}, b_: {'put': 't'}}, 'folders': {}}, fh)
+        real_cmd, real_gate = self.d.mods_cmd, daemon.MODSGATE
+        self.d.mods_cmd = lambda s, unit, t, *args: real_cmd(s, unit, 'emulator', *args)  # the stand-in
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
+        daemon.MODSGATE = os.path.join(TMP, 'fake-modsgate.py')
+        call = lambda *a: self.d.modsgate(self.s, 'rytm', tgt, [], *a)       # noqa: E731
+
+        def shop_replaces():
+            with open(tp) as fh:
+                T = json.load(fh)
+            for old, new in ((a_, '~T comp-preview-1.1.elemod'), (b_, '~T velocity-humanise-1.2.elemod')):
+                T['entries'][new] = T['entries'].pop(old)
+            with open(tp, 'w') as fh:
+                json.dump(T, fh)
+        try:
+            call('telos', 'info')
+            if tgt == 'hardware':
+                self.assertEqual(daemon.read_json(info_p, {})['protocol'], 3)   # run start's INFO is kept
+            call('telos', 'put', os.path.join(d, b_), '--on')
+            call('telos', 'put', os.path.join(d, a_))
+            shop_replaces()
+            call('telos', 'delete', '~T comp-preview-1.1.elemod')
+            call('telos', 'delete', '~T velocity-humanise-1.2.elemod')
+            call('telos', 'list', '--short')                    # a short list is no proof
+            call('telos', 'list')
+            call('telos', 'store-send', os.path.join(d, 'store-a'))
+            self.s.store_sent.add(('rytm', 'hardware')) if tgt == 'hardware' else None
+            call('telos', 'restart')
+            if read_store:
+                call('telos', 'read', '.store.new', '--out', os.path.join(d, 'pending.bin'))
+            if put_after:
+                call('telos', 'put', os.path.join(d, a_))
+        finally:
+            self.d.mods_cmd, daemon.MODSGATE = real_cmd, real_gate
+            del self.d.emu_port
+            if saved_env is None:
+                os.environ.pop('FAKE_TELOS', None)
+            else:
+                os.environ['FAKE_TELOS'] = saved_env
+        if tgt != 'hardware':                    # the session's hardware store-send, for release
+            self.s.store_sent.add(('rytm', 'hardware'))
+        os_file = 'stock.syx' if stock else 'test-build.syx'
+        sha = daemon.sha256(os.path.join(TMP, 'os', os_file))
+        try:
+            self.d.check_telos_before_stock(self.s, 'rytm', sha, 'plan F2 (it flashes)', False)
+            pre = None
+        except daemon.Refused as e:
+            pre = str(e)
+        self.s.os_left['rytm'] = (os_file, stock, sha)
+        self.s.flashed_at['rytm'] = next(self.s.steps)
+        ran = []
+
+        def fake(cmd, **kw):                    # stock: no TELOS, no /mods route
+            args = tuple(cmd[cmd.index(daemon.MODSGATE) + 3:])
+            ran.append(args)
+            if args[:1] == ('telos',):
+                return subprocess.CompletedProcess(cmd, 2, 'TELOS %s NOREPLY no reply (seq 1) within 30 s\n'
+                                                   % args[1].upper(), '')
+            return subprocess.CompletedProcess(cmd, 2, 'REFUSED: the unit refused command 0x5c: Error: Could not '
+                                                       'resolve path\n', '')
+        saved = daemon.MODSGATE, daemon.subprocess.run, daemon.clears_at_release
+        daemon.MODSGATE = os.path.join(TMP, 'modsgate.py')
+        with open(daemon.MODSGATE, 'w') as fh:
+            fh.write('# stand-in\n')
+        daemon.clears_at_release = lambda u: False
+        self.d.check_connected = lambda unit, target: None
+        real_run = daemon.subprocess.run
+        daemon.subprocess.run = lambda cmd, **kw: (fake(cmd, **kw) if daemon.MODSGATE in cmd
+                                                   else real_run(cmd, **kw))
+        try:
+            try:
+                res = self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x', 'accept_stock_cleared': accept})
+            except daemon.Refused as e:
+                res = str(e)
+        finally:
+            daemon.MODSGATE, daemon.subprocess.run, daemon.clears_at_release = saved
+            del self.d.check_connected
+        try:
+            note = json.loads(read(os.path.join(daemon.elklock.DIR, 'rytm.handoff.json')))['note']
+        except (OSError, ValueError):
+            note = ''
+        if daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid):
+            self.addCleanup(subprocess.run, [sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test',
+                                             '--no-snapshot'], env=self.s.env(), capture_output=True)
+        self.s.store_sent.discard(('rytm', 'hardware'))
+        self.s.telos_ev.pop('rytm', None)
+        self.s.os_left.pop('rytm', None)
+        self.s.flashed_at.pop('rytm', None)
+        return pre, res, ran, note
+
+    def test_release_after_stock_credits_telos_read_back(self):
+        """The T735 sequence: the stock flash is allowed (every item was shown gone on the loader), and
+        release asks nothing of stock, credits the whole TELOS list and READ .store.new NOT_FOUND, and
+        releases with no flag."""
+        pre, res, ran, note = self.telos_run_then_stock()
+        self.assertIsNone(pre)
+        self.assertEqual(ran, [])
+        self.assertTrue(res[0].startswith('ok: released rytm'), res)
+        self.assertTrue(any('/mods/~T comp-preview-1.0.elemod gone: a whole TELOS list (' in l
+                            for l in res), res)
+        self.assertTrue(any('no .store.new pending: TELOS READ NOT_FOUND' in l for l in res), res)
+        self.assertIn('removed (TELOS read-back in the run)', note)
+        self.assertFalse(daemon.elklock.holder('rytm'))
+
+    def test_release_after_stock_put_after_evidence_refuses(self):
+        """A put after the last list voids that list for the name: the stock flash is refused, and on
+        stock release names it NOT shown gone and keeps the claim; accept_stock_cleared releases, the
+        note naming what was not shown gone."""
+        pre, res, ran, _note = self.telos_run_then_stock(put_after=True)
+        self.assertIn('puts stock on the rytm', pre)
+        self.assertIn('/mods/~T comp-preview-1.0.elemod: no TELOS LIST, READ or DELETE', pre)
+        self.assertNotIn('velocity-humanise', pre)
+        self.assertEqual(ran, [])
+        self.assertIsInstance(res, str)
         self.assertIn('claim is kept', res)
+        self.assertIn('/mods/~T comp-preview-1.0.elemod NOT shown gone', res)
+        self.assertIn('accept_stock_cleared', res)
+        self.assertTrue(daemon.elklock.mine(daemon.elklock.holder('rytm'), session=self.s.sid))
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
+        pre, res, ran, note = self.telos_run_then_stock(put_after=True, accept=True)
+        self.assertEqual(ran, [])
+        self.assertTrue(res[0].startswith('ok: released rytm'), res)
+        self.assertIn('NOT ALL REMOVED', note)
+        self.assertIn('~T comp-preview-1.0.elemod NOT shown gone', note)
+
+    def test_release_after_stock_store_new_unread_refuses(self):
+        """No READ .store.new after the store-send: on stock release cannot DELETE it, so it says so and
+        keeps the claim, with accept_stock_cleared named (no waiting 30 s on a NOREPLY)."""
+        pre, res, ran, _note = self.telos_run_then_stock(read_store=False)
+        self.assertIn('.store.new: no READ .store.new NOT_FOUND', pre)
+        self.assertEqual(ran, [])
+        self.assertIn('.store.new NOT shown gone', res)
+        self.assertIn('accept_stock_cleared', res)
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
+        _pre, res, ran, note = self.telos_run_then_stock(read_store=False, accept=True)
+        self.assertTrue(res[0].startswith('ok: released rytm'), res)
+        self.assertIn('.store.new NOT shown gone', note)
+
+    def test_release_after_stock_emulator_calls_are_no_evidence(self):
+        """The same calls on the emulator prove nothing about the unit."""
+        pre, res, ran, _note = self.telos_run_then_stock(tgt='emulator')
+        self.assertIn('puts stock on the rytm', pre)
+        self.assertEqual(ran, [])
+        self.assertIn('NOT shown gone', res)
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test', '--no-snapshot'],
+                       env=self.s.env(), capture_output=True)
+
+    def test_stock_flash_gate_on_hardware_flash(self):
+        """t_flash onto stock with a TELOS put not shown gone and /mods/active saved by a real telos put
+        step (never written back) is refused, naming both; accept_stock_cleared gets past the gate to
+        the next check. Release on stock then names /mods/active too."""
+        d = tempfile.mkdtemp(dir=TMP)
+        tp = os.path.join(d, 'telos.json')
+        with open(tp, 'w') as fh:
+            json.dump(dict(protocol=3, entries={}, files={}), fh)
+        with open(os.path.join(d, '~T x-0.1.elemod'), 'wb') as fh:
+            fh.write(b'mod')
+        env = dict(FAKE_TELOS=tp, FAKE_MODS=os.path.join(d, 'mods.json'))
+        with open(env['FAKE_MODS'], 'w') as fh:
+            json.dump({}, fh)
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        subprocess.run([sys.executable, daemon.ELKLOCK, 'claim', 'rytm', '--for', 'elkbench test'],
+                       env=self.s.env(), capture_output=True)
+        self.addCleanup(subprocess.run, [sys.executable, daemon.ELKLOCK, 'release', 'rytm', '--note', 'test',
+                                         '--no-snapshot'], env=self.s.env(), capture_output=True)
+        nonce = daemon.elklock.holder('rytm')['nonce']
+        mpath = os.path.join(daemon.elklock.DIR, 'manifests', '%s.json' % nonce)
+        os.makedirs(os.path.dirname(mpath), exist_ok=True)
+        with open(mpath, 'w', encoding='utf-8') as fh:
+            json.dump({'claim': nonce, 'files': {'~T x-0.1.elemod': {'put': 't'}}, 'folders': {}}, fh)
+        real_cmd, real_gate = self.d.mods_cmd, daemon.MODSGATE
+        self.d.mods_cmd = lambda s, unit, t, *args: real_cmd(s, unit, 'emulator', *args)
+        self.d.emu_port = lambda s, unit: 'tcp:127.0.0.1:1'
+        daemon.MODSGATE = os.path.join(TMP, 'fake-modsgate.py')
+        try:
+            rc, out = self.d.mods_stage(self.s, 'rytm', 'hardware', 'telos put "~T x-0.1.elemod"', d)(0, '')
+            self.assertEqual(rc, 0, out)
+            self.assertIn(('rytm', 'hardware'), self.s.mods_saved)
+        finally:
+            self.d.mods_cmd, daemon.MODSGATE = real_cmd, real_gate
+            del self.d.emu_port
+            for k, v in saved_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        img = self.saved['stock'][0]
+        with self.assertRaises(daemon.Refused) as e:
+            self.d.t_flash(self.s, {'unit': 'rytm', 'image': img, 'target': 'hardware'})
+        self.assertIn('puts stock on the rytm', str(e.exception))
+        self.assertIn('/mods/~T x-0.1.elemod: no TELOS LIST', str(e.exception))
+        self.assertIn('/mods/active: saved before', str(e.exception))
+        with self.assertRaisesRegex(daemon.Refused, 'give over'):      # past the gate
+            self.d.t_flash(self.s, {'unit': 'rytm', 'image': img, 'target': 'hardware',
+                                    'accept_stock_cleared': True})
+        sha = daemon.sha256(img)
+        self.s.os_left['rytm'] = (os.path.basename(img), True, sha)
+        self.s.flashed_at['rytm'] = next(self.s.steps)
+        saved_clear = daemon.clears_at_release
+        daemon.clears_at_release = lambda u: False
+        try:
+            with self.assertRaisesRegex(daemon.Refused, '/mods/active NOT written back.*stock'):
+                self.d.t_release(self.s, {'unit': 'rytm', 'note': 'x'})
+        finally:
+            daemon.clears_at_release = saved_clear
+            for k in ('os_left', 'flashed_at', 'mods_saved', 'telos_ev'):
+                getattr(self.s, k).clear()
+
+    def test_release_on_loader_credits_telos_read_back(self):
+        """Left on a loader build, the items the run showed gone need no DELETE either."""
+        pre, res, ran, _note = self.telos_run_then_stock(stock=False)
+        self.assertIsNone(pre)                   # not a stock flash: no gate
+        self.assertEqual(ran, [])
+        self.assertTrue(res[0].startswith('ok: released rytm'), res)
 
     def test_release_on_loader_os_still_lists(self):
         """Left on the rest OS (a loader build), release lists /mods itself as before."""
@@ -2878,6 +4460,49 @@ class InProcess(unittest.TestCase):
         self.assertNotEqual(info('send "%s"' % dump.replace('\\', '/'))['key'], sent)
         self.assertNotEqual(plain, sent)
 
+    def test_plan_drive_put(self):
+        """drive-put: the WAV by absolute path, vouched for by the pass, listed in the go, and its
+        +Drive folder named in drive_items."""
+        import wave
+        with open(os.path.join(PLANS, 'menus.txt'), encoding='utf-8') as fh:
+            text = fh.read()
+        plan = os.path.join(PLANS, 'drive-put.txt')
+        wav = os.path.join(TMP, 'up.wav')
+        with wave.open(wav, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(48000)
+            w.writeframes(bytes(400))
+        fwd = wav.replace('\\', '/')
+
+        def info(steps):
+            with open(plan, 'w', encoding='utf-8') as fh:
+                fh.write(text + '\n[upload]\nsay proves works: it ends cut\n' + steps + '\n')
+            return self.d.plan_info(plan)
+        plain = info('expect-screen home 2')['key']
+        with self.assertRaisesRegex(daemon.Refused, 'absolute path'):
+            info('drive-put up.wav "/~T UP/~T A"\ndrive-put-wait 5 any')
+        with self.assertRaisesRegex(daemon.Refused, 'absolute \\+Drive file path'):
+            info('drive-put "%s" "~T A"\ndrive-put-wait 5 any' % fwd)
+        one = info('drive-put "%s" "/~T UP/~T A" gap=20\ndrive-put-wait 5 cut' % fwd)
+        self.assertNotEqual(one['key'], plain)
+        self.assertEqual(one['drive_puts'][0][4], '/~T UP/~T A')
+        self.assertEqual(one['check']['errors'], [])
+        with wave.open(wav, 'wb') as w:            # another WAV: another key
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(48000)
+            w.writeframes(bytes(402))
+        self.assertNotEqual(info('drive-put "%s" "/~T UP/~T A" gap=20\ndrive-put-wait 5 cut' % fwd)['key'],
+                            one['key'])
+        self.assertTrue(info('drive-put "%s" "/~T UP/~T A"' % fwd)['check']['errors'])   # no wait
+
+    def test_drive_put_args(self):
+        self.assertEqual(daemon.drive_put_args(['drive-put', 'a.wav', '/~T X/~T Y', 'gap=5']), ('a.wav', '/~T X/~T Y'))
+        for bad in (['drive-put', 'a.wav'], ['drive-put', 'a.wav', '~T X'], ['drive-put', 'a', 'b', 'c']):
+            with self.subTest(bad=bad), self.assertRaises(daemon.Refused):
+                daemon.drive_put_args(bad)
+
     def kit_request(self):
         req = os.path.join(TMP, 'kitreq.syx')
         with open(req, 'wb') as fh:
@@ -2898,10 +4523,26 @@ class InProcess(unittest.TestCase):
                                            'capture din 5', 'send din', 'send a.syx', 'cc 1 2 3']),
                          ['send a.syx din', 'capture k.syx 6 any din', 'capture k.syx 6 din'])
         self.assertEqual(daemon.din_steps(['cc 1 2 3 din', 'nrpn 1 0 112 9856 din', 'note 1 60 100 din',
-                                           'bend 1 0 din', 'at 1 70 din', 'at 1 din', 'bend 1 0']),
+                                           'bend 1 0 din', 'at 1 70 din', 'at 1 din', 'bend 1 0',
+                                           'pc 1 5 din', 'pc 1 5']),
                          ['cc 1 2 3 din', 'nrpn 1 0 112 9856 din', 'note 1 60 100 din', 'bend 1 0 din',
-                          'at 1 70 din'])
-        self.assertTrue({'bend', 'at'} <= daemon.STEP_OPS)
+                          'at 1 70 din', 'pc 1 5 din'])
+        self.assertTrue({'bend', 'at', 'pc'} <= daemon.STEP_OPS)
+        self.assertIn('pc', daemon.plancheck.WRITE_OPS)
+
+    def test_spp_step(self):
+        """spp BEATS: a steps-tool step and a write; USB only (no DIN leg); refused with a bad BEATS
+        before anything starts, and on the Digitone (digirun has no spp)."""
+        self.assertIn('spp', daemon.STEP_OPS)
+        self.assertIn('spp', daemon.plancheck.WRITE_OPS)
+        self.assertEqual(daemon.din_steps(['spp 4', 'spp 4 din']), [])
+        self.assertIn('spp', daemon.DIGI_NO_STEPS)
+        for bad, why in (('spp -1', '0..16383'), ('spp 16384', '0..16383'), ('spp 1.5', 'an integer'),
+                         ('spp', 'needs BEATS'), ('spp 4 din', 'USB only')):
+            with self.assertRaisesRegex(daemon.Refused, re.escape(why)):
+                self.d.t_steps(self.s, {'unit': 'rytm', 'target': 'emulator', 'steps': 'wait 0.1; ' + bad})
+        with self.assertRaisesRegex(daemon.Refused, "step 'spp' is not allowed"):
+            self.d.t_steps(self.s, {'unit': 'digitone', 'target': 'emulator', 'steps': 'spp 4'})
 
     @needs_runner
     def test_din_on_hardware_goes_where_the_unit_answers(self):
@@ -4161,6 +5802,91 @@ class InProcess(unittest.TestCase):
         self.assertTrue(out[0].startswith('ok: nothing to gate'), out)
         self.assertEqual(len(ran), n)
 
+    @needs_runner
+    def test_run_plan_records_a_staged_plans_pass_from_its_start(self, unit='rytm'):
+        """A plan with start = START and power-cycle (or mods) steps, which batches do not run:
+        run_plan with build builds that start on a fresh emulator, runs the plan's parts, and
+        records its pass as from the built-in start; a gate batch then runs only its start runs."""
+        self.with_starts(unit)
+        self.fake_power_off_emulator(unit)
+        os.makedirs(os.environ['ELKBENCH_DIR'], exist_ok=True)
+        self.d.guard_projects = lambda info, addr, cmd, folder: cmd
+        built = []
+        self.d.start_steps = lambda s, unit, v, addr, work, minutes: built.append(v['start'])
+        plan = os.path.join(PLANS, 'pc-homed.txt')
+        with open(plan, 'w', encoding='utf-8') as fh:
+            fh.write(read(self.sample('power-cycle.txt', unit)).replace(
+                'name = power cycle', 'name = pc homed\nstart = testslot').replace('out = runs', 'out = runs-pc-homed').replace(
+                'tap GLOBAL\nexpect-screen global-menu 2\ntap NO\n',
+                'tap GLOBAL\nsay contrast fresh, dirty, occupied, testslot-cleared: the menu differs\n'
+                'expect-screen global-menu 2\ntap NO\n', 1))
+        self.addCleanup(os.remove, plan)
+        info = self.d.plan_info(plan)
+        self.assertEqual(info['home'], 'testslot')
+        build = os.path.join(TMP, 'os', 'test-build.syx')
+        with self.assertRaisesRegex(daemon.Refused, 'builds that start on a fresh emulator first: give build'):
+            self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator'})
+        self.d.t_run_plan(self.s, {'plan': plan, 'target': 'emulator', 'build': build})
+        job, cmd = self.started[-1]
+        self.assertEqual([c.__name__ for c in cmd], ['build start testslot', 'part 1 of the plan',
+                                                     'power cycle 1 (emulator: power-off save, cold boot)',
+                                                     'part 2 of the plan'])
+        self.assertEqual(cmd[0](0, '')[0], 0)
+        self.assertEqual(built, ['testslot'])
+        out = ''
+        for n in range(2):
+            d = os.path.join(TMP, 'pc-homed-run-%d' % n)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, 'summary.json'), 'w') as fh:
+                json.dump({'emulator': True, 'pass': True}, fh)
+            out += 'pc homed on the emulator: PASS (4 steps, 1 s) - %s\n' % d
+        self.done(job, 0, out)
+        self.assertEqual(job.state, 'pass', job.lines)
+        self.assertIn('recorded as the emulator pass for this plan', job.lines)
+        ep = self.d.find_pass(info['key'])
+        self.assertEqual((ep['start'], ep['power_cycles']), ('built-in start testslot', 1))
+        # the gate batch no longer refuses it: it runs only its start runs, and names run_plan for its own pass
+        saved = daemon.ANALOG_EMU, daemon.ELKFLASH
+        daemon.ANALOG_EMU = daemon.ELKFLASH = TMP
+        self.addCleanup(lambda: setattr(daemon, 'ANALOG_EMU', saved[0]) or setattr(daemon, 'ELKFLASH', saved[1]))
+        self.d.emu_has_snapshots = lambda unit: False
+        self.d.batch_emulator = lambda unit, build, work, minutes, snapshot=None, din=False, **kw: (
+            None, 'tcp:127.0.0.1:7005', None, None)
+        self.d.saved_projects = lambda addr, folder: {121: ('~T A', 'a')}
+        twins = []
+
+        def run(cmd, **kw):
+            twin = read(cmd[-1])
+            o = re.search(r'^out = (.+)$', twin, re.M).group(1)
+            os.makedirs(o, exist_ok=True)
+            if 'start ' in twin.splitlines()[0]:
+                with open(os.path.join(o, 'summary.json'), 'w') as fh:
+                    json.dump({'emulator': True, 'pass': True}, fh)
+                return subprocess.CompletedProcess(cmd, 0, 'x on the emulator: PASS (1 steps, 1 s) - %s\n' % o, '')
+            twins.append(twin)
+            d = os.path.join(o, 'run-%d' % len(twins))
+            os.makedirs(d)
+            with open(os.path.join(d, 'summary.json'), 'w') as fh:
+                json.dump({'emulator': True, 'pass': False,
+                           'steps': [{'step': 'start', 'result': 'FAIL', 'detail': 'differs'}]}, fh)
+            return subprocess.CompletedProcess(cmd, 1, 'x on the emulator: FAIL (3 steps, 1 s) - %s\n' % d, '')
+        import types
+        daemon.subprocess = types.SimpleNamespace(**dict(vars(subprocess), run=run))
+        self.addCleanup(setattr, daemon, 'subprocess', subprocess)
+        out = self.d.t_batch(self.s, {'gate': True, 'plans': [plan], 'build': build})
+        text = '\n'.join(out)
+        self.assertIn('its own pass from start testslot comes from run_plan target emulator with build', text)
+        res = self.d.t_status(self.s, {'run_id': out[0].split('run_id ')[1].split()[0], 'wait_s': 30})
+        self.assertTrue(res[0].startswith('done: '), res)
+        self.assertIn('0 of 0 plan(s) passed and recorded as their emulator pass; 4 of 4 start run(s)', '\n'.join(res))
+        self.assertEqual(len(twins), 4)                        # no own run: run_plan recorded it
+        for t in twins:
+            self.assertNotIn('power-cycle', t)
+        info = self.d.plan_info(plan)
+        self.assertEqual(self.d.find_pass(info['key'])['start'], 'built-in start testslot')
+        _, body = self.d.go_request(self.s, {'plans': [plan]})
+        self.assertIn('(from built-in start testslot)', body)
+
     def test_a_flash_plan_needs_no_built_in_starts(self):
         """A plan that flashes boots the OS before its flash, often stock with no remote keys: the
         built-in starts cannot be built there, and the flash is gated as a transition."""
@@ -4292,6 +6018,12 @@ class InProcess(unittest.TestCase):
     def test_power_cycle_run_plan_a4(self):
         self.test_power_cycle_run_plan('a4')
 
+    def test_replug_usb_plans_refused_a4(self):
+        self.test_replug_usb_plans_refused('a4')
+
+    def test_replug_usb_run_plan_a4(self):
+        self.test_replug_usb_run_plan('a4')
+
     def test_release_empties_test_slots_a4(self):
         self.test_release_empties_test_slots('a4')
 
@@ -4340,3 +6072,29 @@ def tearDownModule():
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+
+class FlashOsCheck(unittest.TestCase):
+    """elkflash passes when the device answers again; the flash passes only on the new OS."""
+
+    def test_build_version_from_json(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        img = os.path.join(d, 'URB1.syx')
+        open(img, 'wb').close()
+        with open(img + '.json', 'w') as fh:
+            json.dump({'version': 'URB1'}, fh)
+        self.assertEqual(daemon.flash_os_check(['back after 21 s: Unit, OS URB1'], img)[0], 0)
+        rc, line = daemon.flash_os_check(['sent 52 messages', 'back after 12 s: Unit, OS URA1'], img)
+        self.assertEqual(rc, 1)
+        self.assertIn('OS URA1, not URB1', line)
+        self.assertEqual(daemon.flash_os_check(['no answer'], img)[0], 1)
+
+    def test_stock_version_from_name(self):
+        img = os.path.join(TMP, 'Unit_MKII_OS1.56.syx')
+        self.assertEqual(daemon.flash_os_check(['back after 13 s: Unit, OS 1.56'], img)[0], 0)
+        self.assertEqual(daemon.flash_os_check(['back after 13 s: Unit, OS URB1'], img)[0], 1)
+
+    def test_unknown_version_not_checked(self):
+        rc, line = daemon.flash_os_check(['back after 13 s: Unit, OS X'], os.path.join(TMP, 'RK56.syx'))
+        self.assertEqual(rc, 0)
+        self.assertIn('not checked', line)

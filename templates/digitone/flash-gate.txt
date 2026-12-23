@@ -4,8 +4,8 @@
 #
 # The gate (docs/testing-practices.md, section 1): the emulator flashes this file over what the unit
 # will have on it at that point (run_plan target emulator build = THAT OS), and the transition passes
-# when the upgrade completes: erase, write, reboot, the new OS answering. A stalled flash ends the run,
-# with no recovery flash. In digiemu a stock 1.44 over a digihealth build came back in about 43 s,
+# when the upgrade completes: erase, write, reboot, the new OS answering. What a
+# flash that fails leads to is in section 3 there: nothing is flashed again unless it provably sent nothing. In digiemu a stock 1.44 over a digihealth build came back in about 43 s,
 # with no prompt on the home screen.
 #
 # A pre-check in an emulator by hand (not the gate): a stock OS takes an upgrade only with its OS

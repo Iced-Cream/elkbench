@@ -41,6 +41,8 @@ wait 1.5
 shot init-new.png
 
 [setup: LOAD FROM 121]
+# Under unit timing the load keeps the OS's MIDI input task from answering for more than the 3 s default
+key-wait 30
 say proves setup: the new project is the active one (title row K001:KIT 1, BPM:120.0)
 keys GLOBAL,UP,UP,UP,UP,UP,UP,UP,UP,UP,UP,UP,UP,YES,UP,UP,UP,DOWN,DOWN,YES
 wait 0.8
